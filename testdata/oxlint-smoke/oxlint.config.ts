@@ -1,10 +1,11 @@
 import { defineConfig } from "oxlint";
+import lintai from "./lintai.oxlint.mjs";
 
 export default defineConfig({
 	jsPlugins: ["./lintai.oxlint.mjs"],
-	rules: { "lintai/error": "error", "lintai/warning": "warn" },
+	rules: lintai.configs.all.rules,
 	overrides: [
-		{ files: ["src/legacy.ts"], rules: { "lintai/error": "off" } },
+		{ files: ["src/legacy.ts"], rules: { "lintai/arch.no-async": "off" } },
 		{
 			files: ["lintai-rules/**/*.ts"],
 			rules: {
