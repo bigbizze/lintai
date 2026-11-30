@@ -242,6 +242,9 @@ type serveSession struct {
 	alias   string
 	config  workspace.WorkspaceConfig
 	session *engine.Session
+	// rules keeps the rule inputs it validated, so that later requests can use
+	// stat hints instead of hashing every input again.
+	rules rulepack.Ensurer
 }
 
 func bindServeSession(params server.InitializeParams) (*serveSession, error) {
@@ -302,8 +305,27 @@ func (s *serveSession) configure(ctx context.Context) (err error) {
 	return nil
 }
 
+// ensureRules makes the rule pack current for the configuration that configure
+// just read. It runs before the engine is asked anything: the engine returns its
+// published result while the pack file is unchanged, and the pack file does not
+// change until this step rebuilds it. A rules lock turns the step off, because a
+// locked pack is verified and never rebuilt.
+func (s *serveSession) ensureRules(ctx context.Context) error {
+	if s.params.RulesLock != "" {
+		return nil
+	}
+	err := s.rules.Ensure(ctx, s.root, s.config.Entries, observe.Quick)
+	if failedRebuild(ctx, err) {
+		return fmt.Errorf("cannot rebuild the rule pack: %w", err)
+	}
+	return err
+}
+
 func (s *serveSession) RefreshFile(ctx context.Context, file string) (engine.FilesResult, error) {
 	if err := s.configure(ctx); err != nil {
+		return engine.FilesResult{}, err
+	}
+	if err := s.ensureRules(ctx); err != nil {
 		return engine.FilesResult{}, err
 	}
 	return s.session.RefreshFile(ctx, file)
@@ -311,6 +333,9 @@ func (s *serveSession) RefreshFile(ctx context.Context, file string) (engine.Fil
 
 func (s *serveSession) RefreshAll(ctx context.Context) (engine.FilesResult, error) {
 	if err := s.configure(ctx); err != nil {
+		return engine.FilesResult{}, err
+	}
+	if err := s.ensureRules(ctx); err != nil {
 		return engine.FilesResult{}, err
 	}
 	return s.session.RefreshAll(ctx)
@@ -512,6 +537,10 @@ type projectFlags struct {
 	root, config, files, sourceLinks, suppressions *string
 	factLimit                                      *int
 	excludes, sources                              stringList
+	// beforeOpen runs after the configuration is read and before the session
+	// opens. A command uses it for work that needs the configuration, such as
+	// keeping the rule pack current.
+	beforeOpen func(physical string, config workspace.WorkspaceConfig) error
 }
 
 func newProjectFlags(flags *flag.FlagSet) *projectFlags {
@@ -536,6 +565,11 @@ func (p *projectFlags) open(options engine.Config) (*engine.Session, engine.Conf
 	settings, config, physical, err := captureTypeScriptSettings(*p.root, *p.config, *p.files, flagProvided(p.flags, "files"), *p.sourceLinks, flagProvided(p.flags, "source-links"), p.excludes, p.sources)
 	if err != nil {
 		return nil, engine.Config{}, err
+	}
+	if p.beforeOpen != nil {
+		if err := p.beforeOpen(physical, config); err != nil {
+			return nil, engine.Config{}, err
+		}
 	}
 	options.WorkspaceRoot, options.Rule, options.FactLimit = physical, config.Rule, *p.factLimit
 	options.SuppressionsLocation = engine.RebasePath(*p.root, physical, *p.suppressions)
@@ -567,6 +601,12 @@ func runOnce(ctx context.Context, args []string, stdout io.Writer) error {
 	}
 	if *explain && !*jsonOutput {
 		return fmt.Errorf("--explain requires --json")
+	}
+	project.beforeOpen = func(physical string, config workspace.WorkspaceConfig) error {
+		if *rulesLock != "" {
+			return nil
+		}
+		return ensureRulePack(ctx, physical, config.Entries, observe.Full)
 	}
 	runner, _, err := project.open(engine.Config{RuleWorkers: *ruleWorkers, Explain: *explain, RulesLock: *rulesLock})
 	if err != nil {
@@ -659,6 +699,16 @@ func runLock(ctx context.Context, args []string, stdout io.Writer) error {
 	if flags.NArg() != 0 {
 		return fmt.Errorf("unexpected arguments: %v", flags.Args())
 	}
+	project.beforeOpen = func(physical string, config workspace.WorkspaceConfig) error {
+		reason, err := rulepack.Stale(ctx, physical, config.Entries)
+		if err != nil {
+			return err
+		}
+		if reason != "" {
+			return fmt.Errorf("the rule pack is stale: %s; run lintai build-rules first, so that the lock approves the current rules", reason)
+		}
+		return nil
+	}
 	session, options, err := project.open(engine.Config{})
 	if err != nil {
 		return err
@@ -680,11 +730,43 @@ func newBackend(settings ...typescript.Options) *typescript.Backend {
 	return producer
 }
 
-// runRules prints the metadata of the published pack.
+// failedRebuild reports whether err means that the rule pack could not be made
+// current. A workspace without [rules].entries gets its own complete error, and
+// a canceled command has nothing to explain.
+func failedRebuild(ctx context.Context, err error) bool {
+	return err != nil && ctx.Err() == nil && !errors.Is(err, rulepack.ErrNoEntries)
+}
+
+// ensureRulePack makes the rule pack current before an unlocked command reads
+// it. A pack that cannot be rebuilt stops the command: lintai does not check
+// with rules it knows are out of date. That is a rule error.
+func ensureRulePack(ctx context.Context, root string, entries []string, mode observe.Mode) error {
+	err := rulepack.Ensure(ctx, root, entries, mode)
+	if failedRebuild(ctx, err) {
+		return &exitError{code: exitRuleError, message: "lintai: cannot rebuild the rule pack: " + err.Error()}
+	}
+	return err
+}
+
+// listedRule is a rule of the pack with the severity that lintai.toml gives it.
+type listedRule struct {
+	engine.ListedRule
+	Severity string `json:"severity"`
+}
+
+type ruleListing struct {
+	Rules  []listedRule           `json:"rules"`
+	Errors []engine.RuleLoadError `json:"errors"`
+}
+
+// runRules prints the metadata of the published pack. Unlocked, it first makes
+// the pack current, as check does. With --rules-lock it lists the pack on disk
+// and neither rebuilds nor verifies it.
 func runRules(ctx context.Context, args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("lintai rules", flag.ContinueOnError)
-	root := flags.String("workspace-root", ".", "workspace containing the built pack")
+	root := flags.String("workspace-root", ".", "workspace containing lintai.toml and the rule pack")
 	jsonOutput := flags.Bool("json", false, "print rules and errors as JSON")
+	rulesLock := flags.String("rules-lock", "", "rules lock file in use: list the pack on disk, never rebuild it and do not verify the lock")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -695,14 +777,39 @@ func runRules(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	invocationDir, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	configPath, optional, err := workspace.ResolveConfigPath(physical, invocationDir, "")
+	if err != nil {
+		return err
+	}
+	config, err := workspace.LoadWorkspaceConfig(configPath, optional)
+	if err != nil {
+		return err
+	}
+	if *rulesLock == "" {
+		if err := ensureRulePack(ctx, physical, config.Entries, observe.Full); err != nil {
+			return err
+		}
+	}
 	list, err := engine.ListRules(ctx, physical)
 	if err != nil {
 		return err
 	}
 	if *jsonOutput {
+		rules := make([]listedRule, 0, len(list.Rules))
+		for _, item := range list.Rules {
+			severity := config.Rule[item.ID].Severity
+			if severity == "" {
+				severity = string(diagnostics.SeverityError)
+			}
+			rules = append(rules, listedRule{ListedRule: item, Severity: severity})
+		}
 		encoder := json.NewEncoder(stdout)
 		encoder.SetIndent("", "  ")
-		return encoder.Encode(list)
+		return encoder.Encode(ruleListing{rules, list.Errors})
 	}
 	for _, item := range list.Rules {
 		fmt.Fprintf(stdout, "%s %s\n", item.ID, item.Path)
