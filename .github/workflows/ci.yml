@@ -6,9 +6,15 @@ on:
 
 jobs:
   verify:
+    name: verify (${{ matrix.os }}${{ matrix.node && format(', node {0}, eslint {1}', matrix.node, matrix.eslint) || '' }})
     strategy:
       matrix:
-        os: [ubicloud-standard-2-ubuntu-2404, macos-latest]
+        include:
+          - os: ubicloud-standard-2-ubuntu-2404
+          - os: macos-latest
+          - os: ubicloud-standard-2-ubuntu-2404
+            node: "22"
+            eslint: "9"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -19,7 +25,8 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version-file: .node-version
+          node-version: ${{ matrix.node }}
+          node-version-file: ${{ !matrix.node && '.node-version' || '' }}
 
       - name: Install pnpm
         run: npm install --global pnpm@10.9.0
@@ -27,45 +34,60 @@ jobs:
       - name: Install deps
         run: pnpm install --frozen-lockfile
 
+      - name: Select ESLint
+        if: matrix.eslint
+        run: pnpm update --recursive "eslint@^${{ matrix.eslint }}.0.0"
+
+      - name: Check Node and ESLint versions
+        if: matrix.node
+        env:
+          WANT_NODE: ${{ matrix.node }}
+          WANT_ESLINT: ${{ matrix.eslint }}
+        run: |
+          node --version
+          test "$(node -p 'process.versions.node.split(".")[0]')" = "$WANT_NODE"
+          for dir in . packages/authoring-rules packages/eslint-plugin packages/oxlint-plugin; do
+            version="$(node -p "require('./$dir/node_modules/eslint/package.json').version")"
+            echo "$dir: eslint $version"
+            test "${version%%.*}" = "$WANT_ESLINT"
+          done
+
       - name: Build
         run: pnpm build
 
       - name: Go vet
+        if: ${{ !matrix.node }}
         run: go vet $(go list ./... | grep -v /internal/tsgo/internal/)
 
       - name: Go tests
+        if: ${{ !matrix.node }}
         run: go test ./...
 
       - name: Go race tests
+        if: ${{ !matrix.node }}
         run: go test -race -count=1 ./engine/... ./backend/... ./server/...
 
       - name: TypeScript compiler copy matches sync script
-        if: matrix.os == 'ubicloud-standard-2-ubuntu-2404'
+        if: matrix.os == 'ubicloud-standard-2-ubuntu-2404' && !matrix.node
         run: |
           scripts/sync-tsgo.sh "$(sed -n 's/^commit: //p' internal/tsgo/VERSION)"
           git status --porcelain
           test -z "$(git status --porcelain)"
 
       - name: Go consumer module smoke
+        if: ${{ !matrix.node }}
         working-directory: testdata/consumer-module
         run: go run -mod=readonly .
 
       - name: Build host npm binary
         run: pnpm build:npm-binary:host
 
-      - name: SDK tests
-        run: pnpm --filter @lintai/sdk test
-
-      - name: Client tests
-        run: pnpm --filter @lintai/client test
-
-      - name: ESLint plugin tests
-        run: pnpm --filter @lintai/eslint-plugin test
-
-      - name: oxlint plugin tests
-        run: pnpm --filter @lintai/oxlint-plugin test
+      - name: JS package tests
+        run: pnpm -r --if-present test
 
       - name: npm smoke
+        env:
+          LINTAI_SMOKE_ESLINT: ${{ matrix.eslint && format('eslint@^{0}.0.0', matrix.eslint) || '' }}
         run: pnpm smoke:npm
 
       - name: oxlint smoke

@@ -8,14 +8,26 @@ For npm consumers:
 
 - Linux or macOS
 - `x64` or `arm64`
-- stable Node `>=26.13.1 <27`
+- Node `>=22.0.0`
 - a TypeScript repository with a `tsconfig.json` somewhere under the workspace you want to analyze
 
 For source builds:
 
 - Go on your `PATH`
-- stable Node `>=26.13.1 <27`
+- Node `>=22.0.0`. Development uses the version in `.node-version`.
 - `pnpm`
+
+The ESLint plugin supports ESLint 9 and ESLint 10. The Oxlint plugin needs Oxlint 1.90.0 or later. The linter you choose adds its own Node requirement to the one for lintai:
+
+| Package | Node requirement |
+|---|---|
+| `@lintai/*` packages | 22.0.0 or later |
+| ESLint 9 | 22.0.0 or later |
+| ESLint 10 | 22.13.0 or later in the 22 line |
+| `@typescript-eslint/parser` 8.74 | 22.13.0 or later in the 22 line |
+| Oxlint 1.90.0 | 22.12.0 or later in the 22 line |
+
+The `lintai` native binary does not need Node. The `lintai` command that `@lintai/cli` installs starts the binary from Node.
 
 Current caveats:
 
@@ -42,10 +54,12 @@ This gives you:
 ### CLI + SDK + ESLint integration
 
 ```sh
-pnpm add -D @lintai/cli @lintai/sdk @lintai/eslint-plugin eslint@^10.15.0 @typescript-eslint/parser@^8.73.0
+pnpm add -D @lintai/cli @lintai/sdk @lintai/eslint-plugin eslint @typescript-eslint/parser@^8.73.0
 # or
-npm install -D @lintai/cli @lintai/sdk @lintai/eslint-plugin eslint@^10.15.0 @typescript-eslint/parser@^8.73.0
+npm install -D @lintai/cli @lintai/sdk @lintai/eslint-plugin eslint @typescript-eslint/parser@^8.73.0
 ```
+
+Without a version, the package manager installs the latest ESLint. To use ESLint 9, install `eslint@9`.
 
 `@lintai/sdk` does not depend on Zod. If your rules export `config` schemas using Zod, add it yourself:
 
@@ -63,7 +77,7 @@ pnpm add -D @lintai/cli @lintai/sdk @lintai/oxlint-plugin oxlint
 npm install -D @lintai/cli @lintai/sdk @lintai/oxlint-plugin oxlint
 ```
 
-This does not install ESLint. The plugin needs oxlint 1.90.0 or later. See [Oxlint plugin reference](api.md#oxlint-plugin-reference-and-caveats).
+This does not install ESLint. The plugin needs oxlint 1.90.0 or later, which needs Node 22.12.0 or later in the 22 line. See [Oxlint plugin reference](api.md#oxlint-plugin-reference-and-caveats).
 
 ## Quick consumer setup and caveats
 
@@ -97,10 +111,12 @@ entries = ["lintai-rules/no-async.ts"]
 ```
 
 ```sh
-pnpm exec lintai build-rules && pnpm exec lintai check
+pnpm exec lintai check
 ```
 
-The native builder resolves installed rule dependencies and publishes `.lintai/rules.json`. Checks keep using the last successful build until you rebuild. The native executable can check the pack with Node absent from `PATH`.
+In unlocked mode, `lintai check` builds the rule pack the first time and rebuilds it when a rule, a static import or a package dependency changes. The native builder resolves installed rule dependencies and publishes `.lintai/rules.json` and `.lintai/rules.inputs.json`. Add `.lintai/rules.inputs.json` to `.gitignore`. A failed build stops the check and names the failing entry. The native executable builds, rebuilds and checks the pack with Node absent from `PATH`.
+
+`lintai build-rules` builds the pack on request. Use it in CI and before you approve a pack with `lintai lock`. See [Automatic rebuild](api.md#automatic-rebuild).
 
 With npm, use `npm exec -- lintai` in place of `pnpm exec lintai`.
 
@@ -114,7 +130,7 @@ For shared scope settings, put `exclude`, `include` and exact `sources` under `[
 
 ## ESLint and Oxlint setup
 
-Build the rule pack, enable the fixed error and warning adapters, and use a single invocation-scoped plugin for bulk linting. The same configuration defaults to live requests in the editor. See the [ESLint and Oxlint configurations and commands](api.md#linter-rules).
+Create the plugin, enable `lintai.configs.all`, and use `createCLILintaiPlugin` for bulk linting. The preset sets one host rule for each lintai rule, named `lintai/<id>`, and the rule `lintai/analysis` for everything else. The same configuration defaults to live requests in the editor. In unlocked mode the plugin builds the rule pack when it needs it, so a fresh checkout needs no build step. The plugin reads the rule list when it is created. Restart the linter after you add a rule or change a severity in `lintai.toml`. See the [ESLint and Oxlint configurations and commands](api.md#linter-rules).
 
 ## Build from source and caveats
 
@@ -134,8 +150,9 @@ Useful source-build caveats:
 - removing the fork also removes the main obstacle to Windows builds, but this release does not ship them
 - npm packaging smoke tests use:
   - `pnpm build:dist`
-  - `pnpm smoke:npm` (ESLint)
+  - `pnpm smoke:npm` (ESLint). The test project installs `eslint@^10.15.0`, or the npm spec in `LINTAI_SMOKE_ESLINT`, for example `eslint@^9.0.0`.
   - `pnpm smoke:oxlint` (oxlint CLI and language server, with no ESLint installed)
+- CI runs the package tests and both smoke tests on the Node version in `.node-version` with ESLint 10, and on Node 22 with ESLint 9. The Node 22 leg selects ESLint 9 in the workspace with `pnpm update --recursive "eslint@^9.0.0"`, which changes `package.json` and `pnpm-lock.yaml` in that checkout only.
 
 ## Cost
 
@@ -164,10 +181,20 @@ Reinstall `@lintai/cli` on a supported platform and architecture. The launcher r
 - `@lintai/lintai-linux-arm64`
 - `@lintai/lintai-linux-x64`
 
-### Missing rule pack
+### Missing rule pack or build error
 
-Run `pnpm exec lintai build-rules` from the workspace root. Each path in `[rules].entries` must name a rule entry. Install the SDK and any packages the rule imports. A build error names the failing entry and leaves the previous pack readable.
+In unlocked mode, `lintai check` builds the pack itself. The error "configure [rules].entries in lintai.toml" means that there is no pack on disk and `lintai.toml` has no `[rules].entries`. Add the entries to the `lintai.toml` at the workspace root. Each path in `[rules].entries` must name a rule entry. Install the SDK and any packages the rule imports. A build error names the failing entry. The command stops and does not use the previous pack. When the workspace is read-only and the pack is stale, the error names the path that lintai could not write.
 
-### ESLint does not pick up a rule change immediately
+With a rules lock, lintai never rebuilds. Run `pnpm exec lintai build-rules` from the workspace root, and approve the pack with `lintai lock` after review. With a lock and no pack on disk, `createLintaiPlugin` throws an error that tells you to run `lintai build-rules`.
 
-Rebuild with `lintai build-rules` and lint the source file again. In locked mode, approve the replacement pack with `lintai lock` after review. The editor can pick up new IDs in the next live operation.
+### The editor does not show a rule change
+
+In unlocked mode, lintai rebuilds the pack on the next request. Lint the source file again after you save a rule. Some changes need more:
+
+- A new rule ID, or a severity that you changed in `lintai.toml`, reaches the plugin when the linter restarts. Until then lintai reports a violation of a new rule through `lintai/analysis`, with the text "restart the linter to configure this rule separately".
+- A change that alters module resolution without changing a file that the build read is not detected. An example is a new `helper.ts` beside an imported `helper.js`. Run `pnpm exec lintai build-rules`.
+- In locked mode, run `lintai build-rules` and approve the replacement pack with `lintai lock` after review.
+
+### The host reports an unknown rule such as `lintai/error`
+
+A configuration for 0.10.0 names `lintai/error` or `lintai/warning`. These rules no longer exist. Use `lintai.configs.all`, or name the `lintai/<id>` rules and keep `"lintai/analysis": "error"`. See [Migrating from 0.10.0](api.md#migrating-from-0100).
