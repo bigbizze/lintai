@@ -195,6 +195,7 @@ func TestDeclaredWriterCapabilityPolicy(t *testing.T) {
 		reusedSignature    bool
 		aliasedOwner       bool
 		missingSecondEntry bool
+		interfaceOwner     bool
 	}{
 		{name: "selected export alias"},
 		{name: "wrapped static index", wrappedIndex: true},
@@ -203,6 +204,7 @@ func TestDeclaredWriterCapabilityPolicy(t *testing.T) {
 		{name: "property reuses another member", reusedSignature: true},
 		{name: "export is not an interface or class", aliasedOwner: true},
 		{name: "second owner entry does not exist", missingSecondEntry: true},
+		{name: "interface owner", interfaceOwner: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			check := func(ruleFile string, reword func(string) string) (brief, full []string) {
@@ -213,8 +215,15 @@ func TestDeclaredWriterCapabilityPolicy(t *testing.T) {
 						t.Fatal(err)
 					}
 					source := string(contents)
+					if test.interfaceOwner && file == "contracts.ts" {
+						source = strings.Replace(source, "export class Writer {\n\twrite(): void {}", "export interface Writer {\n\twrite(): void;", 1)
+					}
+					if test.interfaceOwner && file == "calls.ts" {
+						source = strings.Replace(source, ", type TextWriter, Writer,", ", type TextWriter,", 1)
+						source = strings.Replace(source, "Writer.prototype.write()", "undefined", 1)
+					}
 					if test.reusedSignature && file == "contracts.ts" {
-						source = "interface Base { write(): void }\n" + strings.Replace(source, "export interface Writer {\n\twrite(): void;", "export interface Writer {\n\twrite: Base[\"write\"];", 1)
+						source = "interface Base { write(): void }\n" + strings.Replace(source, "export class Writer {\n\twrite(): void {}", "export class Writer {\n\twrite: Base[\"write\"] = () => {};", 1)
 					}
 					if test.wrappedIndex && file == "calls.ts" {
 						source = strings.Replace(source, "shared.write()", `shared[(("write" as const) satisfies string)]()`, 1)
@@ -227,6 +236,7 @@ func TestDeclaredWriterCapabilityPolicy(t *testing.T) {
 					}
 					if test.noWrites && file == "calls.ts" {
 						source = strings.ReplaceAll(source, "store.write()", "store.read()")
+						source = strings.ReplaceAll(source, "Writer.prototype.write()", "Writer.prototype.toString()")
 					}
 					writeTestFile(t, root, file, source)
 				}
@@ -267,6 +277,7 @@ func TestDeclaredWriterCapabilityPolicy(t *testing.T) {
 			forbiddenWrites := []string{
 				"forbidden:7:Forbidden member: Writer.write",
 				"forbidden:9:Forbidden member: Writer.write",
+				"forbidden:24:Forbidden member: Writer.write",
 			}
 			want := slices.Clone(signatureIssues)
 			switch {
@@ -277,7 +288,10 @@ func TestDeclaredWriterCapabilityPolicy(t *testing.T) {
 			case test.reusedSignature:
 				want = append(want,
 					"indeterminate:7:Cannot establish Writer.write policy: unsupported",
-					"indeterminate:9:Cannot establish Writer.write policy: unsupported")
+					"indeterminate:9:Cannot establish Writer.write policy: unsupported",
+					"indeterminate:24:Cannot establish Writer.write policy: unsupported")
+			case test.interfaceOwner:
+				want = append(want, forbiddenWrites[:2]...)
 			case !test.noWrites:
 				want = append(want, forbiddenWrites...)
 			}
@@ -285,6 +299,12 @@ func TestDeclaredWriterCapabilityPolicy(t *testing.T) {
 			helperBrief, helperFull := check("writer-policy.ts", unchanged)
 			if !slices.Equal(helperBrief, want) {
 				t.Fatalf("policy diagnostics = %q, want %q", helperBrief, want)
+			}
+			if test.name == "selected export alias" {
+				fieldFinding := "arch.no-writer-write forbidden calls.ts:24:11-24:35 Forbidden member: Writer.write"
+				if !slices.Contains(helperFull, fieldFinding) {
+					t.Fatalf("instance field call is missing its located violation %q: %q", fieldFinding, helperFull)
+				}
 			}
 			manualBrief, manualFull := check("writer-policy-manual.ts", renamedReasons.Replace)
 			if test.missingSecondEntry {

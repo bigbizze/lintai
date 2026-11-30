@@ -148,45 +148,38 @@ export function resolveExportedDecl(options: ResolveExportedDeclOptions): Fragme
 }
 
 /**
- * Collects the call sites in the files of `scope`: calls to collected implementations, external
- * calls and unresolved calls. This includes module-level calls. Defines `out(Site, File)`.
+ * Collects every supported call site in the files of `scope`, including module-level calls and
+ * calls without an attributable owner. Defines `out(Site, File)`.
  */
 export function scopedCallSites(options: ScopedCallSitesOptions): Fragment {
 	const helper = "scopedCallSites";
 	const given = readOptions(helper, options);
 	const scope = predicateName(helper, "scope", given.scope);
 	const out = predicateName(helper, "out", given.out);
-	const head = `${out}(S, F) :- ${scope}(F), ts.location(S, F, _, _, _, _)`;
 	return fragment([
 		`Decl ${out}(Site, File).`,
-		`${head}, ts.site_owner(S, _), ts.call_edge(S, _).`,
-		`${head}, ts.external_call(S, _, _, _).`,
-		`${head}, ts.call_unresolved(S).`,
+		`${out}(S, F) :- ${scope}(F), ts.site(S, F), ts.call_site(S).`,
 	]);
 }
 
 /**
  * Reports the sites of `sites` whose declared callee is missing or not fully known. Defines
  * `issue(Site, File, Reason)` and the internal predicates `issue__declared` and
- * `issue__incomplete`. The reasons are "unresolved", "synthetic", "unsupported" and
- * "missing declaration".
+ * `issue__incomplete`. Incomplete reasons are passed through as strings without the leading
+ * slash; a site with neither declaration nor incompleteness gets "missing declaration".
  */
 export function callDeclarationIssues(options: CallDeclarationIssuesOptions): Fragment {
 	const helper = "callDeclarationIssues";
 	const given = readOptions(helper, options);
 	const sites = predicateName(helper, "sites", given.sites);
 	const issue = predicateName(helper, "issue", given.issue);
-	const incomplete = (reason: string) =>
-		`${issue}(S, F, "${reason}") :- ${sites}(S, F), ts.call_declaration_incomplete(S, /${reason}).`;
 	return fragment([
 		`Decl ${issue}__declared(Site).`,
 		`${issue}__declared(S) :- ${sites}(S, _), ts.call_declaration(S, _).`,
 		`Decl ${issue}__incomplete(Site).`,
 		`${issue}__incomplete(S) :- ${sites}(S, _), ts.call_declaration_incomplete(S, _).`,
 		`Decl ${issue}(Site, File, Reason).`,
-		incomplete("unresolved"),
-		incomplete("synthetic"),
-		incomplete("unsupported"),
+		`${issue}(S, F, Reason) :- ${sites}(S, F), ts.call_declaration_incomplete(S, R), Reason = fn:string:replace(fn:name:to_string(R), "/", "", 1).`,
 		`${issue}(S, F, "missing declaration") :- ${sites}(S, F), !${issue}__declared(S), !${issue}__incomplete(S).`,
 	]);
 }

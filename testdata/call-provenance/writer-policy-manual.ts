@@ -29,19 +29,14 @@ export default rule("arch.no-writer-write")
 		Decl selection_uncertain().
 		selection_uncertain() :- selection_issue(_).
 
-		# Select existing runtime sites by source file, including module-level calls.
-		Decl runtime_site(Site).
-		runtime_site(S) :- ts.site_owner(S, _), ts.call_edge(S, _).
-		runtime_site(S) :- ts.external_call(S, _, _, _).
-		runtime_site(S) :- ts.call_unresolved(S).
+		# Select all supported invocation sites in the policy scope.
 		Decl selected(Site).
-		selected(S) :- runtime_site(S), ts.location(S, F, _, _, _, _), policy_scope(F).
+		selected(S) :- policy_scope(F), ts.site(S, F), ts.call_site(S).
 		Decl has_declaration(Site).
 		has_declaration(S) :- selected(S), ts.call_declaration(S, _).
 		Decl signature_issue(Site, Reason).
-		signature_issue(S, "unresolved") :- selected(S), ts.call_declaration_incomplete(S, /unresolved).
-		signature_issue(S, "synthetic") :- selected(S), ts.call_declaration_incomplete(S, /synthetic).
-		signature_issue(S, "unsupported") :- selected(S), ts.call_declaration_incomplete(S, /unsupported).
+		signature_issue(S, Reason) :- selected(S), ts.call_declaration_incomplete(S, R),
+			Reason = fn:string:replace(fn:name:to_string(R), "/", "", 1).
 		signature_issue(S, "missing declaration") :- selected(S), !has_declaration(S), !has_incomplete(S).
 		Decl has_incomplete(Site).
 		has_incomplete(S) :- selected(S), ts.call_declaration_incomplete(S, _).

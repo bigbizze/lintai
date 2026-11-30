@@ -859,7 +859,7 @@ ${callDeclarationIssues({ sites: "selected", issue: "signature_issue" })}
 
 - `resolveExportedDecl` reads the rows of `owner_entry` (file, exported name). For each row it finds the export in the type space and follows it to a declaration of kind `interface` or `class`. It defines `owner(Declaration)` for the declarations that it finds. It defines `selection_issue(Reason)` for every way in which this can fail: `missing export`, `export inventory incomplete`, `export incomplete`, `missing export target`, `missing or unsupported declaration` and `declaration incomplete`. `selection_uncertain()` holds when `selection_issue` has any row. The helper checks each row of `owner_entry` on its own, so a missing entry is reported even when another entry resolves.
 - `scopedCallSites` defines `selected(Site, File)` for the call sites in the files of `policy_scope`.
-- `callDeclarationIssues` defines `signature_issue(Site, File, Reason)` for each selected site whose declaration is not fully known: `unresolved`, `synthetic`, `unsupported` or `missing declaration`.
+- `callDeclarationIssues` defines `signature_issue(Site, File, Reason)` for each selected site whose declaration is not fully known. It passes through the producer's reason as a string, such as `unresolved`, `synthetic` or `unsupported`, and reports `missing declaration` when there is no declaration or incomplete evidence.
 
 The helpers name their internal predicates `<output>__<suffix>`, for example `owner__binding`. A predicate name that you pass in must start with a lowercase letter, can contain only lowercase letters, digits and `_`, and must not contain `__`. Two helper calls in one program must not use the same output name. The [API reference](api.md#fail-closed-helpers) lists the options and the predicates of each helper.
 
@@ -870,7 +870,7 @@ forbidden(S) :- selected(S, _), !selection_uncertain(), ts.call_declaration(S, D
   ts.declaration_member(D, O, "write"), owner(O).
 ```
 
-The rule selects sites located in `calls.ts` from all three runtime relations: `call_edge`, `external_call` and `call_unresolved`. That includes module-level calls. It reports two outcomes:
+The rule selects supported invocation sites in `calls.ts` using `ts.site` and `ts.call_site`. That includes module-level and instance-field calls, even when no owner is attributed. It reports two outcomes:
 
 - `forbidden`: positive evidence that the call selects the chosen `Writer.write` member.
 - `indeterminate`: the policy cannot be established because signature evidence or owner/export selection is incomplete or missing.
@@ -887,12 +887,13 @@ The fixture produces these results:
 | Line 15: `union.write(undefined as never)` | Cannot establish policy: `synthetic`. The two incompatible signatures require a combined signature. The `never` argument makes this call type-check without choosing a signature component. |
 | Line 16: `dynamic()` | Cannot establish policy: `unresolved`; the callee is `any`. |
 | Lines 20–21: `local()` and `Date.now()` | Allowed; complete signatures without the banned member. |
+| Line 24: `Writer.prototype.write()` in an instance field initializer | Forbidden, even though the site has no ordinary function owner. |
 
-The CLI and serve both report exactly two forbidden diagnostics and three indeterminate diagnostics. The first four capability calls remain runtime-unresolved; the rule does not use that fact as a declaration error. Removing the `PublicWriter` export alias replaces the two forbidden diagnostics with one `missing export` diagnostic at `calls.ts:1`, while keeping the three signature diagnostics. The behavioral test checks the full diagnostic lists, including rule id, assertion, source file, line and message. It runs both rule files on every variant and requires the same rule, assertion, file, range and message from both. There are two intended differences. The helpers say `declaration` where the hand-written rule says `owner`, in the reasons `missing or unsupported declaration` and `declaration incomplete`. And the helper checks each row of `owner_entry` on its own: if you add a row for an export that does not exist, the helper reports `missing export`. The hand-written rule uses one flag for all rows, so it does not report the missing row while another row resolves.
+The fixture reports three forbidden diagnostics and three indeterminate diagnostics. The first four capability calls remain runtime-unresolved; the rule does not use that fact as a declaration error. Removing the `PublicWriter` export alias replaces the three forbidden diagnostics with one `missing export` diagnostic at `calls.ts:1`, while keeping the three signature diagnostics. The behavioral test checks the full diagnostic lists, including rule id, assertion, source file, line and message. It runs both rule files on every variant and requires the same rule, assertion, file, range and message from both. There are two intended differences. The helpers say `declaration` where the hand-written rule says `owner`, in the reasons `missing or unsupported declaration` and `declaration incomplete`. And the helper checks each row of `owner_entry` on its own: if you add a row for an export that does not exist, the helper reports `missing export`. The hand-written rule uses one flag for all rows, so it does not report the missing row while another row resolves.
 
 The rule checks all three signature reasons and catches missing declaration evidence without treating it as compliance. It also checks export inventory, export target and declaration completeness. Owner selection does not require an observed `write` member: a scope containing no forbidden calls produces no false owner uncertainty. A forbidden result still requires the positive member join above. A retained forbidden member and an incomplete signature can produce both outcomes at one site. These calls are all actual invocations. A function-valued argument is a separate `ts.fn_value_escape` site, not a call site; use `ts.fn_value_escape_unknown` when a policy needs to report an unknown transferred implementation.
 
-The test also covers a variant with no forbidden writes. CLI analysis returns exit 1 for the five findings; serve returns the same five diagnostics and shuts down with exit 0.
+The test also covers a variant with no forbidden writes.
 
 ## 19. Synchronous domain exports
 

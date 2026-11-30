@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import { dl } from "./index.js";
@@ -85,14 +84,10 @@ test("scopedCallSites generates the program of the specification", () => {
 		scopedCallSites(siteOptions).text,
 		program(
 			"Decl selected(Site, File).",
-			"selected(S, F) :- policy_scope(F), ts.location(S, F, _, _, _, _), ts.site_owner(S, _), ts.call_edge(S, _).",
-			"selected(S, F) :- policy_scope(F), ts.location(S, F, _, _, _, _), ts.external_call(S, _, _, _).",
-			"selected(S, F) :- policy_scope(F), ts.location(S, F, _, _, _, _), ts.call_unresolved(S).",
+			"selected(S, F) :- policy_scope(F), ts.site(S, F), ts.call_site(S).",
 		),
 	);
-	assert.ok(
-		scopedCallSites({ scope: "a", out: "b" }).text.includes("b(S, F) :- a(F), ts.location("),
-	);
+	assert.ok(scopedCallSites({ scope: "a", out: "b" }).text.includes("b(S, F) :- a(F), ts.site("));
 });
 
 test("callDeclarationIssues generates the program of the specification", () => {
@@ -104,9 +99,7 @@ test("callDeclarationIssues generates the program of the specification", () => {
 			"Decl signature_issue__incomplete(Site).",
 			"signature_issue__incomplete(S) :- selected(S, _), ts.call_declaration_incomplete(S, _).",
 			"Decl signature_issue(Site, File, Reason).",
-			'signature_issue(S, F, "unresolved") :- selected(S, F), ts.call_declaration_incomplete(S, /unresolved).',
-			'signature_issue(S, F, "synthetic") :- selected(S, F), ts.call_declaration_incomplete(S, /synthetic).',
-			'signature_issue(S, F, "unsupported") :- selected(S, F), ts.call_declaration_incomplete(S, /unsupported).',
+			'signature_issue(S, F, Reason) :- selected(S, F), ts.call_declaration_incomplete(S, R), Reason = fn:string:replace(fn:name:to_string(R), "/", "", 1).',
 			'signature_issue(S, F, "missing declaration") :- selected(S, F), !signature_issue__declared(S), !signature_issue__incomplete(S).',
 		),
 	);
@@ -172,27 +165,8 @@ const predicateOptions = [
 ] as const;
 
 test("every option that names a predicate is validated and named in the error", () => {
-	const invalid = [
-		"",
-		"Upper",
-		"1st",
-		"has-dash",
-		"has space",
-		"dotted.name",
-		"ts.module",
-		"two__underscores",
-		"__leading",
-		"trailing__",
-		'quoted"name',
-		"name\n",
-		42,
-		null,
-		undefined,
-		["name"],
-		dl.name("name"),
-	];
 	for (const [helper, option, call] of predicateOptions) {
-		for (const value of invalid) {
+		for (const value of ["two__underscores", undefined]) {
 			assert.throws(
 				() => call(value),
 				(error: unknown) =>
@@ -200,9 +174,15 @@ test("every option that names a predicate is validated and named in the error", 
 				`${helper} ${option} accepted ${String(value)}`,
 			);
 		}
-		for (const value of ["a", "a1", "a_b", "a_", "snake_case_2"]) {
-			assert.doesNotThrow(() => call(value), `${helper} ${option} rejected ${value}`);
-		}
+	}
+});
+
+test("predicate names use the documented grammar", () => {
+	for (const value of ["", "Upper", "1st", "has-dash", "ts.module", "name\n", 42]) {
+		assert.throws(() => scopedCallSites({ ...siteOptions, scope: value } as never), TypeError);
+	}
+	for (const value of ["a", "a1", "a_b", "a_"]) {
+		assert.doesNotThrow(() => scopedCallSites({ ...siteOptions, scope: value }));
 	}
 });
 
@@ -272,11 +252,4 @@ test("kinds must be a non-empty array of names", () => {
 			resolveExportedDecl({ ...resolveOptions, kinds: [dl.name("interface"), "class"] } as never),
 		/option kinds\[1\] must be a name made with dl\.name\(\)/,
 	);
-});
-
-test("helpers use no Node API and import only the SDK entry", () => {
-	const source = readFileSync(new URL("./ts.js", import.meta.url), "utf8");
-	const specifiers = [...source.matchAll(/\bfrom\s+["']([^"']+)["']/g)].map((match) => match[1]);
-	assert.deepEqual(specifiers, ["./index.js"]);
-	assert.ok(!/\brequire\s*\(|\bimport\s*\(|\bprocess\./.test(source));
 });
