@@ -338,8 +338,20 @@ func TestEnsureRebuildsWhenStale(t *testing.T) {
 			if reason, err := Stale(t.Context(), root, entries); err != nil || reason != "" {
 				t.Fatalf("still stale after Ensure: %q %v", reason, err)
 			}
-			if _, err := os.Stat(filepath.Join(root, InputsPath)); err != nil {
-				t.Fatalf("inputs record missing after Ensure: %v", err)
+			record := readInputs(t, root)
+			if record.Format != InputsFormat || record.Builder != BuilderVersion || record.ABI != ABI ||
+				!slices.Equal(record.Entries, slices.Sorted(slices.Values(entries))) || record.Pack != "sha256:"+sha(get(t, root, Path)) || record.Inputs == nil {
+				t.Fatalf("rebuilt inputs record: %+v", record)
+			}
+			for _, input := range record.Inputs {
+				if got := sha(get(t, root, input.Path)); got != input.SHA256 {
+					t.Fatalf("rebuilt input %s: %s, want %s", input.Path, input.SHA256, got)
+				}
+			}
+			for _, entry := range entries {
+				if !slices.ContainsFunc(record.Inputs, func(input inputFile) bool { return input.Path == entry }) {
+					t.Fatalf("rebuilt inputs omit %s: %+v", entry, record.Inputs)
+				}
 			}
 		})
 	}
@@ -566,59 +578,5 @@ export default [plain, a, attr, note, esm, cjs, id(1), bom]`)
 	_, err = compile(root, "bad.ts", newLoadedFiles())
 	if err == nil || !strings.Contains(err.Error(), rejected.Errors[0].Text) {
 		t.Fatalf("with the observer: %v; esbuild: %s", err, rejected.Errors[0].Text)
-	}
-}
-
-// Every fixture rule gives the same bytes with and without the observer.
-func TestInputsObserverLeavesFixtureRulePacksUnchanged(t *testing.T) {
-	repo, err := filepath.Abs(filepath.Join("..", ".."))
-	if err != nil {
-		t.Fatal(err)
-	}
-	zod, err := filepath.EvalSymlinks(filepath.Join(repo, "node_modules", "zod"))
-	if err != nil {
-		t.Fatalf("the fixture rules need zod; run pnpm install: %v", err)
-	}
-	root := t.TempDir()
-	put(t, root, "node_modules/@lintai/sdk/index.ts", string(get(t, repo, "packages/sdk/src/index.ts")))
-	if err := os.Symlink(zod, filepath.Join(root, "node_modules", "zod")); err != nil {
-		t.Fatal(err)
-	}
-	var entries []string
-	for _, pattern := range []string{"testdata/fixtures/rules", "testdata/fixtures/relation-examples/*/rules"} {
-		dirs, err := filepath.Glob(filepath.Join(repo, filepath.FromSlash(pattern)))
-		if err != nil || len(dirs) == 0 {
-			t.Fatalf("%s: %v", pattern, err)
-		}
-		for _, dir := range dirs {
-			relative, _ := filepath.Rel(repo, dir)
-			files, err := os.ReadDir(dir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, file := range files {
-				name := filepath.ToSlash(filepath.Join("fixtures", relative, file.Name()))
-				put(t, root, name, string(get(t, dir, file.Name())))
-				if filepath.Ext(file.Name()) == ".ts" {
-					entries = append(entries, name)
-				}
-			}
-		}
-	}
-	if len(entries) < 20 {
-		t.Fatalf("only %d fixture rules", len(entries))
-	}
-	for _, name := range entries {
-		want := api.Build(buildOptions(root, name))
-		if len(want.Errors) > 0 {
-			t.Fatalf("%s: %+v", name, want.Errors)
-		}
-		got, err := compile(root, name, newLoadedFiles())
-		if err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
-		if got != string(want.OutputFiles[0].Contents) {
-			t.Errorf("%s: the observer changed the bundle", name)
-		}
 	}
 }

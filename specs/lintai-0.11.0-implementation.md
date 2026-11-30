@@ -313,31 +313,31 @@ No other protocol change. Update the protocol description in `docs/api.md`.
 
 ### 7.1 Where it runs
 
-Add `rulepack.Ensure(ctx, root, entries, mode)` in `internal/rulepack`. It returns after making sure `.lintai/rules.json` is current, rebuilding when needed. Call it only when no rules lock is selected, from:
+Add `rulepack.Ensure(ctx, root, entries, mode)` in `internal/rulepack`. It returns after making sure the workspace's published `.lintai/rules.json` is current, rebuilding when needed. Call it only when no rules lock is selected, from:
 
-- `runOnce` (the `check` path), before the session is opened, with `observe.Full`;
+- `runOnce` (the `check` path), before the session is opened, with `observe.Full`, except for an explicit configuration that declares entries;
 - `runRules`, before listing, with `observe.Full`;
 - every `serveSession` operation (`RefreshFile`, `RefreshAll`), after `configure` has the current configuration and before the call is passed to the engine session, with `observe.Quick`.
 
-The serve placement matters. `Session.refresh` returns its cached result when the published observations are unchanged, and those observations cover the pack file, not rule sources. `Ensure` must therefore run before the session is asked anything. When it rebuilds, the pack bytes change, the session's existing observation of the pack fails, and the session re-runs through its normal path. When a rebuild produces identical bytes, the cached result is still correct and is reused.
+The serve placement matters. `Session.refresh` can return its cached result when the published observations are unchanged, and the pack observation covers the pack file, not rule sources. `Ensure` must therefore run before the session is asked anything. When it rebuilds to different pack bytes, the session re-runs through its normal path. Identical pack bytes permit reuse only when the publication is eligible and all other observations still hold. In particular, a rule source that is also an analyzed source can invalidate the result.
 
-Automatic rebuild needs no change in the engine package. `engine.Open` callers that are not the CLI do not get automatic rebuild; say so in `docs/go-api.md`.
+An operation consuming the published pack carries the exact-byte digest prepared or validated for it to the engine, including a prebuilt pack with no sidecar or configured entries. A different pack observed on reopening fails the operation rather than running the wrong rules. A cached result is reused only if its pack identity matches the prepared one as well as satisfying its observations. `engine.Open` callers that are not the CLI do not get automatic rebuild; say so in `docs/go-api.md`.
 
 Which entries `Ensure` receives:
 
-- `check` passes the `Entries` of the configuration that `projectFlags.open` loaded. With `--config <file>` these are that file's entries, so the pack is rebuilt for them. In 0.10.0 `check --config` used whatever pack was on disk. `serve`, `rules` and `build-rules` have no `--config` option and use the workspace-root `lintai.toml`; a later editor request therefore rebuilds for the root entries again. Document this under the `--config` flag.
+- With no explicit config, `check` passes the `Entries` of the workspace-root configuration. With `--config <file>` and an entries list, it compiles those entries into an operation-local in-memory pack and leaves both published files untouched. If that configuration has no entries key, it consumes the published pack. In 0.10.0 `check --config` used whatever pack was on disk. `serve`, `rules` and `build-rules` use the workspace-root `lintai.toml`. Document this under the `--config` flag.
 - `serve` passes `s.config.Entries`; `rules` passes the entries of the configuration it loaded (section 5.3).
 
 When `entries` is `nil`, which means there is no `lintai.toml` or it has no `[rules].entries` key:
 
-- If `.lintai/rules.json` exists, `Ensure` does nothing: it does not read the sidecar, validate or rebuild. A workspace with a prebuilt pack and no configured entries keeps working as in 0.10.0.
+- If `.lintai/rules.json` exists, `Ensure` hashes its bytes for this operation without reading the sidecar, judging freshness or rebuilding. A workspace with a prebuilt pack and no configured entries keeps working as in 0.10.0.
 - If the pack is missing, `Ensure` returns the error `Build` already gives for `nil` entries ("configure [rules].entries in lintai.toml ..."). The engine's own message for a missing pack says to run `lintai build-rules`, which would then fail with that same error.
 
 An empty list (`entries = []`) is not `nil`: `Ensure` treats it like any other list and builds an empty pack.
 
 ### 7.2 The sidecar
 
-`rulepack.Build` writes `.lintai/rules.inputs.json` after the pack:
+`rulepack.Build` writes `.lintai/rules.inputs.json` after the published pack. An operation-local pack writes neither file:
 
 ```json
 {
@@ -370,8 +370,8 @@ Known limit, to document in `docs/trust.md`: a change that alters module resolut
 ### 7.4 Failures
 
 - **Build error.** `Build` already writes nothing until every entry compiles, so the previous pack and sidecar stay. `Ensure` returns the build error. `check` and `rules` print it and exit 3. `serve` returns it as the operation's error, which the plugin shows through `lintai/analysis`. Do not analyse with the previous pack after a failed rebuild.
-- **Read-only workspace.** If a rebuild is needed and the write fails, return an error that names the path. There is no in-memory fallback. If the pack is current, nothing is written.
-- **Concurrent rebuilds.** The plugin's listing, `serve` and a terminal `check` can rebuild at the same time. The build is deterministic and each write is an atomic replacement, so the last writer wins with identical bytes.
+- **Read-only workspace.** If a published pack needs a rebuild and the write fails, return an error that names the path. If the pack is current, nothing is written. Explicit configurations with entries compile their own operation-local pack without writing either published file.
+- **Concurrent rebuilds.** The plugin's listing, `serve` and a terminal `check` can rebuild at the same time. Each write is an atomic replacement. Operations opening a published pack check its exact-byte digest against the one they prepared; if a different pack appears, fail and allow a retry. Operation-local packs are independent of those writes.
 
 ### 7.5 Locked mode and `lintai lock`
 
@@ -398,7 +398,7 @@ Create `CHANGELOG.md` at the repository root with a 0.11.0 entry, and add a "Mig
 4. **`lintai rules --json`.** Each rule has a new `severity` field.
 5. **Workspace result and captures.** `diagnostics/workspace` returns a required `rules` array, and `LintaiCapture` has a `rules` property. Code that constructs either by hand must add it.
 6. **Reserved rule ID.** A rule may no longer be named `analysis`.
-7. **`lintai check --config <file>`.** In unlocked mode the pack is rebuilt for that file's `[rules].entries`.
+7. **`lintai check --config <file>`.** In unlocked mode the file's `[rules].entries` are compiled into an operation-local pack, leaving the published pack and sidecar untouched.
 8. **Reason text.** Only for rules ported to the helpers: two reasons read "declaration" where a hand-written rule may have said something else.
 9. **Rule IDs with `/`.** Only if section 5.4 required removing `/`.
 10. **Node and ESLint ranges.** Node 22 and ESLint 9 are supported again.
@@ -434,13 +434,13 @@ In both `pnpm smoke:npm` and `pnpm smoke:oxlint`:
 
 - Unlocked `check`: editing a rule file changes the findings on the next run with no build command; editing a statically imported JSON file does the same (behaviour 1).
 - Unlocked `serve`: after a first request, edit a rule file only and request again; the findings change. This is the case Rev 3's placement would have missed.
-- A rule edit that does not change the bundled output leaves the pack bytes unchanged and the cached result is reused.
+- A rule edit that does not change the bundled output leaves the pack bytes unchanged. With the rule excluded from analyzed sources and all other reuse conditions satisfied, count actual publications and verify that the prior result is reused.
 - A rule that fails to compile: `check` exits 3 with the build error, the previous pack is untouched, and no findings from the previous pack are printed.
 - Sidecar missing, sidecar with another `builder`, pack deleted, entry added to `[rules].entries`: each triggers a rebuild.
 - No `lintai.toml` and a prebuilt pack: `check`, `serve` and `rules --json` work, write nothing, and `rules --json` reports every severity as `error`.
 - No `[rules].entries` and no pack: `check` fails with the "configure [rules].entries" error.
 - `entries = []`: an empty pack is built and `check` succeeds with zero rules.
-- `check --config other.toml` rebuilds the pack for that file's entries.
+- `check --config other.toml` compiles that file's entries without changing the published pack or sidecar. Cover a prebuilt default, an alternate empty pack, a return to the default and listing, and a replacement between preparation and actual check consumption.
 - The `BuilderVersion` test of section 7.2.
 - Read-only workspace with a current pack succeeds; with a stale pack it fails with the path in the message.
 - Locked `check`, `serve` and `rules`: a stale sidecar and an edited rule cause no write, and a pack that does not match the lock is rejected before any rule code runs (behaviour 6).

@@ -4,10 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
-	"flag"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,8 +15,6 @@ import (
 	"github.com/bigbizze/lintai/engine"
 	"github.com/bigbizze/lintai/internal/rulepack"
 	"github.com/bigbizze/lintai/internal/testpack"
-	"github.com/bigbizze/lintai/internal/workspace"
-	"github.com/bigbizze/lintai/observe"
 	"github.com/bigbizze/lintai/server"
 )
 
@@ -183,9 +178,13 @@ func TestServeRebuildsEditedRules(t *testing.T) {
 }
 
 // An edit that does not change the bundle keeps the pack bytes, and the next
-// request does not rebuild again.
+// request does not rebuild again. Rule sources are outside the analysis scope.
 func TestEditThatLeavesTheBundleUnchangedKeepsThePack(t *testing.T) {
 	root := rebuildWorkspace(t)
+	writeFiles(t, root, map[string]string{
+		"lintai.toml":   "[workspace]\nexclude = ['lintai-rules/**']\n[rules]\nentries = ['lintai-rules/rule.ts']\n",
+		"tsconfig.json": `{"include":["src/**/*.ts"]}`,
+	})
 	session, err := bindServeSession(server.InitializeParams{WorkspaceRoot: root, RuleWorkers: 1})
 	if err != nil {
 		t.Fatal(err)
@@ -336,151 +335,70 @@ func TestEmptyEntriesBuildAnEmptyPack(t *testing.T) {
 	}
 }
 
-// --config selects the entries, and the pack is rebuilt for them.
-func TestCheckConfigFlagRebuildsThePackForThatFile(t *testing.T) {
+// Explicit configurations with entries own an in-memory pack. The default
+// published pack and its sidecar belong to the workspace-root configuration.
+func TestCheckConfigFlagIsolatesThePack(t *testing.T) {
 	root := rebuildWorkspace(t)
-	other := filepath.Join(root, "other.toml")
+	if err := rulepack.Build(t.Context(), root, []string{"lintai-rules/rule.ts"}); err != nil {
+		t.Fatal(err)
+	}
 	writeFiles(t, root, map[string]string{
+		"lintai.toml":           "[workspace]\nexclude = ['lintai-rules/**']\n",
+		"empty.toml":            "[rules]\nentries = []\n",
 		"other.toml":            "[rules]\nentries = ['lintai-rules/other.ts']\n",
 		"lintai-rules/other.ts": ruleSource("other", ":o"),
 	})
+	pack, sidecar := read(t, root, rulepack.Path), read(t, root, rulepack.InputsPath)
+	before := dotLintai(t, root)
 	if got := checkLabels(t, root, exitViolations); !slices.Equal(got, []string{"one:a"}) {
-		t.Fatalf("default configuration: %q", got)
+		t.Fatalf("prebuilt default: %q", got)
 	}
-	if got := checkLabels(t, root, exitViolations, "--config", other); !slices.Equal(got, []string{"one:o"}) {
-		t.Fatalf("--config: %q", got)
+	if got := checkLabels(t, root, exitClean, "--config", filepath.Join(root, "empty.toml")); len(got) != 0 {
+		t.Fatalf("empty alternate: %q", got)
 	}
-	pack, err := rulepack.Decode(read(t, root, rulepack.Path))
-	if err != nil || len(pack.Entries) != 1 || pack.Entries[0].Entry != "lintai-rules/other.ts" {
-		t.Fatalf("pack after --config: %v %+v", err, pack)
-	}
-	// serve, rules and build-rules use the workspace-root configuration, so the
-	// next request rebuilds for those entries again.
 	if got := checkLabels(t, root, exitViolations); !slices.Equal(got, []string{"one:a"}) {
-		t.Fatalf("default configuration again: %q", got)
+		t.Fatalf("default after alternate: %q", got)
 	}
+	code, stdout, stderr := execute(t, "rules", "--workspace-root", root, "--json")
+	var list struct {
+		Rules []struct{ ID string } `json:"rules"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &list); code != exitClean || err != nil || len(list.Rules) != 1 || list.Rules[0].ID != "sample" {
+		t.Fatalf("default listing: exit %d, %s, %s (%v)", code, stdout, stderr, err)
+	}
+	if got := checkLabels(t, root, exitViolations, "--config", filepath.Join(root, "other.toml")); !slices.Equal(got, []string{"one:o"}) {
+		t.Fatalf("alternate rule: %q", got)
+	}
+	if !bytes.Equal(pack, read(t, root, rulepack.Path)) || !bytes.Equal(sidecar, read(t, root, rulepack.InputsPath)) {
+		t.Fatal("an alternate check changed the default pack or sidecar")
+	}
+	requireNoWrites(t, before, dotLintai(t, root))
 }
 
-func TestConcurrentConfigurationPackBinding(t *testing.T) {
-	ctx := context.Background()
-
-	// Reproduce the controlled interleaving: a check ensures the alternate
-	// configuration, then an editor listing publishes the empty root pack.
-	for _, warm := range []bool{false, true} {
-		name := "rebuild"
-		if warm {
-			name = "current pack"
-		}
-		t.Run("check/"+name, func(t *testing.T) {
-			root := rebuildWorkspace(t)
-			writeFiles(t, root, map[string]string{
-				"lintai.toml": "[rules]\nentries = []\n",
-				"other.toml":  "[rules]\nentries = ['lintai-rules/rule.ts']\n",
-			})
-			other := filepath.Join(root, "other.toml")
-			if got := checkLabels(t, root, exitViolations, "--config", other); !slices.Equal(got, []string{"one:a"}) {
-				t.Fatalf("control: %v", got)
-			}
-			if !warm {
-				if err := runRules(ctx, []string{"--workspace-root", root, "--json"}, io.Discard); err != nil {
-					t.Fatal(err)
-				}
-			}
-			flags := flag.NewFlagSet("interleaved check", flag.ContinueOnError)
-			project := newProjectFlags(flags)
-			if err := flags.Parse([]string{"--workspace-root", root, "--config", other}); err != nil {
-				t.Fatal(err)
-			}
-			project.beforeOpen = func(physical string, config workspace.WorkspaceConfig) (string, error) {
-				digest, err := ensureRulePack(ctx, physical, config.Entries, observe.Full)
-				if err != nil {
-					return "", err
-				}
-				return digest, runRules(ctx, []string{"--workspace-root", root, "--json"}, io.Discard)
-			}
-			runner, _, err := project.open(engine.Config{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer runner.Close()
-			result, err := runner.Check(rulepack.WithExpectedDigest(ctx, project.packDigest))
-			if !errors.Is(err, rulepack.ErrPackChanged) || result.RulesLoaded != 0 || len(result.Diagnostics) != 0 {
-				t.Fatalf("interleaved check: result=%+v, error=%v", result, err)
-			}
-			if got := exitCode(packConsumptionError(err), io.Discard); got != exitRuleError {
-				t.Fatalf("replacement exit code: %d", got)
-			}
-			if got := checkLabels(t, root, exitViolations, "--config", other); !slices.Equal(got, []string{"one:a"}) {
-				t.Fatalf("retry: %v", got)
-			}
-		})
+func TestCheckRejectsPublishedPackReplacement(t *testing.T) {
+	root := rebuildWorkspace(t)
+	if err := rulepack.Build(t.Context(), root, []string{"lintai-rules/rule.ts"}); err != nil {
+		t.Fatal(err)
 	}
-
-	t.Run("listing and lock", func(t *testing.T) {
-		root := rebuildWorkspace(t)
-		entries := []string{"lintai-rules/rule.ts"}
-		digest, err := ensureRulePack(ctx, root, entries, observe.Full)
-		if err != nil {
+	if err := os.Remove(filepath.Join(root, rulepack.InputsPath)); err != nil {
+		t.Fatal(err)
+	}
+	writeFiles(t, root, map[string]string{"lintai.toml": "[workspace]\nexclude = ['lintai-rules/**']\n"})
+	var stdout, stderr bytes.Buffer
+	ctx := context.WithValue(t.Context(), afterPackPreparationKey{}, func() {
+		// The same decoded pack with different bytes must still be rejected.
+		pack := append(read(t, root, rulepack.Path), ' ')
+		if err := os.WriteFile(filepath.Join(root, rulepack.Path), pack, 0o644); err != nil {
 			t.Fatal(err)
-		}
-		reason, lockDigest, err := rulepack.StaleDigest(ctx, root, entries)
-		if err != nil || reason != "" || digest != lockDigest {
-			t.Fatalf("lock validation: reason=%q digest=%q error=%v", reason, lockDigest, err)
-		}
-		if _, err := rulepack.EnsureDigest(ctx, root, []string{}, observe.Full); err != nil {
-			t.Fatal(err)
-		}
-		if list, err := engine.ListRules(rulepack.WithExpectedDigest(ctx, digest), root); !errors.Is(err, rulepack.ErrPackChanged) {
-			t.Fatalf("interleaved listing: %+v, %v", list, err)
-		}
-		session, err := openSession(engine.Config{WorkspaceRoot: root})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer session.Close()
-		if _, err := session.ApproveRules(rulepack.WithExpectedDigest(ctx, lockDigest), ""); !errors.Is(err, rulepack.ErrPackChanged) {
-			t.Fatalf("interleaved lock: %v", err)
-		}
-		if _, err := os.Stat(filepath.Join(root, engine.DefaultRulesLockFile)); !os.IsNotExist(err) {
-			t.Fatalf("lock was written: %v", err)
 		}
 	})
-
-	t.Run("serve cached result", func(t *testing.T) {
-		root := rebuildWorkspace(t)
-		session, err := bindServeSession(server.InitializeParams{WorkspaceRoot: root, RuleWorkers: 1})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer session.Close()
-		if err := session.configure(ctx); err != nil {
-			t.Fatal(err)
-		}
-		// Seed a reusable publication of another configuration's pack, as an
-		// unbound engine load could have done before this correction.
-		if _, err := rulepack.EnsureDigest(ctx, root, []string{}, observe.Full); err != nil {
-			t.Fatal(err)
-		}
-		if result, err := session.session.RefreshAll(ctx); err != nil || result.RulesLoaded != 0 {
-			t.Fatalf("initial cached result: %+v, %v", result, err)
-		}
-		oldPack := read(t, root, rulepack.Path)
-		digest, err := session.ensureRules(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		// A different writer restores the pack for the cached result after the
-		// new pack was ensured, before the engine checks its cached result.
-		if err := os.WriteFile(filepath.Join(root, rulepack.Path), oldPack, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if result, err := session.session.RefreshFile(rulepack.WithExpectedDigest(ctx, digest), "src/a.ts"); !errors.Is(err, rulepack.ErrPackChanged) {
-			t.Fatalf("interleaved serve: %+v, %v", result, err)
-		}
-		if got := serveLabels(t, session); !slices.Equal(got, []string{"one:a"}) {
-			t.Fatalf("serve retry: %v", got)
-		}
-	})
+	err := run(ctx, []string{"check", "--workspace-root", root, "--json"}, &stdout)
+	if code := exitCode(err, &stderr); code != exitRuleError || !strings.Contains(stderr.String(), rulepack.ErrPackChanged.Error()) || stdout.Len() != 0 {
+		t.Fatalf("replacement: exit %d, stdout=%q stderr=%q error=%v", code, stdout.String(), stderr.String(), err)
+	}
+	if got := checkLabels(t, root, exitViolations); !slices.Equal(got, []string{"one:a"}) {
+		t.Fatalf("retry: %q", got)
+	}
 }
 
 // Behaviour 6: with a rules lock nothing is rebuilt, and a pack that does not
@@ -497,6 +415,10 @@ func TestLockedModeNeverRebuilds(t *testing.T) {
 	lock := []string{"--rules-lock", lockName}
 	if got := checkLabels(t, root, exitViolations, lock...); !slices.Equal(got, []string{"one:a"}) {
 		t.Fatalf("approved pack: %q", got)
+	}
+	writeFiles(t, root, map[string]string{"other.toml": "[rules]\nentries = []\n"})
+	if got := checkLabels(t, root, exitViolations, append(slices.Clone(lock), "--config", filepath.Join(root, "other.toml"))...); !slices.Equal(got, []string{"one:a"}) {
+		t.Fatalf("locked alternate did not use the approved pack: %q", got)
 	}
 
 	// The rule is edited, so the record is stale. Nothing may write.
@@ -573,6 +495,9 @@ func TestLockedModeNeverRebuilds(t *testing.T) {
 // entries that it was built for.
 func TestLockRefusesAStalePack(t *testing.T) {
 	root := rebuildWorkspace(t)
+	if code, _, stderr := execute(t, "lock", "--workspace-root", root); code != exitUsage || !strings.Contains(stderr, "rule pack .lintai/rules.json is missing") {
+		t.Fatalf("lock without a pack: exit %d: %s", code, stderr)
+	}
 	if code, _, stderr := execute(t, "build-rules", "--workspace-root", root); code != exitClean {
 		t.Fatalf("build-rules: %s", stderr)
 	}

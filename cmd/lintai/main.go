@@ -586,6 +586,10 @@ func (p *projectFlags) open(options engine.Config) (*engine.Session, engine.Conf
 	return session, options, err
 }
 
+// afterPackPreparationKey is a test synchronization point between preparation
+// and consumption through the command's normal check path.
+type afterPackPreparationKey struct{}
+
 func runOnce(ctx context.Context, args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("lintai", flag.ContinueOnError)
 	project := newProjectFlags(flags)
@@ -606,9 +610,18 @@ func runOnce(ctx context.Context, args []string, stdout io.Writer) error {
 	if *explain && !*jsonOutput {
 		return fmt.Errorf("--explain requires --json")
 	}
+	var operationPack []byte
 	project.beforeOpen = func(physical string, config workspace.WorkspaceConfig) (string, error) {
 		if *rulesLock != "" {
 			return "", nil
+		}
+		if *project.config != "" && config.Entries != nil {
+			var err error
+			operationPack, err = rulepack.Compile(ctx, physical, config.Entries)
+			if failedRebuild(ctx, err) {
+				return "", &exitError{code: exitRuleError, message: "lintai: cannot rebuild the rule pack: " + err.Error()}
+			}
+			return "", err
 		}
 		return ensureRulePack(ctx, physical, config.Entries, observe.Full)
 	}
@@ -618,6 +631,12 @@ func runOnce(ctx context.Context, args []string, stdout io.Writer) error {
 	}
 	defer runner.Close()
 	ctx = rulepack.WithExpectedDigest(ctx, project.packDigest)
+	if operationPack != nil {
+		ctx = rulepack.WithOperationPack(ctx, operationPack)
+	}
+	if hook, ok := ctx.Value(afterPackPreparationKey{}).(func()); ok {
+		hook()
+	}
 	update := engine.SuppressionUpdate{All: *suppressAll, Rules: suppressRules, Prune: *pruneSuppressions}
 	var result engine.Result
 	if update.All || len(update.Rules) > 0 || update.Prune {
@@ -711,6 +730,9 @@ func runLock(ctx context.Context, args []string, stdout io.Writer) error {
 		}
 		if reason != "" {
 			return "", fmt.Errorf("the rule pack is stale: %s; run lintai build-rules first, so that the lock approves the current rules", reason)
+		}
+		if digest == "" {
+			return "", fmt.Errorf("rule pack %s is missing; run lintai build-rules", rulepack.Path)
 		}
 		return digest, nil
 	}

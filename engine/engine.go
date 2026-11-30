@@ -426,6 +426,8 @@ func (e *Session) analyzeWithEvidence(ctx context.Context, mode observe.Mode, st
 	defer ruleCatalog.close()
 	evidence.packDigest = ruleCatalog.digest
 	evidence.observations = ruleCatalog.observations
+	// An operation-local pack has no persistent observation to validate later.
+	evidence.reusable = !ruleCatalog.operationPack
 	if config.RulesLock != "" {
 		lock, err := ReadRulesLock(config.RulesLock)
 		if err != nil {

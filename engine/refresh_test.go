@@ -14,10 +14,61 @@ import (
 	"time"
 
 	"github.com/bigbizze/lintai/backend"
+	"github.com/bigbizze/lintai/backend/typescript"
 	"github.com/bigbizze/lintai/diagnostics"
 	"github.com/bigbizze/lintai/facts"
+	"github.com/bigbizze/lintai/internal/rulepack"
 	"github.com/bigbizze/lintai/observe"
 )
+
+func TestCommentOnlyRuleRebuildReusesEligiblePublication(t *testing.T) {
+	root := t.TempDir()
+	source := `export default {id:"sample", versionValue:1, reportPredicates:["v"],
+ programValue:{__lintaiKind:"fragment",text:'Decl v(M). v(M) :- ts.module_path(M, "src/a.ts").'},
+ messageFn:()=>"finding"};` + "\n"
+	writeTestFile(t, root, "lintai-rules/rule.ts", source)
+	writeTestFile(t, root, "src/a.ts", "export const a = 1;\n")
+	writeTestFile(t, root, "tsconfig.json", `{"include":["src/**/*.ts"]}`)
+	session := openTestSession(t, Config{WorkspaceRoot: root}, typescript.New(typescript.Options{
+		Files: typescript.FileScopeTsconfig, WorkspaceExcludes: []string{"lintai-rules/**"},
+	}))
+	var ensurer rulepack.Ensurer
+	var previous *publishedResult
+	var publications int
+	refresh := func() {
+		t.Helper()
+		digest, err := ensurer.EnsureDigest(t.Context(), root, []string{"lintai-rules/rule.ts"}, observe.Quick)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := session.RefreshAll(rulepack.WithExpectedDigest(t.Context(), digest)); err != nil {
+			t.Fatal(err)
+		}
+		if session.currentResult != previous {
+			publications++
+			previous = session.currentResult
+		}
+	}
+	refresh()
+	if publications != 1 || !previous.reusable || !reflect.DeepEqual(previous.result.AnalyzedFiles, []string{"src/a.ts"}) {
+		t.Fatalf("initial publication: count=%d, result=%+v", publications, previous)
+	}
+	pack, err := os.ReadFile(filepath.Join(root, rulepack.Path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := os.ReadFile(filepath.Join(root, rulepack.InputsPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, root, "lintai-rules/rule.ts", source+"// discarded comment\n")
+	refresh()
+	rebuilt, err := os.ReadFile(filepath.Join(root, rulepack.Path))
+	updatedRecord, recordErr := os.ReadFile(filepath.Join(root, rulepack.InputsPath))
+	if err != nil || recordErr != nil || !reflect.DeepEqual(pack, rebuilt) || reflect.DeepEqual(record, updatedRecord) || publications != 1 {
+		t.Fatalf("comment rebuild: pack error=%v, record error=%v, publications=%d", err, recordErr, publications)
+	}
+}
 
 type refreshProducer struct {
 	*parallelFixtureProducer

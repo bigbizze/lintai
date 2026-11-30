@@ -64,9 +64,10 @@ const (
 )
 
 type ruleCatalog struct {
-	rules        []*ruleRecord
-	observations observe.Set
-	digest       string
+	rules         []*ruleRecord
+	observations  observe.Set
+	digest        string
+	operationPack bool
 }
 
 type ruleEntry struct {
@@ -82,12 +83,15 @@ func openRuleCatalog(ctx context.Context, workspaceRoot string, session *Session
 	if err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return nil, fmt.Errorf("rule pack %s is missing; run lintai build-rules", rulepack.Path)
-	}
-	if err != nil {
-		return nil, err
+	data, operationPack := rulepack.OperationPack(ctx)
+	if !operationPack {
+		data, err = os.ReadFile(path)
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("rule pack %s is missing; run lintai build-rules", rulepack.Path)
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	sum := sha256.Sum256(data)
 	digest := hex.EncodeToString(sum[:])
@@ -98,11 +102,14 @@ func openRuleCatalog(ctx context.Context, workspaceRoot string, session *Session
 	if err != nil {
 		return nil, err
 	}
-	obs, err := observe.New([]observe.Record{{Kind: observe.Content, Path: path, Value: observe.Value(digest)}})
-	if err != nil {
-		return nil, err
+	var obs observe.Set
+	if !operationPack {
+		obs, err = observe.New([]observe.Record{{Kind: observe.Content, Path: path, Value: observe.Value(digest)}})
+		if err != nil {
+			return nil, err
+		}
 	}
-	catalog := &ruleCatalog{digest: "sha256:" + digest, observations: obs}
+	catalog := &ruleCatalog{digest: "sha256:" + digest, observations: obs, operationPack: operationPack}
 	active := make(map[string]*ruleEntry, len(pack.Entries))
 	for _, item := range pack.Entries {
 		var retained *ruleEntry
