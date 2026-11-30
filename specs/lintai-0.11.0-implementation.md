@@ -95,7 +95,7 @@ Each item has a test in section 10. If a design choice during implementation wou
 - **Internal predicates.** A helper names its internal predicates `<output>__<suffix>`, where `<output>` is the helper's primary output option. The double underscore is reserved for helpers. Two calls with the same output name produce a duplicate `Decl`, which the engine already reports at program analysis. Before writing the helpers, confirm with a one-line engine test that Mangle accepts `__` inside a predicate name; no 0.10.0 code uses one. If it does not, use `_x_` as the reserved separator everywhere this document says `__`.
 - **Declarations.** A helper emits a `Decl` for every predicate it defines. The caller declares the predicates it passes in.
 - **Scope in every clause.** No clause may range over the whole workspace. Each clause that reads a `ts.` relation also contains the caller's scope or input predicate, placed first in the body.
-- **Reason values.** Reasons are the fixed strings listed below. They are part of the helper's contract and are covered by tests.
+- **Reason values.** Export resolution uses the fixed strings listed below. Call declaration issues pass through the producer's reason names as strings, and use a fixed fallback for missing evidence.
 
 ### 4.4 `resolveExportedDecl(options)`
 
@@ -134,12 +134,10 @@ Options: `scope` (caller predicate, arity 1: file), `out` (predicate to define, 
 
 ```
 Decl O(Site, File).
-O(S, F) :- SC(F), ts.location(S, F, _, _, _, _), ts.site_owner(S, _), ts.call_edge(S, _).
-O(S, F) :- SC(F), ts.location(S, F, _, _, _, _), ts.external_call(S, _, _, _).
-O(S, F) :- SC(F), ts.location(S, F, _, _, _, _), ts.call_unresolved(S).
+O(S, F) :- SC(F), ts.site(S, F), ts.call_site(S).
 ```
 
-The hand-written rule first collects every call site in the workspace and then filters by file. The helper has no unscoped intermediate predicate.
+Select all supported invocations in the scoped files, including module-level calls and calls in instance field initializers that have no ordinary function owner. Exclude function-valued argument sites that are not invocations.
 
 ### 4.6 `callDeclarationIssues(options)`
 
@@ -151,17 +149,15 @@ I__declared(S) :- SI(S, _), ts.call_declaration(S, _).
 Decl I__incomplete(Site).
 I__incomplete(S) :- SI(S, _), ts.call_declaration_incomplete(S, _).
 Decl I(Site, File, Reason).
-I(S, F, "unresolved") :- SI(S, F), ts.call_declaration_incomplete(S, /unresolved).
-I(S, F, "synthetic") :- SI(S, F), ts.call_declaration_incomplete(S, /synthetic).
-I(S, F, "unsupported") :- SI(S, F), ts.call_declaration_incomplete(S, /unsupported).
+I(S, F, Reason) :- SI(S, F), ts.call_declaration_incomplete(S, R), Reason = fn:string:replace(fn:name:to_string(R), "/", "", 1).
 I(S, F, "missing declaration") :- SI(S, F), !I__declared(S), !I__incomplete(S).
 ```
 
-Add a Go test that reads the allowed names of the `Reason` argument of `call_declaration_incomplete` from `backend/typescript/schema.mg` and fails when the helper does not cover one. The same test covers nothing else; it exists so that a new reason cannot be added to the schema without the helper failing closed on it.
+The helper passes through every incompleteness reason with only its leading slash removed. The current producer emits `unresolved`, `synthetic` and `unsupported`. A behavioral test also exercises a future reason and the `missing declaration` fallback.
 
 ### 4.7 The ported rule
 
-Keep the hand-written rule as `testdata/call-provenance/writer-policy-manual.ts`, unchanged. Replace `testdata/call-provenance/writer-policy.ts` with:
+Keep the hand-written rule as `testdata/call-provenance/writer-policy-manual.ts`, selecting the same scoped invocations and passing through incompleteness reasons. Replace `testdata/call-provenance/writer-policy.ts` with:
 
 ```ts
 import { dl, rule } from "@lintai/sdk";
@@ -202,6 +198,8 @@ export default rule("arch.no-writer-write")
 			: `Cannot establish Writer.write policy: ${row.Reason}`,
 	);
 ```
+
+The fixture uses a concrete `Writer` class and calls its `write` method from an instance field initializer without an attributable owner. The helper and manual rules both report the located violation.
 
 ### 4.8 Documentation
 
@@ -408,10 +406,10 @@ Create `CHANGELOG.md` at the repository root with a 0.11.0 entry, and add a "Mig
 ### Helpers
 
 - `packages/sdk/src/ts.test.ts`: exact generated text for each helper; `TypeError` for an invalid predicate name, a name containing `__`, an empty `kinds` array and a non-`Name` `space`.
-- `TestDeclaredWriterCapabilityPolicy` runs both `writer-policy.ts` and `writer-policy-manual.ts` on every fixture. The two must produce findings with the same rule, assertion, file and range. Messages must be equal except for the two reasons renamed in section 4.4.
+- `TestDeclaredWriterCapabilityPolicy` runs both `writer-policy.ts` and `writer-policy-manual.ts` on every fixture. The two must produce findings with the same rule, assertion, file and range. Messages must be equal except for the two reasons renamed in section 4.4. A concrete instance-field call must produce a located forbidden finding.
 - A fixture with two `owner_entry` rows, one of which does not exist, reports "missing export" with the helper version.
-- The schema-coverage test of section 4.6.
-- Behaviour 8: every existing rule fixture and golden file passes without edits other than the port above.
+- The behavioral tests of section 4.6 cover current and future incompleteness reasons and the missing-declaration fallback.
+- Behaviour 8: existing rule fixtures and golden files pass, apart from the writer fixture and reference changes described above.
 
 ### Host rules
 

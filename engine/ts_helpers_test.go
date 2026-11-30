@@ -3,15 +3,13 @@ package engine
 import (
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 
-	"codeberg.org/TauCeti/mangle-go/ast"
 	"codeberg.org/TauCeti/mangle-go/factstore"
-	"codeberg.org/TauCeti/mangle-go/parse"
 	"github.com/bigbizze/lintai/backend/typescript"
 	"github.com/bigbizze/lintai/diagnostics"
+	"github.com/bigbizze/lintai/facts"
 	"github.com/bigbizze/lintai/internal/rulepack"
 	"github.com/bigbizze/lintai/internal/testpack"
 	"github.com/bigbizze/lintai/runtime"
@@ -71,83 +69,32 @@ out(X) :- out__x(X), !none__y(X).`,
 	}
 }
 
-// uncoveredCallDeclarationReasons returns each reason that no clause of the call_issue predicate
-// selects with ts.call_declaration_incomplete(_, /reason).
-func uncoveredCallDeclarationReasons(t *testing.T, program string, reasons []string) []string {
-	t.Helper()
-	unit, err := parse.Unit(strings.NewReader(splitConstantTerminators(program)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	covered := map[string]bool{}
-	for _, clause := range unit.Clauses {
-		if clause.Head.Predicate.Symbol != "call_issue" || clause.Head.Predicate.Arity != 3 {
-			continue
-		}
-		for _, premise := range clause.Premises {
-			atom, ok := premise.(ast.Atom)
-			if !ok || atom.Predicate.Symbol != "ts.call_declaration_incomplete" || len(atom.Args) != 2 {
-				continue
-			}
-			if name, ok := atom.Args[1].(ast.Constant); ok && name.Type == ast.NameType {
-				covered[strings.TrimPrefix(name.Symbol, "/")] = true
-			}
-		}
-	}
-	var missing []string
-	for _, reason := range reasons {
-		if !covered[reason] {
-			missing = append(missing, reason)
-		}
-	}
-	return missing
-}
-
-// callDeclarationIssues must fail closed on every reason that the schema allows. When a reason
-// is added to call_declaration_incomplete in backend/typescript/schema.mg, a call with that
-// reason would otherwise pass the policy unnoticed.
-func TestCallDeclarationIssuesCoverEverySchemaReason(t *testing.T) {
-	description, err := typescript.New().Describe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var reasons []string
-	for _, relation := range description.BaseRelations {
-		if relation.Predicate.Name != "ts.call_declaration_incomplete" {
-			continue
-		}
-		for _, argument := range relation.Arguments {
-			if argument.Name == "Reason" {
-				reasons = argument.AllowedNames
-			}
-		}
-	}
-	if len(reasons) == 0 {
-		t.Fatal("backend/typescript/schema.mg lists no allowed Reason names for call_declaration_incomplete")
-	}
+// Current producer fixtures cover the known reasons. These two cases need supplied facts:
+// a reason not yet in the schema and a site with no declaration evidence at all.
+func TestCallDeclarationIssuesPropagateReasonsAndFallback(t *testing.T) {
 	program := sdkHelperProgramText(t, `import { dl, rule } from "@lintai/sdk";
 import { callDeclarationIssues } from "@lintai/sdk/ts";
 export default rule("t.call-declaration-issues").version(1)
 	.program(dl`+"`"+`
-		Decl call_site(Site, File) descr [extensional()].
-		${callDeclarationIssues({ sites: "call_site", issue: "call_issue" })}
+		Decl selected(Site, File) descr [extensional()].
+		${callDeclarationIssues({ sites: "selected", issue: "call_issue" })}
+		Decl future_ok().
+		future_ok() :- call_issue("ts:future", "scope.ts", "future/detail"), !call_issue("ts:future", "scope.ts", "missing declaration").
+		Decl fallback_ok().
+		fallback_ok() :- call_issue("ts:missing", "scope.ts", "missing declaration").
 	`+"`"+`)
 	.report("call_issue").message(() => "x");
 `)
-	if missing := uncoveredCallDeclarationReasons(t, program, reasons); len(missing) > 0 {
-		t.Fatalf("callDeclarationIssues does not select these reasons of call_declaration_incomplete: %q (schema: %q)", missing, reasons)
+	// The store bypasses schema validation to model a future producer reason.
+	base, err := testStore([]testFact{{"ts.call_declaration_incomplete", []facts.Value{facts.String("ts:future"), facts.Name("future/detail")}}})
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	// The check has to notice a gap in either direction.
-	gap := strings.Replace(program, "ts.call_declaration_incomplete(S, /synthetic)", "ts.call_declaration_incomplete(S, /unsupported)", 1)
-	if gap == program {
-		t.Fatal("the generated program has no clause for the synthetic reason")
-	}
-	if missing := uncoveredCallDeclarationReasons(t, gap, reasons); !slices.Equal(missing, []string{"synthetic"}) {
-		t.Fatalf("a program without the synthetic clause: uncovered reasons = %q, want [synthetic]", missing)
-	}
-	if missing := uncoveredCallDeclarationReasons(t, program, append(slices.Clone(reasons), "added_to_the_schema")); !slices.Equal(missing, []string{"added_to_the_schema"}) {
-		t.Fatalf("a new schema reason: uncovered reasons = %q, want [added_to_the_schema]", missing)
+	catalog, declarations := typeScriptCatalogForTest(t)
+	output := runtime.ProgramOutput{Text: program, Facts: map[string][][]any{"selected": {{"ts:future", "scope.ts"}, {"ts:missing", "scope.ts"}}}}
+	_, perr := evaluateProgram(base, catalog, declarations, nil, nil, []string{"ts"}, output, nil, []string{"future_ok", "fallback_ok"}, evalOptions{})
+	if perr != nil {
+		t.Fatalf("evaluate helper in phase %s: %v", perr.phase, perr)
 	}
 }
 

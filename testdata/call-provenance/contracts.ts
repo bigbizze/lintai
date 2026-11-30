@@ -1,8 +1,8 @@
 export interface Reader {
 	read(): void;
 }
-export interface Writer {
-	write(): void;
+export class Writer {
+	write(): void {}
 }
 export type { Writer as PublicWriter };
 export interface Other {

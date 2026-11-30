@@ -117,7 +117,7 @@ These rules apply to all three helpers:
 - **Internal predicates.** A helper names each predicate that only it uses `<output>__<suffix>`, where `<output>` is its main output option. The double underscore is reserved for helpers, so do not use `__` in your own predicate names. Two calls with the same output name define the same predicate twice, and program analysis reports a duplicate `Decl`.
 - **Declarations.** A helper writes a `Decl` for each predicate that it defines. You declare the predicates that you pass in.
 - **Scope.** No clause ranges over the whole workspace. Each clause that reads a `ts.` relation also reads the predicate that you pass in, first in its body.
-- **Reasons.** The reason strings below are fixed. A rule can match them.
+- **Reasons.** Export resolution uses the fixed reason strings below. Call declaration issues pass through producer reasons as strings and use a fixed fallback for missing evidence.
 
 #### `resolveExportedDecl(options)`
 
@@ -163,7 +163,7 @@ Collects the call sites in the files that you name. It does not collect every ca
 | `scope` | Your predicate with one argument: a file. |
 | `out` | Name of the predicate to define. |
 
-`<out>(Site, File)` holds for each call site in a scoped file that has a collected callee, an external declared target or an unresolved target.
+`<out>(Site, File)` holds for each supported invocation in a scoped file. It includes module-level calls and calls in instance field initializers even when no owner can be attributed. Function-valued argument sites that are not invocations are excluded.
 
 #### `callDeclarationIssues(options)`
 
@@ -178,10 +178,10 @@ The helper defines `<issue>(Site, File, Reason)`. It also defines `<issue>__decl
 
 | Reason | Meaning |
 |---|---|
-| `"unresolved"`, `"synthetic"`, `"unsupported"` | The site has `ts.call_declaration_incomplete` with that reason. |
+| Producer reason, such as `"unresolved"`, `"synthetic"` or `"unsupported"` | The site has `ts.call_declaration_incomplete` with that name. The helper converts the name to a string and removes its leading slash. |
 | `"missing declaration"` | The site has neither `ts.call_declaration` nor `ts.call_declaration_incomplete`. |
 
-The helper covers every reason that `backend/typescript/schema.mg` allows for `call_declaration_incomplete`. A Go test fails when a reason is added to the schema and the helper does not cover it.
+The helper passes through all incompleteness reasons, including reasons added by a future producer.
 
 #### Example
 
