@@ -22,7 +22,7 @@ export const programLocation = {
 	end: { line: 1, column: 0 },
 };
 
-export function toReport(finding: Readonly<Finding>): Report {
+export function toReport(finding: Readonly<Finding>, suffix = ""): Report {
 	const range = finding.range;
 	return {
 		loc: range
@@ -31,6 +31,6 @@ export function toReport(finding: Readonly<Finding>): Report {
 					end: { line: range[2], column: range[3] - 1 },
 				}
 			: programLocation,
-		message: `[${finding.ruleId}/${finding.assertionId}] ${finding.message}`,
+		message: `[${finding.ruleId}/${finding.assertionId}] ${finding.message}${suffix}`,
 	};
 }

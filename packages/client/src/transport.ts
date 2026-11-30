@@ -118,7 +118,9 @@ export class NativeServeTransport implements ServeTransport {
 	close(failed = false): void {
 		if (this.closed) return;
 		this.closed = true;
-		if (failed) this.child.kill();
+		// A process that did not start has no pid. On Node 22, kill() then
+		// signals the process group of the caller.
+		if (failed && this.child.pid !== undefined) this.child.kill();
 		if (!this.stdin.destroyed) this.stdin.end();
 	}
 

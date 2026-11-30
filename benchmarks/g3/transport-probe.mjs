@@ -1,11 +1,16 @@
 #!/usr/bin/env node
 // Count framed traffic while forwarding the installed CLI's bytes unchanged.
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
 import path from "node:path";
 
 const trace = (key, value) => appendFileSync(process.env.G3_TRACE, `${key} ${value}\n`);
 const binary = path.join(process.env.G3_INSTALL, "node_modules", ".bin", "lintai");
+// Only serve carries frames. Any other command, such as the rule listing that a
+// plugin reads when it is created, runs unchanged.
+if (process.argv[2] !== "serve") {
+	process.exit(spawnSync(binary, process.argv.slice(2), { stdio: "inherit" }).status ?? 1);
+}
 const child = spawn(binary, process.argv.slice(2), { stdio: ["pipe", "pipe", "inherit"] });
 
 function observe(stream, requests) {
