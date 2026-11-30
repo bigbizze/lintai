@@ -8,7 +8,6 @@ import {
 	type Finding,
 	LintAIClient,
 	type LintaiOptions,
-	MissingRulePackError,
 	type RuleListing,
 	type RuleSeverity,
 	type RuleStatus,
@@ -263,15 +262,15 @@ function registryOf(
 	return { rules: [...rules.values()].sort(byId), collisions, problems: messages };
 }
 
-// Only listing.rules gets host rules. An ID that appears only in listing.errors
-// has no listed severity, so it gets none. If that rule loads later, its
-// findings are orphans. lintai/analysis reports every listing error.
+// An entry in listing.errors has no listed severity, so it gets no host rule.
+// The current analysis reports any errors; the listing only records that the
+// registry may be incomplete until the linter restarts.
 function registryOfListing(listing: RuleListing, reserved: ReadonlySet<string>): Registry {
-	const messages = listing.errors.map((item) =>
-		item.path
-			? `[lintai] rule file ${item.path} could not be loaded: ${item.message}`
-			: `[lintai] ${item.message}`,
-	);
+	const messages = listing.errors.length
+		? [
+				"[lintai] Rule registration was incomplete when the plugin was created. Fix any rule loading errors and restart the linter to register all rules.",
+			]
+		: [];
 	return registryOf(listing.rules, messages, reserved);
 }
 
@@ -369,13 +368,10 @@ export function createBulkHint(
 	};
 }
 
-const failedListing = (detail: string) =>
-	`lintai rules failed, so the plugin registered no lintai/<id> rule. Fix the problem, then restart the linter or the editor's language server: ${detail}`;
-
 /**
  * Rules that analyze live (one validated request per visit) or once per
  * invocation. They read the rule IDs once, with `lintai rules --json`, when
- * they are created. With a rules lock and no pack on disk, that throws.
+ * they are created. A failed listing throws during creation.
  */
 export function createLintaiRules(options: LintaiOptions, host: HostOptions = {}) {
 	const session = openSession(options, host.linuxSpawner ?? false, options.enabled !== false);
@@ -388,15 +384,7 @@ export function createLintaiRules(options: LintaiOptions, host: HostOptions = {}
 		);
 	const reserved = new Set(host.reserved);
 	const readRegistry = (): Registry => {
-		let listing: RuleListing;
-		try {
-			listing = session.list();
-		} catch (error) {
-			if (error instanceof MissingRulePackError) throw error;
-			const detail = error instanceof Error ? error.message : String(error);
-			return registryOf([], problemsForHost([failedListing(detail)]), reserved);
-		}
-		const read = registryOfListing(listing, reserved);
+		const read = registryOfListing(session.list(), reserved);
 		return { ...read, problems: problemsForHost(read.problems) };
 	};
 	let registry: Registry;

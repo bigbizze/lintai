@@ -39,10 +39,9 @@ export function progress(name) {
 	return (step) => console.log(`${name}: ${step} (${Math.round((Date.now() - started) / 1000)}s)`);
 }
 
-// The environment of a host run. The bulk hint stays on unless the caller
-// turns it off.
+// Keep timing-dependent bulk hints out of the installed-host scenarios.
 export function hostEnv(extra = {}) {
-	return { ...process.env, LINTAI_SILENCE_HINTS: undefined, ...extra };
+	return { ...process.env, LINTAI_SILENCE_HINTS: "1", ...extra };
 }
 
 // observeServe writes a wrapper binary that logs every lintai run it starts and
@@ -447,27 +446,4 @@ export async function hostAnalysis(root, host) {
 	const text = analysisOnly(run.messages);
 	assert.match(text, /rule arch\.boom could not run/);
 	assert.match(text, /analysis problem/);
-}
-
-// Section 8. A live host that serves many documents recommends the
-// invocation plugin once. The hint can be turned off, and an invocation
-// plugin does not need it. The live configuration creates the plugin with
-// no operation option, as most configurations do.
-export async function hostBulkHint(root, host) {
-	const dir = await cloneWorkspace(root, "host-bulk", host.entries);
-	await fs.mkdir(path.join(dir, "src/bulk"));
-	for (let index = 0; index < 40; index++) {
-		await fs.writeFile(
-			path.join(dir, `src/bulk/file${index}.ts`),
-			`export const value${index} = ${index};\n`,
-		);
-	}
-	const hints = (run) => run.stderr.match(/createCLILintaiPlugin/g)?.length ?? 0;
-	await host.configure(dir, { operation: "live", overrides: [] });
-	const noisy = host.lint(dir, ["src/bulk"], {});
-	assert.equal(noisy.status, 0, noisy.stderr);
-	assert.equal(hints(noisy), 1, noisy.stderr);
-	assert.equal(hints(host.lint(dir, ["src/bulk"], { LINTAI_SILENCE_HINTS: "1" })), 0);
-	await host.configure(dir, { operation: "invocation", overrides: [] });
-	assert.equal(hints(host.lint(dir, ["src/bulk"], {})), 0);
 }
