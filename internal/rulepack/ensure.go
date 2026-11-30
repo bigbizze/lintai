@@ -43,8 +43,8 @@ func (e *Ensurer) Ensure(ctx context.Context, root string, entries []string, mod
 }
 
 // EnsureDigest returns the identity of the pack it built or validated. With no
-// configured entries the prebuilt pack is intentionally unrestricted, so the
-// identity is empty and the inputs record is not read.
+// configured entries it hashes the prebuilt pack without reading the inputs
+// record, so consumption can detect a replacement after preparation.
 func EnsureDigest(ctx context.Context, root string, entries []string, mode observe.Mode) (string, error) {
 	return new(Ensurer).EnsureDigest(ctx, root, entries, mode)
 }
@@ -56,10 +56,10 @@ func (e *Ensurer) EnsureDigest(ctx context.Context, root string, entries []strin
 		return "", err
 	}
 	if entries == nil {
-		_, err := os.Stat(filepath.Join(root, filepath.FromSlash(Path)))
+		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(Path)))
 		switch {
 		case err == nil:
-			return "", nil
+			return packDigest(data), nil
 		case errors.Is(err, fs.ErrNotExist):
 			return "", ErrNoEntries
 		}
@@ -84,8 +84,8 @@ func Stale(ctx context.Context, root string, entries []string) (string, error) {
 	return reason, err
 }
 
-// StaleDigest also returns the validated pack identity, if a record exists and
-// is current. Without a record the prebuilt pack remains unrestricted.
+// StaleDigest also returns the validated pack identity. Without a record it
+// hashes the prebuilt pack, while leaving its freshness unrestricted.
 func StaleDigest(ctx context.Context, root string, entries []string) (reason, digest string, err error) {
 	root, err = filepath.Abs(root)
 	if err != nil {
@@ -94,7 +94,17 @@ func StaleDigest(ctx context.Context, root string, entries []string) (reason, di
 	ensurer := new(Ensurer)
 	reason, found, err := ensurer.assess(ctx, root, entries, observe.Full)
 	if !found {
-		return "", "", err
+		if err != nil {
+			return "", "", err
+		}
+		data, readErr := os.ReadFile(filepath.Join(root, filepath.FromSlash(Path)))
+		if errors.Is(readErr, fs.ErrNotExist) {
+			return "", "", nil // The consumer reports the missing pack.
+		}
+		if readErr != nil {
+			return "", "", readErr
+		}
+		return "", packDigest(data), nil
 	}
 	if reason != "" || err != nil {
 		return reason, "", err

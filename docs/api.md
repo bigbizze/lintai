@@ -616,7 +616,7 @@ An entry that fails to initialize, has an invalid shape, or shares an ID with an
 `lintai` and `lintai check` use the same analysis flags:
 
 - `--workspace-root`
-- `--config <file>`: choose a `lintai.toml` file, relative to the invocation directory. See [Snapshot scope](#snapshot-scope). In unlocked mode, `check` rebuilds the rule pack for the `[rules].entries` of this file. `serve`, `rules` and `build-rules` have no `--config` option and use the workspace-root `lintai.toml`, so a later editor request rebuilds the pack for the root entries again.
+- `--config <file>`: choose a `lintai.toml` file, relative to the invocation directory. See [Snapshot scope](#snapshot-scope). In unlocked mode, when the file declares `[rules].entries`, `check` compiles those entries into a pack for that operation in memory. It leaves the workspace's published pack and sidecar untouched. With no entries key, it uses the published pack. `serve`, `rules` and `build-rules` use the workspace-root `lintai.toml`.
 - `--exclude`: a glob, relative to the workspace root, of files to leave out of the snapshot unless explicitly selected. Repeat the flag for more globs.
 - `--source <file>`: add an exact source file, relative to the workspace root or an absolute path inside it. Repeat the flag for more files.
 - `--files`: `tsconfig` or `walk`; absent configuration defaults to `tsconfig`. See [Snapshot scope](#snapshot-scope).
@@ -713,14 +713,14 @@ lintai treats a broken file as a configuration error and exits with code 2. That
 
 In unlocked mode, lintai makes sure that `.lintai/rules.json` is current before it uses the pack. The `lintai` command does this itself and starts no Node process.
 
-- `lintai check` does it before it opens the analysis session.
+- `lintai check` prepares its pack before it opens the analysis session. An explicit configuration with an entries list gets an operation-local pack.
 - `lintai rules` does it before it lists the rules.
-- `lintai serve` does it on every request, before the request goes to the analysis session. An edit to a rule file takes effect on the next editor request. When a rebuild gives the same pack bytes, the session reuses its cached result.
+- `lintai serve` does it on every request, before the request goes to the analysis session. An edit to a rule file takes effect on the next editor request. If a rebuild gives the same pack bytes, the session can reuse its cached result when its other inputs and reuse conditions also remain valid. A rule source that is also an analyzed source can still invalidate the result.
 - `lintai build-rules` always rebuilds.
 
 With a rules lock, `check`, `serve` and `rules` never rebuild the pack and never read the sidecar file. Verification of the pack, the policy and the suppression allowances still happens before any rule code runs.
 
-Every build writes `.lintai/rules.inputs.json` after the pack. The file records the lintai version that built the pack, the rule ABI, the sorted entries, the SHA-256 digest of the pack and the SHA-256 digest of every file that the build read. The file is local. It is not part of the pack digest or the lock. Add it to `.gitignore`.
+Each build of the workspace's published pack writes `.lintai/rules.inputs.json` after the pack. The file records the lintai version that built the pack, the rule ABI, the sorted entries, the SHA-256 digest of the pack and the SHA-256 digest of every file that the build read. The file is local. It is not part of the pack digest or the lock. Add it to `.gitignore`. An unlocked check with an explicit `--config` and an entries list compiles a separate operation-local pack and writes neither published file.
 
 lintai rebuilds the pack when any of these is true:
 
@@ -734,12 +734,12 @@ A change that alters module resolution without changing a file that the build re
 Failures:
 
 - **Build error.** The build writes nothing until every entry compiles, so the previous pack stays on disk. The command does not use it. `check` and `rules` print the error and exit with code 3. `serve` returns the error for the request, and the host plugin shows it through `lintai/analysis`.
-- **Read-only workspace.** When a rebuild is needed and lintai cannot write the pack, the command fails and names the path. There is no in-memory fallback. A current pack needs no write, so a read-only workspace with a current pack works.
-- **Concurrent rebuilds.** The rule listing of a plugin, `serve` and a `check` in a terminal can rebuild at the same time. The build is deterministic and each write replaces the file in one step, so the last writer leaves the same bytes.
+- **Read-only workspace.** When a published pack needs rebuilding and lintai cannot write it, the command fails and names the path. A current pack needs no write. An explicit configuration with entries uses an operation-local pack and does not need to write the published pack.
+- **Concurrent rebuilds.** The rule listing of a plugin, `serve` and a `check` in a terminal can rebuild at the same time. Each published file is replaced in one step. Each unlocked operation binds the exact bytes it prepared or validated; if a different published pack is seen when it is opened, the operation fails and can be retried. Explicit configurations with entries use their own in-memory pack.
 
-Without a `lintai.toml`, or with no `[rules].entries` key, lintai does not rebuild. A pack that is already on disk keeps working, and lintai does not read the sidecar. With no pack, the command fails with the error "configure [rules].entries in lintai.toml" and exit code 2. `entries = []` is an empty list, not a missing key, so lintai builds an empty pack.
+Without a `lintai.toml`, or with no `[rules].entries` key, lintai does not rebuild. A pack that is already on disk keeps working, and lintai does not read the sidecar. With no pack, the command fails with the error "configure [rules].entries in lintai.toml" and exit code 2. `entries = []` is an empty list, not a missing key, so lintai builds an empty pack for the selected configuration.
 
-`check --config <file>` rebuilds the pack for the entries of that file. `serve`, `rules` and `build-rules` use the workspace-root `lintai.toml`.
+`check --config <file>` compiles the file's entries into an operation-local pack when the entries key is present. `serve`, `rules` and `build-rules` use the workspace-root `lintai.toml` and its published pack.
 
 The `engine` package does not rebuild. See the [Go API](go-api.md).
 
@@ -985,6 +985,6 @@ These changes can require an edit in your project. The [changelog](../CHANGELOG.
 5. **Workspace result and captures.** The `diagnostics/workspace` result has a required `rules` array, and `LintaiCapture` has a `rules` property. Code that builds either one by hand must add it.
 6. **Captured plugin problems.** `createCapturedLintaiPlugin(capture)` now reports each entry of `capture.problems` through `lintai/analysis` on every visit. 0.10.0 reported none on a visit. `capture.problems` still holds the same list, also when no file is visited. If your tool shows `capture.problems` and the lint results of the files, each problem now appears in both. Show `capture.problems` once for the operation, and do not count the repeats in the file results as new problems. See [Programmatic captures](#programmatic-captures).
 7. **Reserved rule ID.** A rule can no longer have the ID `analysis`. Rename the rule.
-8. **`lintai check --config <file>`.** In unlocked mode, `check` rebuilds the pack for the `[rules].entries` of that file. In 0.10.0 it used the pack that was on disk.
+8. **`lintai check --config <file>`.** In unlocked mode, `check` compiles the file's `[rules].entries` for that operation without changing the published pack. In 0.10.0 it used the pack that was on disk.
 9. **Reason text.** This applies only to a rule that you port to the [fail-closed helpers](#fail-closed-helpers). Two reasons say "declaration" where a hand-written rule may have said something else, for example "owner". Update any code that matches those strings.
 10. **Node and ESLint ranges.** Node 22 and ESLint 9 are supported again, beside Node 26 and ESLint 10. 0.10.0 required Node 26 and ESLint 10. The requirement of your linter still applies. See [Install and Caveats](install.md#requirements-and-caveats).

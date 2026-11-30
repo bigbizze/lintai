@@ -70,27 +70,58 @@ func Build(ctx context.Context, root string, names []string) error {
 	return err
 }
 
+// Compile builds a pack for one operation without publishing it or a sidecar.
+func Compile(ctx context.Context, root string, names []string) ([]byte, error) {
+	data, _, err := compilePack(ctx, root, names)
+	return data, err
+}
+
 // build returns the identity of the bytes it published, even if another
 // builder replaces the shared path before this call returns.
 func build(ctx context.Context, root string, names []string) (string, error) {
-	if names == nil {
-		return "", ErrNoEntries
-	}
 	root, err := filepath.Abs(root)
 	if err != nil {
 		return "", err
 	}
-	workspace, err := os.OpenRoot(root)
+	data, record, err := compilePack(ctx, root, names)
 	if err != nil {
 		return "", err
 	}
-	defer workspace.Close()
 	output := filepath.Join(root, Path)
+	if err := os.MkdirAll(filepath.Dir(output), 0755); err != nil {
+		return "", fmt.Errorf("update %s: %w", output, err)
+	}
+	if err := publish(ctx, output, data, "rule pack"); err != nil {
+		return "", err
+	}
+	encoded, err := encodeInputs(record)
+	if err != nil {
+		return "", err
+	}
+	if err := publish(ctx, filepath.Join(root, InputsPath), encoded, "rule inputs"); err != nil {
+		return "", err
+	}
+	return record.Pack, nil
+}
+
+func compilePack(ctx context.Context, root string, names []string) ([]byte, inputsRecord, error) {
+	if names == nil {
+		return nil, inputsRecord{}, ErrNoEntries
+	}
+	root, err := filepath.Abs(root)
+	if err != nil {
+		return nil, inputsRecord{}, err
+	}
+	workspace, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, inputsRecord{}, err
+	}
+	defer workspace.Close()
 	names = slices.Sorted(slices.Values(names))
 	seen := make(entryNames)
 	for _, name := range names {
 		if err := seen.add(name); err != nil {
-			return "", err
+			return nil, inputsRecord{}, err
 		}
 	}
 	var pack Pack
@@ -102,34 +133,21 @@ func build(ctx context.Context, root string, names []string) (string, error) {
 		}
 	}
 	if err != nil {
-		return "", err
+		return nil, inputsRecord{}, err
 	}
 	data, err := json.Marshal(pack)
 	if err != nil {
-		return "", err
+		return nil, inputsRecord{}, err
 	}
 	data = append(data, '\n')
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return nil, inputsRecord{}, err
 	}
-	if err := os.MkdirAll(filepath.Dir(output), 0755); err != nil {
-		return "", fmt.Errorf("update %s: %w", output, err)
-	}
-	if err := publish(ctx, output, data, "rule pack"); err != nil {
-		return "", err
-	}
-	digest := packDigest(data)
-	record, err := encodeInputs(inputsRecord{
+	record := inputsRecord{
 		Format: InputsFormat, Builder: BuilderVersion, ABI: ABI,
-		Entries: append([]string{}, names...), Pack: digest, Inputs: files.files(workspaceRoots(root)),
-	})
-	if err != nil {
-		return "", err
+		Entries: append([]string{}, names...), Pack: packDigest(data), Inputs: files.files(workspaceRoots(root)),
 	}
-	if err := publish(ctx, filepath.Join(root, InputsPath), record, "rule inputs"); err != nil {
-		return "", err
-	}
-	return digest, nil
+	return data, record, nil
 }
 
 // compileEntries compiles every entry and returns the files esbuild loaded, with
