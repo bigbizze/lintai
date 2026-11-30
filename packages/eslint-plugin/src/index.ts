@@ -13,6 +13,8 @@ export {
 	type LintaiCapture,
 	type LintaiOptions,
 	type LintaiSession,
+	type RuleSeverity,
+	type RuleStatus,
 } from "@lintai/client";
 
 type LintaiConfig = {
@@ -26,13 +28,15 @@ export type LintaiPlugin = {
 	dispose(): void;
 };
 
+const host = { reserved: Object.keys(authoringRules) };
+
 function plugin(
 	analysis: ReturnType<typeof createCapturedRules>,
 	dispose: () => void,
 ): LintaiPlugin {
 	const result: LintaiPlugin = {
 		meta: { name: "lintai" },
-		rules: { ...authoringRules, ...analysis.rules },
+		rules: { ...analysis.rules, ...authoringRules },
 		dispose,
 		configs: {} as LintaiPlugin["configs"],
 	};
@@ -46,12 +50,21 @@ function plugin(
 	return result;
 }
 
+/**
+ * Registers `lintai/<id>` for each rule of the pack, `lintai/analysis` and the
+ * authoring rules. It reads the rule IDs once, when it is created.
+ */
 export function createLintaiPlugin(options: LintaiOptions = {}): LintaiPlugin {
-	const analysis = createLintaiRules(options);
+	const analysis = createLintaiRules(options, host);
 	return plugin(analysis, analysis.dispose);
+}
+
+/** A plugin for a command-line run: it analyzes the workspace once. */
+export function createCLILintaiPlugin(options: LintaiOptions = {}): LintaiPlugin {
+	return createLintaiPlugin({ ...options, operation: "invocation" });
 }
 
 /** A plugin that displays one capture. It never starts a lintai process. */
 export function createCapturedLintaiPlugin(capture: LintaiCapture): LintaiPlugin {
-	return plugin(createCapturedRules(capture), () => {});
+	return plugin(createCapturedRules(capture, host), () => {});
 }

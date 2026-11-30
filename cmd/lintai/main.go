@@ -242,6 +242,9 @@ type serveSession struct {
 	alias   string
 	config  workspace.WorkspaceConfig
 	session *engine.Session
+	// rules keeps the rule inputs it validated, so that later requests can use
+	// stat hints instead of hashing every input again.
+	rules rulepack.Ensurer
 }
 
 func bindServeSession(params server.InitializeParams) (*serveSession, error) {
@@ -302,18 +305,40 @@ func (s *serveSession) configure(ctx context.Context) (err error) {
 	return nil
 }
 
+// ensureRules makes the rule pack current for the configuration that configure
+// just read and returns its identity for the engine's next operation. A rules
+// lock turns this step off, because a locked pack is verified and never rebuilt.
+func (s *serveSession) ensureRules(ctx context.Context) (string, error) {
+	if s.params.RulesLock != "" {
+		return "", nil
+	}
+	digest, err := s.rules.EnsureDigest(ctx, s.root, s.config.Entries, observe.Quick)
+	if failedRebuild(ctx, err) {
+		return "", fmt.Errorf("cannot rebuild the rule pack: %w", err)
+	}
+	return digest, err
+}
+
 func (s *serveSession) RefreshFile(ctx context.Context, file string) (engine.FilesResult, error) {
 	if err := s.configure(ctx); err != nil {
 		return engine.FilesResult{}, err
 	}
-	return s.session.RefreshFile(ctx, file)
+	digest, err := s.ensureRules(ctx)
+	if err != nil {
+		return engine.FilesResult{}, err
+	}
+	return s.session.RefreshFile(rulepack.WithExpectedDigest(ctx, digest), file)
 }
 
 func (s *serveSession) RefreshAll(ctx context.Context) (engine.FilesResult, error) {
 	if err := s.configure(ctx); err != nil {
 		return engine.FilesResult{}, err
 	}
-	return s.session.RefreshAll(ctx)
+	digest, err := s.ensureRules(ctx)
+	if err != nil {
+		return engine.FilesResult{}, err
+	}
+	return s.session.RefreshAll(rulepack.WithExpectedDigest(ctx, digest))
 }
 
 // release closes the engine. The session keeps its bound directory.
@@ -512,6 +537,12 @@ type projectFlags struct {
 	root, config, files, sourceLinks, suppressions *string
 	factLimit                                      *int
 	excludes, sources                              stringList
+	// beforeOpen runs after the configuration is read and before the session
+	// opens. A command uses it for work that needs the configuration, such as
+	// keeping the rule pack current. It returns the pack identity for the
+	// operation that consumes it.
+	beforeOpen func(physical string, config workspace.WorkspaceConfig) (string, error)
+	packDigest string
 }
 
 func newProjectFlags(flags *flag.FlagSet) *projectFlags {
@@ -537,6 +568,13 @@ func (p *projectFlags) open(options engine.Config) (*engine.Session, engine.Conf
 	if err != nil {
 		return nil, engine.Config{}, err
 	}
+	p.packDigest = ""
+	if p.beforeOpen != nil {
+		p.packDigest, err = p.beforeOpen(physical, config)
+		if err != nil {
+			return nil, engine.Config{}, err
+		}
+	}
 	options.WorkspaceRoot, options.Rule, options.FactLimit = physical, config.Rule, *p.factLimit
 	options.SuppressionsLocation = engine.RebasePath(*p.root, physical, *p.suppressions)
 	options.RulesLock = engine.RebasePath(*p.root, physical, options.RulesLock)
@@ -547,6 +585,10 @@ func (p *projectFlags) open(options engine.Config) (*engine.Session, engine.Conf
 	session, err := openSession(options, producers...)
 	return session, options, err
 }
+
+// afterPackPreparationKey is a test synchronization point between preparation
+// and consumption through the command's normal check path.
+type afterPackPreparationKey struct{}
 
 func runOnce(ctx context.Context, args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("lintai", flag.ContinueOnError)
@@ -568,11 +610,33 @@ func runOnce(ctx context.Context, args []string, stdout io.Writer) error {
 	if *explain && !*jsonOutput {
 		return fmt.Errorf("--explain requires --json")
 	}
+	var operationPack []byte
+	project.beforeOpen = func(physical string, config workspace.WorkspaceConfig) (string, error) {
+		if *rulesLock != "" {
+			return "", nil
+		}
+		if *project.config != "" && config.Entries != nil {
+			var err error
+			operationPack, err = rulepack.Compile(ctx, physical, config.Entries)
+			if failedRebuild(ctx, err) {
+				return "", &exitError{code: exitRuleError, message: "lintai: cannot rebuild the rule pack: " + err.Error()}
+			}
+			return "", err
+		}
+		return ensureRulePack(ctx, physical, config.Entries, observe.Full)
+	}
 	runner, _, err := project.open(engine.Config{RuleWorkers: *ruleWorkers, Explain: *explain, RulesLock: *rulesLock})
 	if err != nil {
 		return err
 	}
 	defer runner.Close()
+	ctx = rulepack.WithExpectedDigest(ctx, project.packDigest)
+	if operationPack != nil {
+		ctx = rulepack.WithOperationPack(ctx, operationPack)
+	}
+	if hook, ok := ctx.Value(afterPackPreparationKey{}).(func()); ok {
+		hook()
+	}
 	update := engine.SuppressionUpdate{All: *suppressAll, Rules: suppressRules, Prune: *pruneSuppressions}
 	var result engine.Result
 	if update.All || len(update.Rules) > 0 || update.Prune {
@@ -581,7 +645,7 @@ func runOnce(ctx context.Context, args []string, stdout io.Writer) error {
 		result, err = runner.Check(ctx)
 	}
 	if err != nil {
-		return err
+		return packConsumptionError(err)
 	}
 	for _, warning := range result.Warnings {
 		fmt.Fprintln(os.Stderr, warning)
@@ -659,12 +723,25 @@ func runLock(ctx context.Context, args []string, stdout io.Writer) error {
 	if flags.NArg() != 0 {
 		return fmt.Errorf("unexpected arguments: %v", flags.Args())
 	}
+	project.beforeOpen = func(physical string, config workspace.WorkspaceConfig) (string, error) {
+		reason, digest, err := rulepack.StaleDigest(ctx, physical, config.Entries)
+		if err != nil {
+			return "", err
+		}
+		if reason != "" {
+			return "", fmt.Errorf("the rule pack is stale: %s; run lintai build-rules first, so that the lock approves the current rules", reason)
+		}
+		if digest == "" {
+			return "", fmt.Errorf("rule pack %s is missing; run lintai build-rules", rulepack.Path)
+		}
+		return digest, nil
+	}
 	session, options, err := project.open(engine.Config{})
 	if err != nil {
 		return err
 	}
 	defer session.Close()
-	lock, err := session.ApproveRules(ctx, engine.RebasePath(*project.root, options.WorkspaceRoot, *path))
+	lock, err := session.ApproveRules(rulepack.WithExpectedDigest(ctx, project.packDigest), engine.RebasePath(*project.root, options.WorkspaceRoot, *path))
 	if err != nil {
 		return err
 	}
@@ -680,11 +757,50 @@ func newBackend(settings ...typescript.Options) *typescript.Backend {
 	return producer
 }
 
-// runRules prints the metadata of the published pack.
+// failedRebuild reports whether err means that the rule pack could not be made
+// current. A workspace without [rules].entries gets its own complete error, and
+// a canceled command has nothing to explain.
+func failedRebuild(ctx context.Context, err error) bool {
+	return err != nil && ctx.Err() == nil && !errors.Is(err, rulepack.ErrNoEntries)
+}
+
+// ensureRulePack makes the rule pack current before an unlocked command reads
+// it. A pack that cannot be rebuilt stops the command: lintai does not check
+// with rules it knows are out of date. That is a rule error.
+func ensureRulePack(ctx context.Context, root string, entries []string, mode observe.Mode) (string, error) {
+	digest, err := rulepack.EnsureDigest(ctx, root, entries, mode)
+	if failedRebuild(ctx, err) {
+		return "", &exitError{code: exitRuleError, message: "lintai: cannot rebuild the rule pack: " + err.Error()}
+	}
+	return digest, err
+}
+
+func packConsumptionError(err error) error {
+	if errors.Is(err, rulepack.ErrPackChanged) {
+		return &exitError{code: exitRuleError, message: "lintai: " + err.Error()}
+	}
+	return err
+}
+
+// listedRule is a rule of the pack with the severity that lintai.toml gives it.
+type listedRule struct {
+	engine.ListedRule
+	Severity string `json:"severity"`
+}
+
+type ruleListing struct {
+	Rules  []listedRule           `json:"rules"`
+	Errors []engine.RuleLoadError `json:"errors"`
+}
+
+// runRules prints the metadata of the published pack. Unlocked, it first makes
+// the pack current, as check does. With --rules-lock it verifies the pack
+// digest before inspecting the pack on disk and never rebuilds it.
 func runRules(ctx context.Context, args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("lintai rules", flag.ContinueOnError)
-	root := flags.String("workspace-root", ".", "workspace containing the built pack")
+	root := flags.String("workspace-root", ".", "workspace containing lintai.toml and the rule pack")
 	jsonOutput := flags.Bool("json", false, "print rules and errors as JSON")
+	rulesLock := flags.String("rules-lock", "", "rules lock file in use: verify the pack digest before listing, never rebuild")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -695,14 +811,56 @@ func runRules(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	list, err := engine.ListRules(ctx, physical)
+	invocationDir, err := os.Getwd()
 	if err != nil {
 		return err
 	}
+	configPath, optional, err := workspace.ResolveConfigPath(physical, invocationDir, "")
+	if err != nil {
+		return err
+	}
+	config, err := workspace.LoadWorkspaceConfig(configPath, optional)
+	if err != nil {
+		return err
+	}
+	var digest, lockPath string
+	if *rulesLock == "" {
+		digest, err = ensureRulePack(ctx, physical, config.Entries, observe.Full)
+		if err != nil {
+			return err
+		}
+	} else {
+		lockPath = engine.ResolveRulesLockPath(physical, engine.RebasePath(*root, physical, *rulesLock))
+		lock, lockErr := engine.ReadRulesLock(lockPath)
+		if lockErr != nil {
+			return &exitError{code: exitRuleError, message: "lintai: " + lockErr.Error()}
+		}
+		digest = lock.PackDigest
+	}
+	list, err := engine.ListRules(rulepack.WithExpectedDigest(ctx, digest), physical)
+	if *rulesLock != "" {
+		if errors.Is(err, rulepack.ErrPackChanged) {
+			return &exitError{code: exitRuleError, message: fmt.Sprintf("lintai: rule pack digest changed (approved %s in rules lock %s); review and run lintai lock", digest, lockPath)}
+		}
+		if err != nil && ctx.Err() == nil {
+			return &exitError{code: exitRuleError, message: "lintai: " + err.Error()}
+		}
+	}
+	if err != nil {
+		return packConsumptionError(err)
+	}
 	if *jsonOutput {
+		rules := make([]listedRule, 0, len(list.Rules))
+		for _, item := range list.Rules {
+			severity := config.Rule[item.ID].Severity
+			if severity == "" {
+				severity = string(diagnostics.SeverityError)
+			}
+			rules = append(rules, listedRule{ListedRule: item, Severity: severity})
+		}
 		encoder := json.NewEncoder(stdout)
 		encoder.SetIndent("", "  ")
-		return encoder.Encode(list)
+		return encoder.Encode(ruleListing{rules, list.Errors})
 	}
 	for _, item := range list.Rules {
 		fmt.Fprintf(stdout, "%s %s\n", item.ID, item.Path)

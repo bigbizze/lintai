@@ -4,7 +4,14 @@ import { closeSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { record, reset, saveRows } from "./metrics.mjs";
-import { checkHost, eslintRows, hostNames, manifestOrder, oxlintRows } from "./semantic.mjs";
+import {
+	benchmarkRules,
+	checkHost,
+	eslintRows,
+	hostNames,
+	manifestOrder,
+	oxlintRows,
+} from "./semantic.mjs";
 import { hosts, out, root } from "./settings.mjs";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
@@ -15,7 +22,9 @@ writeFileSync(
 		plugins: [],
 		categories: { correctness: "off" },
 		jsPlugins: [path.join(here, "oxlint-plugin.mjs")],
-		rules: { "lintai/error": "error", "lintai/warning": "warn" },
+		rules: Object.fromEntries(
+			["analysis", ...benchmarkRules].map((id) => [`lintai/${id}`, "error"]),
+		),
 	}),
 );
 

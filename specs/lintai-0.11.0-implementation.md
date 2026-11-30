@@ -5,7 +5,7 @@
 - **Baseline:** 0.10.0 (`c350d6a7d9cd2c4fd23a5cae6117c728a53b5b57`)
 - **Platforms:** Linux and macOS, x64 and arm64. Windows stays out of scope.
 
-You are working in a clone of `bigbizze/lintai` at the baseline commit. Before writing code, copy this document into the repository as `specs/lintai-0.11.0-ergonomics.md`. Bump every package to 0.11.0.
+You are working in a clone of `bigbizze/lintai` at the baseline commit. Bump every package to 0.11.0.
 
 ## 0. What changed
 
@@ -95,7 +95,7 @@ Each item has a test in section 10. If a design choice during implementation wou
 - **Internal predicates.** A helper names its internal predicates `<output>__<suffix>`, where `<output>` is the helper's primary output option. The double underscore is reserved for helpers. Two calls with the same output name produce a duplicate `Decl`, which the engine already reports at program analysis. Before writing the helpers, confirm with a one-line engine test that Mangle accepts `__` inside a predicate name; no 0.10.0 code uses one. If it does not, use `_x_` as the reserved separator everywhere this document says `__`.
 - **Declarations.** A helper emits a `Decl` for every predicate it defines. The caller declares the predicates it passes in.
 - **Scope in every clause.** No clause may range over the whole workspace. Each clause that reads a `ts.` relation also contains the caller's scope or input predicate, placed first in the body.
-- **Reason values.** Reasons are the fixed strings listed below. They are part of the helper's contract and are covered by tests.
+- **Reason values.** Export resolution uses the fixed strings listed below. Call declaration issues pass through the producer's reason names as strings, and use a fixed fallback for missing evidence.
 
 ### 4.4 `resolveExportedDecl(options)`
 
@@ -134,12 +134,10 @@ Options: `scope` (caller predicate, arity 1: file), `out` (predicate to define, 
 
 ```
 Decl O(Site, File).
-O(S, F) :- SC(F), ts.location(S, F, _, _, _, _), ts.site_owner(S, _), ts.call_edge(S, _).
-O(S, F) :- SC(F), ts.location(S, F, _, _, _, _), ts.external_call(S, _, _, _).
-O(S, F) :- SC(F), ts.location(S, F, _, _, _, _), ts.call_unresolved(S).
+O(S, F) :- SC(F), ts.site(S, F), ts.call_site(S).
 ```
 
-The hand-written rule first collects every call site in the workspace and then filters by file. The helper has no unscoped intermediate predicate.
+Select all supported invocations in the scoped files, including module-level calls and calls in instance field initializers that have no ordinary function owner. Exclude function-valued argument sites that are not invocations.
 
 ### 4.6 `callDeclarationIssues(options)`
 
@@ -151,17 +149,15 @@ I__declared(S) :- SI(S, _), ts.call_declaration(S, _).
 Decl I__incomplete(Site).
 I__incomplete(S) :- SI(S, _), ts.call_declaration_incomplete(S, _).
 Decl I(Site, File, Reason).
-I(S, F, "unresolved") :- SI(S, F), ts.call_declaration_incomplete(S, /unresolved).
-I(S, F, "synthetic") :- SI(S, F), ts.call_declaration_incomplete(S, /synthetic).
-I(S, F, "unsupported") :- SI(S, F), ts.call_declaration_incomplete(S, /unsupported).
+I(S, F, Reason) :- SI(S, F), ts.call_declaration_incomplete(S, R), Reason = fn:string:replace(fn:name:to_string(R), "/", "", 1).
 I(S, F, "missing declaration") :- SI(S, F), !I__declared(S), !I__incomplete(S).
 ```
 
-Add a Go test that reads the allowed names of the `Reason` argument of `call_declaration_incomplete` from `backend/typescript/schema.mg` and fails when the helper does not cover one. The same test covers nothing else; it exists so that a new reason cannot be added to the schema without the helper failing closed on it.
+The helper passes through every incompleteness reason with only its leading slash removed. The current producer emits `unresolved`, `synthetic` and `unsupported`. A behavioral test also exercises a future reason and the `missing declaration` fallback.
 
 ### 4.7 The ported rule
 
-Keep the hand-written rule as `testdata/call-provenance/writer-policy-manual.ts`, unchanged. Replace `testdata/call-provenance/writer-policy.ts` with:
+Keep the hand-written rule as `testdata/call-provenance/writer-policy-manual.ts`, selecting the same scoped invocations and passing through incompleteness reasons. Replace `testdata/call-provenance/writer-policy.ts` with:
 
 ```ts
 import { dl, rule } from "@lintai/sdk";
@@ -203,6 +199,8 @@ export default rule("arch.no-writer-write")
 	);
 ```
 
+The fixture uses a concrete `Writer` class and calls its `write` method from an instance field initializer without an attributable owner. The helper and manual rules both report the located violation.
+
 ### 4.8 Documentation
 
 Add a "Fail-closed helpers" subsection to `docs/api.md` under "Rule module shape and caveats": the three helpers, their options, the predicates each defines, the reason strings and the `__` naming rule. Port one example in `docs/examples.md` that resolves an export or collects call sites.
@@ -235,7 +233,7 @@ Keep the existing `visits` map so that one file visit makes one request however 
 - the unsaved-file notice;
 - every finding whose `kind` is not `architecture_violation`, including kinds the plugin does not know;
 - every `architecture_violation` whose `ruleId` has no registered host rule, with the suffix " (restart the linter to configure this rule separately)";
-- every error in the `errors` array of the listing.
+- a restart notice when the initial listing had errors and registration was incomplete. The current analysis owns the actual rule errors; do not repeat the initial listing errors.
 
 Reserved IDs:
 
@@ -251,14 +249,15 @@ Changes to `lintai rules`:
 - It loads the workspace configuration the way `check` and `serve` do: `workspace.ResolveConfigPath(physical, cwd, "")` and `LoadWorkspaceConfig` with the returned `optional` flag, which is true for the default path. A missing `lintai.toml` is not an error. Do not copy `runBuildRules`, which requires the file.
 - It adds `"severity": "error" | "warning" | "off"` to each rule in the JSON output: the value of `[rule."<id>"].severity`, default `error`, also when there is no `lintai.toml`. `engine.ListRules` stays free of policy; add the field in the command.
 - Without `--rules-lock` it uses the automatic rebuild of section 7 before listing.
-- With `--rules-lock` it never rebuilds and lists the pack on disk. It does not verify the lock; verification happens in `check` and `serve` and surfaces through `lintai/analysis`.
+- With `--rules-lock` it never rebuilds. It reads the selected lock and compares its pack digest with the exact bytes read for listing before inspecting any entry. A missing, invalid or mismatched lock fails the listing. `check` and `serve` enforce the full lock, including policy and suppression allowances, before analysis.
 
 Plugin behaviour:
 
 - `configs.all` sets `lintai/analysis` to `"error"` and each `lintai/<id>` to `"error"`, `"warn"` or `"off"` according to the listed severity. Rules set to `off` are still registered, so a configuration that names them does not fail.
 - Fresh checkout, unlocked: the listing builds the pack, so every `lintai/<id>` exists when the configuration is evaluated.
-- Locked with no pack on disk: `createLintaiPlugin` throws an error that says to run `lintai build-rules`. A configuration that names `lintai/<id>` would otherwise fail with the host's unknown-rule error, which says nothing useful.
-- Any other failure of the listing command: register only `lintai/analysis` and the authoring rules, and report the failure as a problem on every file.
+- Locked with no pack on disk: `createLintaiPlugin` throws an error that says to run `lintai build-rules`, then retry with the existing lock. A configuration that names `lintai/<id>` would otherwise fail with the host's unknown-rule error, which says nothing useful.
+- Any failure of the listing command or validation of its output: throw the original error during plugin creation, before host configuration or overrides can produce an unknown-rule error.
+- An incomplete listing still registers entries with a listed severity. An entry in `errors` has no host rule. Report current analysis errors and a separate notice to restart the linter after fixing them; do not keep stale listing errors. A configuration naming an unregistered rule can fail with the host's unknown-rule error until the restart.
 - `enabled: false`: the plugin does not run the binary and registers only `lintai/analysis` (inert) and the authoring rules. Document that a configuration naming `lintai/<id>` must be applied only when the plugin is enabled.
 - The listing is read once. A severity changed in `lintai.toml` reaches `configs.all` after the linter restarts. `serve` itself re-reads `lintai.toml` on each request, so a rule set to `off` stops being evaluated immediately.
 
@@ -275,6 +274,7 @@ Carry the rule list on the capture:
 - `LintaiCapture` gains `readonly rules: readonly { id: string; severity: "error" | "warning" | "off" }[]`, frozen like the rest of the capture, filled from the workspace result (section 6).
 - `createCapturedLintaiPlugin(capture)` registers `lintai/<id>` for every entry of `capture.rules`, registers `lintai/analysis`, and builds `configs.all` from the severities by the mapping of section 5.3. It starts no process and reads no file.
 - A failed capture has an empty `rules` list. The plugin then registers only `lintai/analysis` and the authoring rules, and reports the capture's problems there.
+- A partial capture can omit rules that failed to load. A host configuration naming one of them can fail with an unknown-rule error; after repair, create a new capture and plugin to register it.
 - Routing, the collision rule for authoring names and the orphan rule of section 5.2 apply unchanged.
 
 `createLintaiPlugin` and `createCLILintaiPlugin` keep using the listing command of section 5.3, because they must know the rule IDs when the configuration is evaluated, which is before any capture exists.
@@ -313,31 +313,31 @@ No other protocol change. Update the protocol description in `docs/api.md`.
 
 ### 7.1 Where it runs
 
-Add `rulepack.Ensure(ctx, root, entries, mode)` in `internal/rulepack`. It returns after making sure `.lintai/rules.json` is current, rebuilding when needed. Call it only when no rules lock is selected, from:
+Add `rulepack.Ensure(ctx, root, entries, mode)` in `internal/rulepack`. It returns after making sure the workspace's published `.lintai/rules.json` is current, rebuilding when needed. Call it only when no rules lock is selected, from:
 
-- `runOnce` (the `check` path), before the session is opened, with `observe.Full`;
+- `runOnce` (the `check` path), before the session is opened, with `observe.Full`, except for an explicit configuration that declares entries;
 - `runRules`, before listing, with `observe.Full`;
 - every `serveSession` operation (`RefreshFile`, `RefreshAll`), after `configure` has the current configuration and before the call is passed to the engine session, with `observe.Quick`.
 
-The serve placement matters. `Session.refresh` returns its cached result when the published observations are unchanged, and those observations cover the pack file, not rule sources. `Ensure` must therefore run before the session is asked anything. When it rebuilds, the pack bytes change, the session's existing observation of the pack fails, and the session re-runs through its normal path. When a rebuild produces identical bytes, the cached result is still correct and is reused.
+The serve placement matters. `Session.refresh` can return its cached result when the published observations are unchanged, and the pack observation covers the pack file, not rule sources. `Ensure` must therefore run before the session is asked anything. When it rebuilds to different pack bytes, the session re-runs through its normal path. Identical pack bytes permit reuse only when the publication is eligible and all other observations still hold. In particular, a rule source that is also an analyzed source can invalidate the result.
 
-Automatic rebuild needs no change in the engine package. `engine.Open` callers that are not the CLI do not get automatic rebuild; say so in `docs/go-api.md`.
+An operation consuming the published pack carries the exact-byte digest prepared or validated for it to the engine, including a prebuilt pack with no sidecar or configured entries. A different pack observed on reopening fails the operation rather than running the wrong rules. A cached result is reused only if its pack identity matches the prepared one as well as satisfying its observations. `engine.Open` callers that are not the CLI do not get automatic rebuild; say so in `docs/go-api.md`.
 
 Which entries `Ensure` receives:
 
-- `check` passes the `Entries` of the configuration that `projectFlags.open` loaded. With `--config <file>` these are that file's entries, so the pack is rebuilt for them. In 0.10.0 `check --config` used whatever pack was on disk. `serve`, `rules` and `build-rules` have no `--config` option and use the workspace-root `lintai.toml`; a later editor request therefore rebuilds for the root entries again. Document this under the `--config` flag.
+- With no explicit config, `check` passes the `Entries` of the workspace-root configuration. With `--config <file>` and an entries list, it compiles those entries into an operation-local in-memory pack and leaves both published files untouched. If that configuration has no entries key, it consumes the published pack. In 0.10.0 `check --config` used whatever pack was on disk. `serve`, `rules` and `build-rules` use the workspace-root `lintai.toml`. Document this under the `--config` flag.
 - `serve` passes `s.config.Entries`; `rules` passes the entries of the configuration it loaded (section 5.3).
 
 When `entries` is `nil`, which means there is no `lintai.toml` or it has no `[rules].entries` key:
 
-- If `.lintai/rules.json` exists, `Ensure` does nothing: it does not read the sidecar, validate or rebuild. A workspace with a prebuilt pack and no configured entries keeps working as in 0.10.0.
+- If `.lintai/rules.json` exists, `Ensure` hashes its bytes for this operation without reading the sidecar, judging freshness or rebuilding. A workspace with a prebuilt pack and no configured entries keeps working as in 0.10.0.
 - If the pack is missing, `Ensure` returns the error `Build` already gives for `nil` entries ("configure [rules].entries in lintai.toml ..."). The engine's own message for a missing pack says to run `lintai build-rules`, which would then fail with that same error.
 
 An empty list (`entries = []`) is not `nil`: `Ensure` treats it like any other list and builds an empty pack.
 
 ### 7.2 The sidecar
 
-`rulepack.Build` writes `.lintai/rules.inputs.json` after the pack:
+`rulepack.Build` writes `.lintai/rules.inputs.json` after the published pack. An operation-local pack writes neither file:
 
 ```json
 {
@@ -370,12 +370,12 @@ Known limit, to document in `docs/trust.md`: a change that alters module resolut
 ### 7.4 Failures
 
 - **Build error.** `Build` already writes nothing until every entry compiles, so the previous pack and sidecar stay. `Ensure` returns the build error. `check` and `rules` print it and exit 3. `serve` returns it as the operation's error, which the plugin shows through `lintai/analysis`. Do not analyse with the previous pack after a failed rebuild.
-- **Read-only workspace.** If a rebuild is needed and the write fails, return an error that names the path. There is no in-memory fallback. If the pack is current, nothing is written.
-- **Concurrent rebuilds.** The plugin's listing, `serve` and a terminal `check` can rebuild at the same time. The build is deterministic and each write is an atomic replacement, so the last writer wins with identical bytes.
+- **Read-only workspace.** If a published pack needs a rebuild and the write fails, return an error that names the path. If the pack is current, nothing is written. Explicit configurations with entries compile their own operation-local pack without writing either published file.
+- **Concurrent rebuilds.** The plugin's listing, `serve` and a terminal `check` can rebuild at the same time. Each write is an atomic replacement. Operations opening a published pack check its exact-byte digest against the one they prepared; if a different pack appears, fail and allow a retry. Operation-local packs are independent of those writes.
 
 ### 7.5 Locked mode and `lintai lock`
 
-- With a rules lock, `check`, `serve` and `rules` never call `Ensure` and never read the sidecar. Verification of the pack digest, policy digest and suppression allowances is unchanged and still happens before any rule code runs.
+- With a rules lock, `check`, `serve` and `rules` never call `Ensure` and never read the sidecar. All three verify the pack digest before running rule code. `check` and `serve` also verify the policy digest and suppression allowances before analysis.
 - `lintai lock` does not rebuild. If a sidecar exists and section 7.3 says the pack is stale, `lintai lock` fails and says to run `lintai build-rules` first, so that a stale pack cannot be approved by accident. With no sidecar it approves the pack on disk, as today.
 - `lintai build-rules` remains the explicit command for CI.
 
@@ -398,7 +398,7 @@ Create `CHANGELOG.md` at the repository root with a 0.11.0 entry, and add a "Mig
 4. **`lintai rules --json`.** Each rule has a new `severity` field.
 5. **Workspace result and captures.** `diagnostics/workspace` returns a required `rules` array, and `LintaiCapture` has a `rules` property. Code that constructs either by hand must add it.
 6. **Reserved rule ID.** A rule may no longer be named `analysis`.
-7. **`lintai check --config <file>`.** In unlocked mode the pack is rebuilt for that file's `[rules].entries`.
+7. **`lintai check --config <file>`.** In unlocked mode the file's `[rules].entries` are compiled into an operation-local pack, leaving the published pack and sidecar untouched.
 8. **Reason text.** Only for rules ported to the helpers: two reasons read "declaration" where a hand-written rule may have said something else.
 9. **Rule IDs with `/`.** Only if section 5.4 required removing `/`.
 10. **Node and ESLint ranges.** Node 22 and ESLint 9 are supported again.
@@ -408,12 +408,14 @@ Create `CHANGELOG.md` at the repository root with a 0.11.0 entry, and add a "Mig
 ### Helpers
 
 - `packages/sdk/src/ts.test.ts`: exact generated text for each helper; `TypeError` for an invalid predicate name, a name containing `__`, an empty `kinds` array and a non-`Name` `space`.
-- `TestDeclaredWriterCapabilityPolicy` runs both `writer-policy.ts` and `writer-policy-manual.ts` on every fixture. The two must produce findings with the same rule, assertion, file and range. Messages must be equal except for the two reasons renamed in section 4.4.
+- `TestDeclaredWriterCapabilityPolicy` runs both `writer-policy.ts` and `writer-policy-manual.ts` on every fixture. The two must produce findings with the same rule, assertion, file and range. Messages must be equal except for the two reasons renamed in section 4.4. A concrete instance-field call must produce a located forbidden finding.
 - A fixture with two `owner_entry` rows, one of which does not exist, reports "missing export" with the helper version.
-- The schema-coverage test of section 4.6.
-- Behaviour 8: every existing rule fixture and golden file passes without edits other than the port above.
+- The behavioral tests of section 4.6 cover current and future incompleteness reasons and the missing-declaration fallback.
+- Behaviour 8: existing rule fixtures and golden files pass, apart from the writer fixture and reference changes described above.
 
 ### Host rules
+
+In the client and real ESLint tests, a complete listing failure throws its original error during configuration, including when a later override names a rule. A partial listing reports current analysis errors once, stops reporting them after repair, and retains restart guidance for its incomplete registration. An embedder using a partial capture can configure an omitted rule after creating a new capture and plugin. Exercise the bulk-hint threshold and plugin wiring with a fake clock and an isolated `LINTAI_SILENCE_HINTS` environment.
 
 In both `pnpm smoke:npm` and `pnpm smoke:oxlint`:
 
@@ -432,16 +434,17 @@ In both `pnpm smoke:npm` and `pnpm smoke:oxlint`:
 
 - Unlocked `check`: editing a rule file changes the findings on the next run with no build command; editing a statically imported JSON file does the same (behaviour 1).
 - Unlocked `serve`: after a first request, edit a rule file only and request again; the findings change. This is the case Rev 3's placement would have missed.
-- A rule edit that does not change the bundled output leaves the pack bytes unchanged and the cached result is reused.
+- A rule edit that does not change the bundled output leaves the pack bytes unchanged. With the rule excluded from analyzed sources and all other reuse conditions satisfied, count actual publications and verify that the prior result is reused.
 - A rule that fails to compile: `check` exits 3 with the build error, the previous pack is untouched, and no findings from the previous pack are printed.
 - Sidecar missing, sidecar with another `builder`, pack deleted, entry added to `[rules].entries`: each triggers a rebuild.
 - No `lintai.toml` and a prebuilt pack: `check`, `serve` and `rules --json` work, write nothing, and `rules --json` reports every severity as `error`.
 - No `[rules].entries` and no pack: `check` fails with the "configure [rules].entries" error.
 - `entries = []`: an empty pack is built and `check` succeeds with zero rules.
-- `check --config other.toml` rebuilds the pack for that file's entries.
+- `check --config other.toml` compiles that file's entries without changing the published pack or sidecar. Cover a prebuilt default, an alternate empty pack, a return to the default and listing, and a replacement between preparation and actual check consumption.
 - The `BuilderVersion` test of section 7.2.
 - Read-only workspace with a current pack succeeds; with a stale pack it fails with the path in the message.
 - Locked `check`, `serve` and `rules`: a stale sidecar and an edited rule cause no write, and a pack that does not match the lock is rejected before any rule code runs (behaviour 6).
+- Locked listing accepts matching bytes and rejects a missing or invalid selected lock, byte-only changes, malformed packs and unapproved entries that throw on initialization. A pack mismatch takes precedence over inspection errors. A matching listing can succeed with a changed policy or widened suppression allowance, which locked analysis rejects.
 - `lintai lock` refuses when the sidecar shows a stale pack.
 - Behaviour 7: `scripts/smoke-npm-install.mjs` already checks an approved pack with no Node on `PATH`. Add the unlocked case beside it: with no Node on `PATH`, edit a rule file and run `lintai check`; the pack is rebuilt and the findings change.
 

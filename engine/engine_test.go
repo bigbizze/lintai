@@ -178,74 +178,147 @@ func TestDeclaredWriterCapabilityPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	fixture := filepath.Join(repoRoot, "testdata", "call-provenance")
+	// writer-policy.ts uses the SDK helpers and writer-policy-manual.ts is the hand-written rule.
+	// Both run on every variant and must report the same rule, assertion, file, range and message.
+	// Two reasons are worded differently by the helpers. A second owner entry that does not exist
+	// is also an intended difference: only the helpers report it.
+	renamedReasons := strings.NewReplacer(
+		"missing or unsupported owner", "missing or unsupported declaration",
+		"owner incomplete", "declaration incomplete",
+	)
+	unchanged := func(message string) string { return message }
 	for _, test := range []struct {
-		name            string
-		missingExport   bool
-		noWrites        bool
-		wrappedIndex    bool
-		reusedSignature bool
+		name               string
+		missingExport      bool
+		noWrites           bool
+		wrappedIndex       bool
+		reusedSignature    bool
+		aliasedOwner       bool
+		missingSecondEntry bool
+		interfaceOwner     bool
 	}{
 		{name: "selected export alias"},
 		{name: "wrapped static index", wrappedIndex: true},
 		{name: "missing export alias", missingExport: true},
 		{name: "no forbidden writes", noWrites: true},
 		{name: "property reuses another member", reusedSignature: true},
+		{name: "export is not an interface or class", aliasedOwner: true},
+		{name: "second owner entry does not exist", missingSecondEntry: true},
+		{name: "interface owner", interfaceOwner: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			root := t.TempDir()
-			for _, file := range []string{"contracts.ts", "calls.ts", "tsconfig.json"} {
-				contents, err := os.ReadFile(filepath.Join(fixture, file))
+			check := func(ruleFile string, reword func(string) string) (brief, full []string) {
+				root := t.TempDir()
+				for _, file := range []string{"contracts.ts", "calls.ts", "tsconfig.json"} {
+					contents, err := os.ReadFile(filepath.Join(fixture, file))
+					if err != nil {
+						t.Fatal(err)
+					}
+					source := string(contents)
+					if test.interfaceOwner && file == "contracts.ts" {
+						source = strings.Replace(source, "export class Writer {\n\twrite(): void {}", "export interface Writer {\n\twrite(): void;", 1)
+					}
+					if test.interfaceOwner && file == "calls.ts" {
+						source = strings.Replace(source, ", type TextWriter, Writer,", ", type TextWriter,", 1)
+						source = strings.Replace(source, "Writer.prototype.write()", "undefined", 1)
+					}
+					if test.reusedSignature && file == "contracts.ts" {
+						source = "interface Base { write(): void }\n" + strings.Replace(source, "export class Writer {\n\twrite(): void {}", "export class Writer {\n\twrite: Base[\"write\"] = () => {};", 1)
+					}
+					if test.wrappedIndex && file == "calls.ts" {
+						source = strings.Replace(source, "shared.write()", `shared[(("write" as const) satisfies string)]()`, 1)
+					}
+					if test.missingExport && file == "contracts.ts" {
+						source = strings.Replace(source, "export type { Writer as PublicWriter };", "", 1)
+					}
+					if test.aliasedOwner && file == "contracts.ts" {
+						source = strings.Replace(source, "export type { Writer as PublicWriter };", "export type PublicWriter = Writer;", 1)
+					}
+					if test.noWrites && file == "calls.ts" {
+						source = strings.ReplaceAll(source, "store.write()", "store.read()")
+						source = strings.ReplaceAll(source, "Writer.prototype.write()", "Writer.prototype.toString()")
+					}
+					writeTestFile(t, root, file, source)
+				}
+				rulePath := filepath.Join(fixture, ruleFile)
+				if test.missingSecondEntry {
+					contents, err := os.ReadFile(rulePath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					const owners = `owner_entry: [["contracts.ts", "PublicWriter"]],`
+					if strings.Count(string(contents), owners) != 1 {
+						t.Fatalf("%s: expected exactly one %s", ruleFile, owners)
+					}
+					rulePath = writeTestFile(t, t.TempDir(), ruleFile, strings.Replace(string(contents), owners, `owner_entry: [["contracts.ts", "PublicWriter"], ["contracts.ts", "MissingWriter"]],`, 1))
+				}
+				result, err := openTestSession(t, Config{WorkspaceRoot: testpack.Build(t, repoRoot, root, rulePath)}, typescript.New(typescript.Options{Files: typescript.FileScopeWalk})).Check(context.Background())
 				if err != nil {
 					t.Fatal(err)
 				}
-				source := string(contents)
-				if test.reusedSignature && file == "contracts.ts" {
-					source = "interface Base { write(): void }\n" + strings.Replace(source, "export interface Writer {\n\twrite(): void;", "export interface Writer {\n\twrite: Base[\"write\"];", 1)
+				for _, item := range result.Diagnostics {
+					if item.RuleID != "arch.no-writer-write" || item.DiagnosticKind != diagnostics.KindArchitectureViolation ||
+						item.Severity != diagnostics.SeverityError || item.SourceLocation == nil || item.SourceLocation.File != "calls.ts" {
+						t.Fatalf("%s: unexpected diagnostic: %+v", ruleFile, item)
+					}
+					location, message := item.SourceLocation, reword(item.Message)
+					brief = append(brief, fmt.Sprintf("%s:%d:%s", item.AssertionID, location.StartLine, message))
+					full = append(full, fmt.Sprintf("%s %s %s:%d:%d-%d:%d %s", item.RuleID, item.AssertionID, location.File, location.StartLine, location.StartColumn, location.EndLine, location.EndColumn, message))
 				}
-				if test.wrappedIndex && file == "calls.ts" {
-					source = strings.Replace(source, "shared.write()", `shared[(("write" as const) satisfies string)]()`, 1)
-				}
-				if test.missingExport && file == "contracts.ts" {
-					source = strings.Replace(source, "export type { Writer as PublicWriter };", "", 1)
-				}
-				if test.noWrites && file == "calls.ts" {
-					source = strings.ReplaceAll(source, "store.write()", "store.read()")
-				}
-				writeTestFile(t, root, file, source)
+				slices.Sort(brief)
+				slices.Sort(full)
+				return brief, full
 			}
-			result, err := openTestSession(t, Config{WorkspaceRoot: testpack.Build(t, repoRoot, root, filepath.Join(fixture, "writer-policy.ts"))}, typescript.New(typescript.Options{Files: typescript.FileScopeWalk})).Check(context.Background())
-			if err != nil {
-				t.Fatal(err)
-			}
-			items := result.Diagnostics
-			var got []string
-			for _, item := range items {
-				if item.RuleID != "arch.no-writer-write" || item.DiagnosticKind != diagnostics.KindArchitectureViolation ||
-					item.Severity != diagnostics.SeverityError || item.SourceLocation == nil || item.SourceLocation.File != "calls.ts" {
-					t.Fatalf("unexpected diagnostic: %+v", item)
-				}
-				got = append(got, fmt.Sprintf("%s:%d:%s", item.AssertionID, item.SourceLocation.StartLine, item.Message))
-			}
-			want := []string{
+			signatureIssues := []string{
 				"indeterminate:14:Cannot establish Writer.write policy: unsupported",
 				"indeterminate:15:Cannot establish Writer.write policy: synthetic",
 				"indeterminate:16:Cannot establish Writer.write policy: unresolved",
 			}
-			if test.missingExport {
+			forbiddenWrites := []string{
+				"forbidden:7:Forbidden member: Writer.write",
+				"forbidden:9:Forbidden member: Writer.write",
+				"forbidden:24:Forbidden member: Writer.write",
+			}
+			want := slices.Clone(signatureIssues)
+			switch {
+			case test.missingExport || test.missingSecondEntry:
 				want = append(want, "indeterminate:1:Cannot establish Writer.write policy: missing export")
-			} else if test.reusedSignature {
+			case test.aliasedOwner:
+				want = append(want, "indeterminate:1:Cannot establish Writer.write policy: missing or unsupported declaration")
+			case test.reusedSignature:
 				want = append(want,
 					"indeterminate:7:Cannot establish Writer.write policy: unsupported",
-					"indeterminate:9:Cannot establish Writer.write policy: unsupported")
-			} else if !test.noWrites {
-				want = append(want,
-					"forbidden:7:Forbidden member: Writer.write",
-					"forbidden:9:Forbidden member: Writer.write")
+					"indeterminate:9:Cannot establish Writer.write policy: unsupported",
+					"indeterminate:24:Cannot establish Writer.write policy: unsupported")
+			case test.interfaceOwner:
+				want = append(want, forbiddenWrites[:2]...)
+			case !test.noWrites:
+				want = append(want, forbiddenWrites...)
 			}
-			slices.Sort(got)
 			slices.Sort(want)
-			if !slices.Equal(got, want) {
-				t.Fatalf("policy diagnostics = %q, want %q", got, want)
+			helperBrief, helperFull := check("writer-policy.ts", unchanged)
+			if !slices.Equal(helperBrief, want) {
+				t.Fatalf("policy diagnostics = %q, want %q", helperBrief, want)
+			}
+			if test.name == "selected export alias" {
+				fieldFinding := "arch.no-writer-write forbidden calls.ts:24:11-24:35 Forbidden member: Writer.write"
+				if !slices.Contains(helperFull, fieldFinding) {
+					t.Fatalf("instance field call is missing its located violation %q: %q", fieldFinding, helperFull)
+				}
+			}
+			manualBrief, manualFull := check("writer-policy-manual.ts", renamedReasons.Replace)
+			if test.missingSecondEntry {
+				// One flag stands for all entries in the hand-written rule, so a missing entry goes
+				// unnoticed while another entry resolves.
+				wantManual := append(slices.Clone(signatureIssues), forbiddenWrites...)
+				slices.Sort(wantManual)
+				if !slices.Equal(manualBrief, wantManual) {
+					t.Fatalf("hand-written policy diagnostics = %q, want %q", manualBrief, wantManual)
+				}
+				return
+			}
+			if !slices.Equal(helperFull, manualFull) {
+				t.Fatalf("helper rule and hand-written rule differ:\nhelpers: %q\nhand-written: %q", helperFull, manualFull)
 			}
 		})
 	}

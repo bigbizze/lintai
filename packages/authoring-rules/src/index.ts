@@ -10,7 +10,18 @@ const forbiddenIdentifiers = new Set([
 	"Date",
 ]);
 
-const nodeBuiltinSpecifiers = new Set(builtinModules.flatMap((name) => [name, `node:${name}`]));
+// builtinModules depends on the Node version. Node 22 lists the deprecated
+// _stream_* modules and no module that exists only behind the node: scheme, and
+// Node 26 lists the reverse. Every node: specifier names a built-in, so the
+// scheme matches, and the deprecated names are added for Node 26.
+const bareBuiltins = new Set([
+	...builtinModules,
+	...["duplex", "passthrough", "readable", "transform", "wrap", "writable"].map(
+		(name) => `_stream_${name}`,
+	),
+]);
+const isNodeBuiltin = (specifier: string) =>
+	specifier.startsWith("node:") || bareBuiltins.has(specifier);
 
 const noAmbientInPurePhase: Rule.RuleModule = {
 	meta: {
@@ -65,7 +76,7 @@ const noTopLevelNodeImports: Rule.RuleModule = {
 		return {
 			ImportDeclaration(node) {
 				const specifier = node.source.value;
-				if (typeof specifier !== "string" || !nodeBuiltinSpecifiers.has(specifier)) {
+				if (typeof specifier !== "string" || !isNodeBuiltin(specifier)) {
 					return;
 				}
 				context.report({

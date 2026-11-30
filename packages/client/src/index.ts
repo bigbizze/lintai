@@ -1,10 +1,17 @@
 export {
 	AnalysisError,
 	LintAIClient,
+	MissingRulePackError,
+	RuleListingError,
 	type DocumentAnalysis,
 	type FileAnalysis,
 	type Finding,
 	type LintaiOptions,
+	type ListedRule,
+	type RuleListError,
+	type RuleListing,
+	type RuleSeverity,
+	type RuleStatus,
 	type WorkspaceAnalysis,
 } from "./client.js";
 export {
@@ -12,6 +19,9 @@ export {
 	createLintaiRules,
 	createLintaiSession,
 	type CapturedFile,
+	type HostOptions,
+	type HostRule,
+	type HostRules,
 	type LintaiCapture,
 	type LintaiSession,
 } from "./plugin.js";

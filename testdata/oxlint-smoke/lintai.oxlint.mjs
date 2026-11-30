@@ -1,6 +1,6 @@
-import { createLintaiPlugin } from "@lintai/oxlint-plugin";
+import { createCLILintaiPlugin, createLintaiPlugin } from "@lintai/oxlint-plugin";
 
-export default createLintaiPlugin({
-	workspaceRoot: import.meta.dirname,
-	operation: process.env.LINTAI_HOST_OPERATION === "invocation" ? "invocation" : "live",
-});
+const create =
+	process.env.LINTAI_HOST_OPERATION === "invocation" ? createCLILintaiPlugin : createLintaiPlugin;
+
+export default create({ workspaceRoot: import.meta.dirname });

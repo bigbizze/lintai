@@ -2,15 +2,20 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 import {
 	assertStopped,
-	build,
 	encodedSources,
+	hostAnalysis,
+	hostEnv,
+	hostLateRule,
+	hostRules,
 	installed,
 	largeResult,
+	progress,
 	trackServer,
 } from "./smoke-host.mjs";
 import { packConsumer } from "./smoke-pack.mjs";
@@ -41,15 +46,21 @@ assert.ok(
 	"expected no node_modules/eslint",
 );
 
-build(repoDir);
-const readRequests = await trackServer(repoDir, "lintai.oxlint.mjs");
+const step = progress("smoke:oxlint");
+
+// A fresh checkout has no pack. Loading the plugin builds it, in the plugin
+// process and before oxlint starts to lint, which is also where the Linux
+// helper has to start.
+assert.ok(!existsSync(path.join(repoDir, ".lintai")), "expected a fresh checkout");
+const observed = await trackServer(repoDir, "lintai.oxlint.mjs");
+const readRequests = observed.requests;
 function lint(file) {
 	const result = installed(
 		repoDir,
 		"oxlint",
 		["-c", "oxlint.config.ts", "--format", "json", file],
 		{
-			env: { ...process.env, LINTAI_HOST_OPERATION: "invocation" },
+			env: hostEnv({ LINTAI_HOST_OPERATION: "invocation" }),
 		},
 	);
 	assert.equal(result.status, 1, result.stderr);
@@ -57,21 +68,28 @@ function lint(file) {
 }
 const cli = lint("src");
 assert.deepEqual(cli.map((item) => [item.code, item.severity, item.filename]).sort(), [
-	["lintai(error)", "error", "src/example.ts"],
-	["lintai(warning)", "warning", "src/actions/save.ts"],
+	["lintai(arch.actions-return-action-result)", "warning", "src/actions/save.ts"],
+	["lintai(arch.no-async)", "error", "src/example.ts"],
 ]);
-const planted = cli.find((item) => item.code === "lintai(error)");
+const planted = cli.find((item) => item.code === "lintai(arch.no-async)");
 assert.match(planted.message, /\[arch\.no-async\/violation\] example/);
 assert.deepEqual(planted.labels[0].span, { offset: 0, length: 46, line: 1, column: 1 });
-const warning = cli.find((item) => item.code === "lintai(warning)");
+const warning = cli.find((item) => item.code === "lintai(arch.actions-return-action-result)");
 assert.match(warning.message, /\[arch\.actions-return-action-result\/violation\] legacySave/);
 assert.deepEqual(warning.labels[0].span, { offset: 150, length: 66, line: 7, column: 1 });
+assert.ok(
+	existsSync(path.join(repoDir, ".lintai/rules.json")),
+	"loading the plugin should build the pack",
+);
 const requests = await readRequests();
 assert.deepEqual(
 	requests.filter((row) => row.method.startsWith("diagnostics/")).map((row) => row.method),
 	["diagnostics/workspace"],
 );
+// One module evaluation lists the rules once and starts one server.
+assert.deepEqual(await observed.launches(), ["rules", "serve"]);
 await assertStopped(requests[0].pid);
+step("a fresh checkout builds the pack and lints");
 await encodedSources(
 	repoDir,
 	(file) =>
@@ -81,6 +99,94 @@ await encodedSources(
 	"oxlint",
 );
 await largeResult(repoDir, (file) => lint(file).map((item) => item.message));
+step("encoded and large host results");
+
+// Both hosts run the same scenarios on small workspaces that share this install.
+const requireFromConsumer = createRequire(path.join(repoDir, "package.json"));
+const oxlintHost = {
+	name: "oxlint",
+	entries: ["src", "lintai-rules", "lintai.toml", "package.json"],
+	module: await import(pathToFileURL(requireFromConsumer.resolve("@lintai/oxlint-plugin")).href),
+	disable: (id) => `// oxlint-disable-next-line lintai/${id}`,
+	unknownRule: (id) => new RegExp(`Rule '${id}' not found in plugin 'lintai'`),
+	async configure(dir, { binary, operation, overrides }) {
+		const factory = operation === "invocation" ? "createCLILintaiPlugin" : "createLintaiPlugin";
+		const options = `workspaceRoot: import.meta.dirname${binary ? `, binary: ${JSON.stringify(binary)}` : ""}`;
+		await fs.writeFile(
+			path.join(dir, "lintai.oxlint.mjs"),
+			[
+				`import { ${factory} } from "@lintai/oxlint-plugin";`,
+				"",
+				`export default ${factory}({ ${options} });`,
+				"",
+			].join("\n"),
+		);
+		await writeConfig(dir, "lintai.configs.all.rules", overrides);
+	},
+	async configureCaptured(dir, { binary, rules }) {
+		await fs.writeFile(
+			path.join(dir, "lintai.oxlint.mjs"),
+			[
+				'import { rmSync } from "node:fs";',
+				'import { createCapturedLintaiPlugin, createLintaiSession } from "@lintai/oxlint-plugin";',
+				"",
+				`const session = createLintaiSession({ workspaceRoot: import.meta.dirname, binary: ${JSON.stringify(binary)} });`,
+				"const capture = session.capture();",
+				"session.dispose();",
+				`rmSync(${JSON.stringify(binary)});`,
+				"",
+				"export default createCapturedLintaiPlugin(capture);",
+				"",
+			].join("\n"),
+		);
+		await writeConfig(dir, `{ ...lintai.configs.all.rules, ...${JSON.stringify(rules)} }`, []);
+	},
+	lint(dir, files, env = {}) {
+		const result = installed(
+			dir,
+			"oxlint",
+			["-c", "oxlint.config.ts", "--format", "json", ...files],
+			{ env: hostEnv(env) },
+		);
+		let messages = [];
+		try {
+			messages = JSON.parse(result.stdout)
+				.diagnostics.filter((item) => item.code.startsWith("lintai("))
+				.map((item) => ({
+					file: item.filename,
+					rule: item.code.replace(/^([^(]+)\((.*)\)$/, "$1/$2"),
+					severity: item.severity,
+					line: item.labels?.[0]?.span.line,
+					message: item.message,
+				}));
+		} catch {
+			// The caller checks the status and the output.
+		}
+		return { status: result.status, stdout: result.stdout, stderr: result.stderr, messages };
+	},
+};
+async function writeConfig(dir, rules, overrides) {
+	await fs.writeFile(
+		path.join(dir, "oxlint.config.ts"),
+		[
+			'import { defineConfig } from "oxlint";',
+			'import lintai from "./lintai.oxlint.mjs";',
+			"",
+			"export default defineConfig({",
+			'\tjsPlugins: ["./lintai.oxlint.mjs"],',
+			`\trules: ${rules},`,
+			`\toverrides: ${JSON.stringify(overrides)},`,
+			"});",
+			"",
+		].join("\n"),
+	);
+}
+await hostRules(repoDir, oxlintHost);
+step("host rules, overrides, inline disables and captured plugin");
+await hostLateRule(repoDir, oxlintHost);
+step("a rule added after plugin creation");
+await hostAnalysis(repoDir, oxlintHost);
+step("analysis problems with every rule off");
 
 const lspRepoDir = path.join(path.dirname(repoDir), "lsp-repo");
 await fs.mkdir(lspRepoDir);
@@ -95,7 +201,6 @@ for (const name of [
 	await fs.cp(path.join(repoDir, name), path.join(lspRepoDir, name), { recursive: true });
 }
 await fs.symlink(path.join(repoDir, "node_modules"), path.join(lspRepoDir, "node_modules"), "dir");
-build(lspRepoDir);
 // Language servers may use a different spelling of the workspace from
 // import.meta.dirname in the plugin configuration (e.g. /var on macOS).
 const editorRoot = path.join(path.dirname(repoDir), "editor-workspace");
@@ -167,8 +272,26 @@ try {
 	);
 	assert.notEqual((await readRequests()).at(-1).pid, last.pid);
 
-	// A rebuilt pack can add an ID to the running language server.
-	const ruleSource = await fs.readFile(path.join(lspRepoDir, "lintai-rules/no-async.ts"), "utf8");
+	// Behaviour 1: an edit to a rule file alone takes effect on the next editor
+	// request, with no build command.
+	const rulePath = path.join(lspRepoDir, "lintai-rules/no-async.ts");
+	const ruleSource = await fs.readFile(rulePath, "utf8");
+	await fs.writeFile(
+		rulePath,
+		ruleSource.replace("must not be async", "must not be async (edited)"),
+	);
+	server.notify("textDocument/didSave", { textDocument: { uri: exampleURI } });
+	assert.ok(
+		(await server.diagnostics(exampleURI, "rule edit")).some((item) =>
+			item.message.includes(
+				"[arch.no-async/violation] example in src/example.ts must not be async (edited)",
+			),
+		),
+	);
+	await fs.writeFile(rulePath, ruleSource);
+
+	// A rule that joins the pack after the plugin listed the rules is shown
+	// through lintai/analysis, with the advice to restart the language server.
 	await fs.writeFile(
 		path.join(lspRepoDir, "lintai-rules/added.ts"),
 		ruleSource.replace("arch.no-async", "arch.added"),
@@ -179,13 +302,11 @@ try {
 		configPath,
 		`${policy.replace("entries = [", 'entries = ["lintai-rules/added.ts", ')}\n[rule."arch.added"]\noptions = { directory = "src" }\n`,
 	);
-	build(lspRepoDir);
 	server.notify("textDocument/didSave", { textDocument: { uri: exampleURI } });
-	assert.ok(
-		(await server.diagnostics(exampleURI, "pack replacement")).some((item) =>
-			item.message.includes("[arch.added/violation]"),
-		),
-	);
+	const replaced = await server.diagnostics(exampleURI, "pack replacement");
+	const added = replaced.find((item) => item.message.includes("[arch.added/violation]"));
+	assert.ok(added, JSON.stringify(replaced));
+	assert.match(added.message, /\(restart the linter to configure this rule separately\)$/);
 
 	const fixedText = exampleText.replace("export async function", "export function");
 	await fs.writeFile(examplePath, fixedText);
@@ -208,6 +329,7 @@ try {
 const live = (await readRequests()).filter((row) => row.method === "diagnostics/document");
 assert.equal(new Set(live.map((row) => row.pid)).size, 2);
 await assertStopped(live.at(-1).pid);
+step("language server");
 
 function startLanguageServer(cwd) {
 	// Start oxlint directly, not through pnpm exec, so that close() stops the

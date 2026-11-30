@@ -14,10 +14,61 @@ import (
 	"time"
 
 	"github.com/bigbizze/lintai/backend"
+	"github.com/bigbizze/lintai/backend/typescript"
 	"github.com/bigbizze/lintai/diagnostics"
 	"github.com/bigbizze/lintai/facts"
+	"github.com/bigbizze/lintai/internal/rulepack"
 	"github.com/bigbizze/lintai/observe"
 )
+
+func TestCommentOnlyRuleRebuildReusesEligiblePublication(t *testing.T) {
+	root := t.TempDir()
+	source := `export default {id:"sample", versionValue:1, reportPredicates:["v"],
+ programValue:{__lintaiKind:"fragment",text:'Decl v(M). v(M) :- ts.module_path(M, "src/a.ts").'},
+ messageFn:()=>"finding"};` + "\n"
+	writeTestFile(t, root, "lintai-rules/rule.ts", source)
+	writeTestFile(t, root, "src/a.ts", "export const a = 1;\n")
+	writeTestFile(t, root, "tsconfig.json", `{"include":["src/**/*.ts"]}`)
+	session := openTestSession(t, Config{WorkspaceRoot: root}, typescript.New(typescript.Options{
+		Files: typescript.FileScopeTsconfig, WorkspaceExcludes: []string{"lintai-rules/**"},
+	}))
+	var ensurer rulepack.Ensurer
+	var previous *publishedResult
+	var publications int
+	refresh := func() {
+		t.Helper()
+		digest, err := ensurer.EnsureDigest(t.Context(), root, []string{"lintai-rules/rule.ts"}, observe.Quick)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := session.RefreshAll(rulepack.WithExpectedDigest(t.Context(), digest)); err != nil {
+			t.Fatal(err)
+		}
+		if session.currentResult != previous {
+			publications++
+			previous = session.currentResult
+		}
+	}
+	refresh()
+	if publications != 1 || !previous.reusable || !reflect.DeepEqual(previous.result.AnalyzedFiles, []string{"src/a.ts"}) {
+		t.Fatalf("initial publication: count=%d, result=%+v", publications, previous)
+	}
+	pack, err := os.ReadFile(filepath.Join(root, rulepack.Path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := os.ReadFile(filepath.Join(root, rulepack.InputsPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, root, "lintai-rules/rule.ts", source+"// discarded comment\n")
+	refresh()
+	rebuilt, err := os.ReadFile(filepath.Join(root, rulepack.Path))
+	updatedRecord, recordErr := os.ReadFile(filepath.Join(root, rulepack.InputsPath))
+	if err != nil || recordErr != nil || !reflect.DeepEqual(pack, rebuilt) || reflect.DeepEqual(record, updatedRecord) || publications != 1 {
+		t.Fatalf("comment rebuild: pack error=%v, record error=%v, publications=%d", err, recordErr, publications)
+	}
+}
 
 type refreshProducer struct {
 	*parallelFixtureProducer
@@ -79,6 +130,7 @@ func TestRefreshPublicationAndReuse(t *testing.T) {
 	session := openTestSession(t, options, producer)
 	session.hooks.beforeEvaluation = func() { evaluations.Add(1) }
 
+	wantRules := []RuleStatus{{ID: "fixture.refresh", Severity: diagnostics.SeverityError}}
 	first, err := session.Check(context.Background())
 	if err != nil || len(first.Diagnostics) != 3 {
 		t.Fatalf("captured result: %+v %v", first, err)
@@ -87,7 +139,7 @@ func TestRefreshPublicationAndReuse(t *testing.T) {
 		t.Fatalf("published evidence did not retain the captured version: %v %v", mismatch, err)
 	}
 	refreshed, err := refreshOne(context.Background(), session, "catalog/items.sql")
-	if err != nil || len(refreshed.Diagnostics) != 3 || len(refreshed.WorkspaceProblems) != 0 {
+	if err != nil || len(refreshed.Diagnostics) != 3 || len(refreshed.WorkspaceProblems) != 0 || !reflect.DeepEqual(refreshed.Rules, wantRules) {
 		t.Fatalf("changed input: %+v %v", refreshed, err)
 	}
 	if !reflect.DeepEqual(producer.modes, []observe.Mode{observe.Full, observe.Quick}) {
@@ -104,8 +156,8 @@ func TestRefreshPublicationAndReuse(t *testing.T) {
 		t.Fatalf("fixture did not execute all stages: %s", before)
 	}
 	warm, err := refreshOne(context.Background(), session, "catalog/items.sql")
-	if err != nil || len(warm.Diagnostics) != 3 || counts() != before {
-		t.Fatalf("unchanged refresh did work: before %s after %s result=%+v err=%v", before, counts(), warm, err)
+	if err != nil || len(warm.Diagnostics) != 3 || counts() != before || !reflect.DeepEqual(warm.Rules, wantRules) {
+		t.Fatalf("unchanged refresh did work or lost the rules: before %s after %s result=%+v err=%v", before, counts(), warm, err)
 	}
 	physical, err := filepath.EvalSymlinks(workspace)
 	if err != nil {
@@ -121,9 +173,10 @@ func TestRefreshPublicationAndReuse(t *testing.T) {
 		t.Fatalf("outside absolute path collided: %+v %v", outsideResult, err)
 	}
 	warm.Diagnostics[0].Message = "mutated"
+	warm.Rules[0].ID = "mutated"
 	other, err := refreshOne(context.Background(), session, "another.ts")
 	current, currentErr := session.Current()
-	if err != nil || currentErr != nil || len(other.Diagnostics) != 0 || current.Diagnostics[0].Message == "mutated" || counts() != before {
+	if err != nil || currentErr != nil || len(other.Diagnostics) != 0 || current.Diagnostics[0].Message == "mutated" || !reflect.DeepEqual(other.Rules, wantRules) || counts() != before {
 		t.Fatalf("projection or detachment: %+v %+v %v %v", other, current, err, currentErr)
 	}
 
@@ -143,7 +196,7 @@ func TestRefreshPublicationAndReuse(t *testing.T) {
 	warningOptions := options
 	warningOptions.Rule = map[string]RulePolicy{"fixture.refresh": {Severity: "warning"}}
 	warning, err := refreshOne(context.Background(), openTestSession(t, warningOptions, producer), "catalog/items.sql")
-	if err != nil || len(warning.Diagnostics) != 3 || warning.Diagnostics[0].Severity != diagnostics.SeverityWarning {
+	if err != nil || len(warning.Diagnostics) != 3 || warning.Diagnostics[0].Severity != diagnostics.SeverityWarning || len(warning.Rules) != 1 || warning.Rules[0].Severity != diagnostics.SeverityWarning {
 		t.Fatalf("explicit severity: %+v %v", warning, err)
 	}
 	invalid := options
@@ -303,7 +356,7 @@ func TestRefreshRecoversRuleAndRejectsConflictingEvidence(t *testing.T) {
 	options := parallelFixtureOptions(t, repo, workspace)
 	session := openTestSession(t, options, producer)
 	failed, err := refreshOne(context.Background(), session, "catalog/items.sql")
-	if err != nil || len(failed.WorkspaceProblems) == 0 || failed.WorkspaceProblems[0].DiagnosticKind != diagnostics.KindRuleExecutionError {
+	if err != nil || len(failed.WorkspaceProblems) == 0 || failed.WorkspaceProblems[0].DiagnosticKind != diagnostics.KindRuleExecutionError || len(failed.Rules) != 0 {
 		t.Fatalf("expected displayable rule error: %+v %v", failed, err)
 	}
 	if _, err := refreshOne(context.Background(), session, "catalog/items.sql"); err != nil {
@@ -315,7 +368,7 @@ func TestRefreshRecoversRuleAndRejectsConflictingEvidence(t *testing.T) {
 	}
 	parallelFixtureOptions(t, repo, workspace)
 	recovered, err := refreshOne(context.Background(), session, "catalog/items.sql")
-	if err != nil || len(recovered.Diagnostics) != 3 || len(recovered.WorkspaceProblems) != 0 {
+	if err != nil || len(recovered.Diagnostics) != 3 || len(recovered.WorkspaceProblems) != 0 || !reflect.DeepEqual(recovered.Rules, []RuleStatus{{ID: "fixture.recovered", Severity: diagnostics.SeverityError}}) {
 		t.Fatalf("same-path recovery: %+v %v", recovered, err)
 	}
 	// One producer claims it consumed different bytes for the same rule path.
@@ -349,6 +402,7 @@ func TestRefreshRecoversRuleAndRejectsConflictingEvidence(t *testing.T) {
 type refreshedFile struct {
 	Diagnostics       []diagnostics.Diagnostic
 	WorkspaceProblems []diagnostics.Diagnostic
+	Rules             []RuleStatus
 	SourceDigest      string
 }
 
@@ -357,5 +411,5 @@ func refreshOne(ctx context.Context, session *Session, file string) (refreshedFi
 	if err != nil {
 		return refreshedFile{}, err
 	}
-	return refreshedFile{Diagnostics: result.Files[0].Diagnostics, WorkspaceProblems: result.WorkspaceProblems, SourceDigest: result.Files[0].SourceDigest}, nil
+	return refreshedFile{Diagnostics: result.Files[0].Diagnostics, WorkspaceProblems: result.WorkspaceProblems, Rules: result.Rules, SourceDigest: result.Files[0].SourceDigest}, nil
 }

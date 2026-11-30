@@ -76,11 +76,11 @@ For formatting, unused variables, or a simple banned import, an existing linter 
 
 Rules are TypeScript files containing small [Datalog](https://codeberg.org/TauCeti/mangle-go) queries. Datalog lets a rule say which combinations of facts constitute a violation, including recursive relationships such as “calls something that eventually reads the clock.” You will need to learn some of that syntax to write rules; the example below is a starting point.
 
-Build rule entries and their static dependencies with `lintai build-rules`. Each execution reads the published pack and gives each rule a fresh pure JavaScript runtime.
+LintAI builds rule entries and their static dependencies into a rule pack, and rebuilds the pack when a rule changes. Each execution reads the pack and gives each rule a fresh pure JavaScript runtime.
 
 ## Try it
 
-The npm launcher and host adapters require stable Node 26.13.1 or later in the 26.x LTS line. They support Linux and macOS on x64 and arm64. You do not need Go to use them.
+The npm launcher and host adapters require Node 22 or later. They support ESLint 9 and 10, and Linux and macOS on x64 and arm64. You do not need Go to use them. ESLint 10 and Oxlint need a later 22.x release; see the [requirements](docs/install.md#requirements-and-caveats).
 
 ```sh
 pnpm add -D @lintai/cli @lintai/sdk
@@ -114,10 +114,10 @@ entries = ["lintai-rules/no-service-imports.ts"]
 ```
 
 ```sh
-pnpm exec lintai build-rules && pnpm exec lintai check
+pnpm exec lintai check
 ```
 
-**Rebuild after editing a rule or an imported dependency.** Checks and editors continue to use the previous `.lintai/rules.json` until a build succeeds. Plant a violation to confirm the rule produces an error and exit code 1. For locked CI, approve the reviewed build with `lintai lock` and commit its lock. CI runs `lintai build-rules && lintai check --rules-lock lintai-rules.lock.json`.
+**There is no build step.** In unlocked mode, `lintai check` builds `.lintai/rules.json` and rebuilds it when you edit a rule or an imported dependency. Add `.lintai/rules.inputs.json` to `.gitignore`. Plant a violation to confirm the rule produces an error and exit code 1. For locked CI, run `lintai build-rules`, approve the reviewed build with `lintai lock` and commit its lock. CI runs `lintai build-rules && lintai check --rules-lock lintai-rules.lock.json`.
 
 To inspect the import facts behind this example:
 
@@ -127,12 +127,14 @@ pnpm exec lintai facts --workspace-root . --relation ts.import_edge --relation t
 
 `lintai schema` prints the configured producer catalog under its namespace bindings, along with `lintai` helpers. The [examples](docs/examples.md) cover call chains, public types, suspension syntax, required imports and more.
 
+A rule that reads evidence from the compiler must report when the evidence is missing. The [fail-closed helpers](docs/api.md#fail-closed-helpers) in `@lintai/sdk/ts` write that code for exported declarations and call sites.
+
 ## Use it in your editor
 
 For ESLint, install the plugin:
 
 ```sh
-pnpm add -D @lintai/eslint-plugin eslint@^10.15.0 @typescript-eslint/parser@^8.73.0
+pnpm add -D @lintai/eslint-plugin eslint @typescript-eslint/parser@^8.73.0
 ```
 
 Then add it to your flat config:
@@ -153,7 +155,7 @@ export default [
 ];
 ```
 
-ESLint and Oxlint display findings through `lintai/error` and `lintai/warning`. Set semantic rule severity in `lintai.toml`. After a rule edit, run `lintai build-rules` to publish the change for the next editor request. See the [host configurations and bulk commands](docs/api.md#linter-rules).
+The plugin registers one rule for each lintai rule, named `lintai/<id>`, and `lintai/analysis` for analysis failures and notices. `lintai.configs.all` enables them. The starting level of each `lintai/<id>` rule is its severity in `lintai.toml`. Set a rule to `"error"`, `"warn"` or `"off"` in the ESLint or Oxlint configuration, for all files or for a `files` glob. An inline comment such as `// eslint-disable-next-line lintai/<id>` silences that rule only. An edit to a rule takes effect on the next editor request. Restart the linter after you add a rule or change a severity. For a command that lints the whole project, create the plugin with `createCLILintaiPlugin`. See the [host configurations and bulk commands](docs/api.md#linter-rules).
 
 ## What a passing result means
 
@@ -193,7 +195,7 @@ After fixing violations, use `--prune-suppressions` to remove stale entries. Rev
 
 ## Contributing
 
-Source builds require Go 1.27.3 or later and pnpm.
+Source builds require Go 1.27.3 or later, Node 22 or later and pnpm.
 
 ```sh
 pnpm install

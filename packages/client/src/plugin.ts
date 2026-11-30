@@ -8,7 +8,11 @@ import {
 	type Finding,
 	LintAIClient,
 	type LintaiOptions,
+	type RuleListing,
+	type RuleSeverity,
+	type RuleStatus,
 	type WorkspaceAnalysis,
+	architectureViolation,
 	findWorkspaceRoot,
 } from "./client.js";
 import {
@@ -36,6 +40,8 @@ export type CapturedFile = {
 /** A detached, read-only result of one workspace analysis. */
 export type LintaiCapture = {
 	readonly problems: readonly string[];
+	/** Every rule of the analyzed pack, sorted by ID. Empty when the analysis failed. */
+	readonly rules: readonly Readonly<RuleStatus>[];
 	readonly files: readonly CapturedFile[];
 };
 
@@ -75,15 +81,23 @@ function freezeCapture(response: WorkspaceAnalysis): LintaiCapture {
 	});
 	const capture = Object.freeze({
 		problems: Object.freeze([...response.problems]),
+		rules: Object.freeze(
+			response.rules.map((item) => Object.freeze({ id: item.id, severity: item.severity })),
+		),
 		files: Object.freeze(files),
 	});
 	return register(capture, { byPath });
 }
 
 function failedCapture(message: string): LintaiCapture {
-	return register(Object.freeze({ problems: Object.freeze([message]), files: Object.freeze([]) }), {
-		byPath: new Map(),
-	});
+	return register(
+		Object.freeze({
+			problems: Object.freeze([message]),
+			rules: Object.freeze([]),
+			files: Object.freeze([]),
+		}),
+		{ byPath: new Map() },
+	);
 }
 
 // The document the host file names when the callback runs: its canonical
@@ -140,6 +154,9 @@ function openSession(options: LintaiOptions, linuxSpawner: boolean, active = tru
 		document(file: string): DocumentAnalysis {
 			return connect().getDocument(file);
 		},
+		list(): RuleListing {
+			return connect().listRules();
+		},
 		dispose() {
 			if (disposed) return;
 			disposed = true;
@@ -182,54 +199,182 @@ function visitCapture(
 	return visitDocument(problems, registered.byPath.get(file), context);
 }
 
-function createRules(enabled: boolean, resolve: (context: FileContext) => Visit) {
-	const visits = new WeakMap<object, Visit>();
-	function rule(severity: "error" | "warning") {
-		return {
-			meta: {
-				type: "problem" as const,
-				docs: { description: `Report lintai ${severity} diagnostics` },
-				schema: [],
-			},
-			create(context: FileContext) {
-				// Both hosts create all enabled listeners before entering Program,
-				// including when they reuse the same SourceCode object on a later visit.
-				visits.delete(context.sourceCode);
-				return {
-					Program() {
-						let visit = visits.get(context.sourceCode);
-						if (!visit) {
-							visit = resolve(context);
-							visits.set(context.sourceCode, visit);
-						}
-						const { problems, document, mismatch } = visit;
-						if (severity === "error") {
-							// Repeat operation-wide problems on every file: a file-local
-							// host suppression must not hide a failure of the whole analysis.
-							for (const message of problems) context.report({ loc: programLocation, message });
-							if (mismatch) context.report({ loc: programLocation, message: mismatchMessage });
-						}
-						for (const item of document?.findings ?? []) {
-							if (item.severity === severity && !(mismatch && item.range))
-								context.report(toReport(item));
-						}
-					},
-				};
-			},
-		};
+type Level = "error" | "warn" | "off";
+const levelOf: Record<RuleSeverity, Level> = { error: "error", warning: "warn", off: "off" };
+
+const analysisName = "analysis";
+const orphanSuffix = " (restart the linter to configure this rule separately)";
+
+export type HostRule = {
+	meta: { type: "problem"; docs: { description: string }; schema: [] };
+	create(context: FileContext): { Program(): void };
+};
+
+export type HostRules = {
+	/** One rule for each lintai rule in ID order, then `analysis`. Names have no plugin prefix. */
+	rules: Record<string, HostRule>;
+	/** The levels of a configuration that names every rule, with the `lintai/` prefix. */
+	levels: Record<string, Level>;
+};
+
+export type HostOptions = {
+	/**
+	 * Names of the rules the host plugin registers itself. A lintai rule with
+	 * one of these IDs gets no host rule, and lintai/analysis reports its findings.
+	 */
+	reserved?: readonly string[];
+	/** Start lintai through the Linux Oxlint helper process. */
+	linuxSpawner?: boolean;
+};
+
+type Registry = {
+	// Rules that get a host rule, sorted by ID.
+	rules: readonly RuleStatus[];
+	// IDs that the plugin could not register because it uses the name.
+	collisions: ReadonlySet<string>;
+	// Messages about the plugin's own rules, shown on every file.
+	problems: readonly string[];
+};
+
+const byId = (left: RuleStatus, right: RuleStatus) =>
+	left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
+
+function registryOf(
+	entries: readonly (RuleStatus & { path?: string })[],
+	problems: readonly string[],
+	reserved: ReadonlySet<string>,
+): Registry {
+	const rules = new Map<string, RuleStatus>();
+	const collisions = new Set<string>();
+	const messages = [...problems];
+	for (const { id, severity, path: file } of entries) {
+		if (reserved.has(id) || id === analysisName) {
+			if (!collisions.has(id)) {
+				collisions.add(id);
+				messages.push(
+					`[lintai] Rule ${id}${file ? ` (${file})` : ""} has the name of the plugin rule lintai/${id}, so the plugin registers no rule for it and lintai/${analysisName} reports its findings. Rename the rule.`,
+				);
+			}
+		} else if (!rules.has(id)) {
+			rules.set(id, { id, severity });
+		}
 	}
-	return {
-		rules: { error: rule("error"), warning: rule("warning") },
-		levels: {
-			"lintai/error": enabled ? ("error" as const) : ("off" as const),
-			"lintai/warning": enabled ? ("warn" as const) : ("off" as const),
+	return { rules: [...rules.values()].sort(byId), collisions, problems: messages };
+}
+
+// An entry in listing.errors has no listed severity, so it gets no host rule.
+// The current analysis reports any errors; the listing only records that the
+// registry may be incomplete until the linter restarts.
+function registryOfListing(listing: RuleListing, reserved: ReadonlySet<string>): Registry {
+	const messages = listing.errors.length
+		? [
+				"[lintai] Rule registration was incomplete when the plugin was created. Fix any rule loading errors and restart the linter to register all rules.",
+			]
+		: [];
+	return registryOf(listing.rules, messages, reserved);
+}
+
+// The rules of one file visit share one resolved result, so a visit makes one
+// request however many rules are enabled. The first rule to enter Program also
+// reports for the others, in the order lintai returned the findings, each
+// through the context of the rule that owns it. A host that groups diagnostics
+// by rule, as Oxlint does, then still shows a file's findings in lintai's order.
+function createRules(
+	registry: Registry,
+	enabled: boolean,
+	resolve: (context: FileContext) => Visit,
+): HostRules {
+	type Pass = { contexts: Map<string, FileContext>; shown: boolean };
+	const passes = new WeakMap<object, Pass>();
+	const registered = new Set(registry.rules.map((item) => item.id));
+	const show = (contexts: ReadonlyMap<string, FileContext>, visit: Visit) => {
+		const analysis = contexts.get(analysisName);
+		// Repeat operation-wide problems on every file: a file-local host
+		// suppression must not hide a failure of the whole analysis.
+		for (const message of registry.problems) analysis?.report({ loc: programLocation, message });
+		for (const message of visit.problems) analysis?.report({ loc: programLocation, message });
+		if (visit.mismatch) analysis?.report({ loc: programLocation, message: mismatchMessage });
+		for (const item of visit.document?.findings ?? []) {
+			if (visit.mismatch && item.range) continue;
+			const violation = item.kind === architectureViolation;
+			if (violation && registered.has(item.ruleId))
+				contexts.get(item.ruleId)?.report(toReport(item));
+			else
+				analysis?.report(
+					toReport(item, violation && !registry.collisions.has(item.ruleId) ? orphanSuffix : ""),
+				);
+		}
+	};
+	const hostRule = (name: string, description: string): HostRule => ({
+		meta: { type: "problem", docs: { description }, schema: [] },
+		create(context) {
+			// Both hosts create all enabled listeners before entering Program,
+			// including when they reuse the same SourceCode object on a later visit.
+			let pass = passes.get(context.sourceCode);
+			if (!pass || pass.shown || pass.contexts.has(name)) {
+				pass = { contexts: new Map(), shown: false };
+				passes.set(context.sourceCode, pass);
+			}
+			pass.contexts.set(name, context);
+			const current = pass;
+			return {
+				Program() {
+					if (current.shown) return;
+					const visit = resolve(context);
+					current.shown = true;
+					show(current.contexts, visit);
+				},
+			};
 		},
+	});
+	const rules: Record<string, HostRule> = {};
+	const levels: Record<string, Level> = { [`lintai/${analysisName}`]: enabled ? "error" : "off" };
+	for (const { id, severity } of registry.rules) {
+		rules[id] = hostRule(id, `Report violations of the lintai rule ${id}`);
+		levels[`lintai/${id}`] = levelOf[severity];
+	}
+	rules[analysisName] = hostRule(
+		analysisName,
+		"Report lintai analysis failures and findings that no lintai/<id> rule reports",
+	);
+	return { rules, levels };
+}
+
+const bulkWindowMs = 5000;
+const bulkDocuments = 25;
+const bulkMessage = `[lintai] This process validated the workspace for more than ${bulkDocuments} different files within ${bulkWindowMs / 1000} seconds in live mode. For a command-line run, create the plugin with createCLILintaiPlugin: it analyzes the workspace once. Set LINTAI_SILENCE_HINTS=1 to hide this message.`;
+
+/**
+ * Counts the documents a live plugin serves. It writes one message when more
+ * than 25 distinct documents are served within 5 seconds, and nothing after
+ * that. LINTAI_SILENCE_HINTS=1 turns the message off.
+ */
+export function createBulkHint(
+	write: (message: string) => void = (message) => process.stderr.write(`${message}\n`),
+	now: () => number = Date.now,
+) {
+	const served = new Map<string, number>();
+	let done = false;
+	return (file: string) => {
+		if (done) return;
+		const time = now();
+		served.set(file, time);
+		if (served.size <= bulkDocuments) return;
+		for (const [name, at] of served) if (time - at > bulkWindowMs) served.delete(name);
+		if (served.size <= bulkDocuments) return;
+		done = true;
+		served.clear();
+		if (process.env.LINTAI_SILENCE_HINTS !== "1") write(bulkMessage);
 	};
 }
 
-/** Rules that analyze live (one validated request per visit) or once per invocation. */
-export function createLintaiRules(options: LintaiOptions, linuxSpawner = false) {
-	const session = openSession(options, linuxSpawner, options.enabled !== false);
+/**
+ * Rules that analyze live (one validated request per visit) or once per
+ * invocation. They read the rule IDs once, with `lintai rules --json`, when
+ * they are created. A failed listing throws during creation.
+ */
+export function createLintaiRules(options: LintaiOptions, host: HostOptions = {}) {
+	const session = openSession(options, host.linuxSpawner ?? false, options.enabled !== false);
 	const { operation } = session.settings;
 	const enabled = session.settings.enabled !== false;
 	const problemsForHost = (problems: readonly string[]) =>
@@ -237,8 +382,22 @@ export function createLintaiRules(options: LintaiOptions, linuxSpawner = false) 
 			(message) =>
 				`[lintai] Workspace ${session.settings.workspaceRoot}: ${message.replace(/^\[lintai\] /, "")}`,
 		);
+	const reserved = new Set(host.reserved);
+	const readRegistry = (): Registry => {
+		const read = registryOfListing(session.list(), reserved);
+		return { ...read, problems: problemsForHost(read.problems) };
+	};
+	let registry: Registry;
+	try {
+		registry = enabled ? readRegistry() : registryOf([], [], reserved);
+	} catch (error) {
+		session.dispose();
+		throw error;
+	}
 	let invocation: LintaiCapture | undefined;
-	const rules = createRules(enabled, (context) => {
+	// An unset operation is live.
+	const served = operation !== "invocation" && enabled ? createBulkHint() : undefined;
+	const rules = createRules(registry, enabled, (context) => {
 		if (!enabled) return { problems: [], mismatch: false };
 		if (operation === "invocation") {
 			try {
@@ -251,6 +410,7 @@ export function createLintaiRules(options: LintaiOptions, linuxSpawner = false) 
 		}
 		const file = documentOf(context);
 		if (file === undefined) return { problems: [], mismatch: true };
+		served?.(file);
 		try {
 			const response = session.document(file);
 			return visitDocument(problemsForHost(response.problems), response, context);
@@ -268,9 +428,14 @@ export function createLintaiRules(options: LintaiOptions, linuxSpawner = false) 
 	};
 }
 
-/** Rules bound to one capture. They never start a lintai process. */
-export function createCapturedRules(capture: LintaiCapture) {
+/**
+ * Rules bound to one capture. They never start a lintai process. A failed
+ * capture has no rules. lintai/analysis shows the capture's problems on every
+ * visit, and the capture keeps them for direct access.
+ */
+export function createCapturedRules(capture: LintaiCapture, host: HostOptions = {}) {
 	if (!documents.has(capture))
 		throw new Error("lintai: not a capture created by createLintaiSession");
-	return createRules(true, (context) => visitCapture(capture, context, []));
+	const registry = registryOf(capture.rules, [], new Set(host.reserved));
+	return createRules(registry, true, (context) => visitCapture(capture, context, capture.problems));
 }

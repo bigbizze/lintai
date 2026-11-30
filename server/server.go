@@ -14,7 +14,7 @@ import (
 	"github.com/bigbizze/lintai/jsonrpc"
 )
 
-const ProtocolVersion = 6
+const ProtocolVersion = 7
 
 const (
 	errCodeInvalidRequest = -32600
@@ -64,11 +64,21 @@ type InitializeResult struct {
 }
 
 // WorkspaceResult holds every document of one analysis. A file is named
-// relative to PhysicalRoot inside it and by its absolute path outside it.
+// relative to PhysicalRoot inside it and by its absolute path outside it. Rules
+// lists every rule of the analyzed pack that has a valid, unique ID, sorted by
+// ID. It is empty when no pack was analyzed.
 type WorkspaceResult struct {
 	Problems     []string       `json:"problems"`
 	PhysicalRoot string         `json:"physicalRoot"`
+	Rules        []RuleStatus   `json:"rules"`
 	Files        []FileFindings `json:"files"`
+}
+
+// RuleStatus is one rule of the analyzed pack. Severity is "error", "warning"
+// or "off".
+type RuleStatus struct {
+	ID       string `json:"id"`
+	Severity string `json:"severity"`
 }
 
 // DocumentResult holds one document of an analysis and its workspace problems.
@@ -84,11 +94,14 @@ type FileFindings struct {
 	Findings     []Finding `json:"findings"`
 }
 
-// Finding is the display form of a located or file-level diagnostic. Range is
-// [startLine, startColumn, endLine, endColumn] in one-based UTF-16 positions.
+// Finding is the display form of a located or file-level diagnostic. Kind is
+// the diagnostic kind: "architecture_violation", "rule_execution_error" or
+// "unused_suppression". Range is [startLine, startColumn, endLine, endColumn]
+// in one-based UTF-16 positions.
 type Finding struct {
 	RuleID      string  `json:"ruleId"`
 	AssertionID string  `json:"assertionId"`
+	Kind        string  `json:"kind"`
 	Severity    string  `json:"severity"`
 	Message     string  `json:"message"`
 	Range       *[4]int `json:"range,omitempty"`
@@ -201,8 +214,12 @@ func (s *Server) handleWorkspace(ctx context.Context, rawParams json.RawMessage)
 	for i, group := range result.Files {
 		files[i] = FileFindings{File: group.File, SourceDigest: group.SourceDigest, Findings: findings(group.Diagnostics)}
 	}
+	rules := make([]RuleStatus, len(result.Rules))
+	for i, rule := range result.Rules {
+		rules[i] = RuleStatus{ID: rule.ID, Severity: string(rule.Severity)}
+	}
 	s.logWarnings(result.Warnings)
-	return WorkspaceResult{Problems: problemStrings(result.WorkspaceProblems), PhysicalRoot: result.PhysicalRoot, Files: files}, nil
+	return WorkspaceResult{Problems: problemStrings(result.WorkspaceProblems), PhysicalRoot: result.PhysicalRoot, Rules: rules, Files: files}, nil
 }
 
 func (s *Server) handleDocument(ctx context.Context, rawParams json.RawMessage) (DocumentResult, error) {
@@ -233,7 +250,7 @@ func (s *Server) handleDocument(ctx context.Context, rawParams json.RawMessage) 
 func findings(items []diagnostics.Diagnostic) []Finding {
 	out := make([]Finding, 0, len(items))
 	for _, item := range items {
-		finding := Finding{RuleID: item.RuleID, AssertionID: item.AssertionID, Severity: string(item.Severity), Message: item.Message}
+		finding := Finding{RuleID: item.RuleID, AssertionID: item.AssertionID, Kind: string(item.DiagnosticKind), Severity: string(item.Severity), Message: item.Message}
 		if item.DiagnosticKind == diagnostics.KindRuleExecutionError {
 			finding.Severity = "error"
 		}

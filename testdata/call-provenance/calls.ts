@@ -1,5 +1,5 @@
-import type {
-	Capabilities, NumberWriter, Other, SharedWriter, TextWriter,
+import {
+	type Capabilities, type NumberWriter, type Other, type SharedWriter, type TextWriter, Writer,
 } from "./contracts";
 
 export function complete(cap: Capabilities, other: Other) {
@@ -19,3 +19,7 @@ export function uncertain(shared: SharedWriter, union: TextWriter | NumberWriter
 function local() {}
 local();
 Date.now();
+
+export class WriterUser {
+	result = Writer.prototype.write();
+}

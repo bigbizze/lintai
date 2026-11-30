@@ -6,7 +6,7 @@ The CLI automatically reads workspace-root `lintai-suppressions.json` in the `li
 
 Allowance filenames use the reporting document's clean, forward-slash name relative to the workspace, including `..` for an external document. If a relative path cannot be expressed across volumes, they use the clean absolute name. This is independent of where the suppression or lock file is stored. Equivalent relative and absolute names share one allowance and one approval ceiling. Entries that resolve to the same document, rule and assertion are invalid rather than combined. Checks and refreshes leave the file unchanged; recording and pruning write the deterministic spelling, and approval writes it into the lock. Pruning needs coverage of that document from the producer that owns the allowance and from a completed rule that uses that producer. Another producer's coverage alone cannot retire it.
 
-Both plugin factories and `@lintai/client` accept `suppressionsLocation?: string`. Serve initialization uses the same parameter name. Hosts report unused entries at the engine severity. A stale entry has JSON diagnostic kind `unused_suppression`. Rule errors take exit priority (3); violations and unused suppressions exit 1. Invalid saved policy exits 2 without an enforced lock; locked checks report it as an integrity error with exit 3.
+Both plugin factories and `@lintai/client` accept `suppressionsLocation?: string`. Serve initialization uses the same parameter name. Hosts report unused entries through `lintai/analysis`. A stale entry has JSON diagnostic kind `unused_suppression`. Rule errors take exit priority (3); violations and unused suppressions exit 1. Invalid saved policy exits 2 without an enforced lock; locked checks report it as an integrity error with exit 3.
 
 Go embedders bind policy and producers to a session with `engine.Open(engine.Config{...}, producers...)`. `engine.Config` holds the workspace root, rule policy, fact limit, worker and explanation settings, lock selection, and `SuppressionsLocation`. `Session.Check` and refresh methods read suppressions without writing them. To deliberately record or prune allowances, call `Session.UpdateSuppressions(ctx, engine.SuppressionUpdate{...})`: set `All: true` to record every error-severity violation, `Rules: []string{"rule.id"}` to record selected rules, or `Prune: true` to lower stale counts. The request applies only to that operation; `All` and `Rules` are mutually exclusive, and neither can be combined with `Prune`. `engine.Result` exposes `Suppressed`, `UnusedSuppressions`, `SuppressionsPath`, and `SuppressionsWritten`. See the bulk suppressions section above for grouping, recording and lock approval.
 
@@ -25,9 +25,9 @@ severity = "warning"
 options = { pureDir = "src/domain" }
 ```
 
-Run `lintai build-rules` to publish `.lintai/rules.json`. **Edits to rule sources, static JSON or package dependencies take effect only after a successful build.** Checks and editors read the published pack. An explicit `entries = []` builds an empty pack. A missing configuration, missing entry or missing pack is an error.
+In unlocked mode, `lintai check`, `lintai serve` and `lintai rules` publish `.lintai/rules.json` for you. They rebuild it when a rule source, a static import, static JSON or a package dependency changed, so an edit takes effect on the next check or the next editor request with no build command. See [Automatic rebuild](#automatic-rebuild). `lintai build-rules` builds the pack on request and is the command for CI. An explicit `entries = []` builds an empty pack. A missing entry is an error. A configuration without `[rules].entries` keeps using a pack that is already on disk and fails when there is none.
 
-The rule ID must match `^[a-z0-9][a-z0-9._/-]*$`. Give every entry a unique ID. Duplicate IDs produce a configuration diagnostic for each conflicting entry. The per-rule configuration table uses the semantic ID, which also appears in diagnostic messages from the host adapters.
+The rule ID must match `^[a-z0-9][a-z0-9._/-]*$`. The ID `analysis` is reserved for the host rule `lintai/analysis`; the SDK and the Go runtime reject it. Give every entry a unique ID. Duplicate IDs produce a configuration diagnostic for each conflicting entry. The per-rule configuration table uses the semantic ID. The host adapters use the same ID in the name of the host rule, `lintai/<id>`, and in diagnostic messages.
 
 A rule is a Datalog program in the [Mangle](https://codeberg.org/TauCeti/mangle-go) dialect. The program runs over facts that LintAI extracts from the workspace. The rule names one or more predicates whose rows are violations.
 
@@ -99,6 +99,141 @@ export const config = z.object({
 The engine passes the rule's configured options object to `config.parse(value)`. A synchronous Zod schema can validate fields, supply defaults and transform them. The result must be finite, acyclic JSON data. A thrown error, Promise or unrepresentable result yields a configuration diagnostic. Omitting the parser passes the raw options through. The engine deeply freezes a detached copy as `env`.
 
 Initialization, parsing, facts, program generation and message callbacks all run in the pure JavaScript runtime. Rules can import pure packages, relative modules and static JSON at build time. Live data about the application comes from a fact producer with explicit inputs and scope.
+
+### Fail-closed helpers
+
+A rule that reads `ts.` relations must report when the evidence is missing. A rule that does not check for missing evidence passes when the compiler could not resolve an export or a call target. The entry point `@lintai/sdk/ts` has three helpers that write these checks. Each helper takes an options object and returns a frozen `Fragment`. Insert the fragment in a `dl` template with `${...}`.
+
+```ts
+import { callDeclarationIssues, resolveExportedDecl, scopedCallSites } from "@lintai/sdk/ts";
+```
+
+The module uses no Node API, because the pack runs in the pure runtime. The helpers add nothing to the prelude and do not change the `ts.` vocabulary.
+
+These rules apply to all three helpers:
+
+- **Options.** Pass one options object. Every option is required. A helper throws a `TypeError` that names the option when a value is not valid.
+- **Predicate names.** An option that names a predicate, including a predicate that you pass in, takes a string that matches `^[a-z][a-z0-9_]*$` and does not contain `__`. The helper writes the name into the fragment text itself, because `dl` renders an interpolated string as a quoted constant.
+- **Internal predicates.** A helper names each predicate that only it uses `<output>__<suffix>`, where `<output>` is its main output option. The double underscore is reserved for helpers, so do not use `__` in your own predicate names. Two calls with the same output name define the same predicate twice, and program analysis reports a duplicate `Decl`.
+- **Declarations.** A helper writes a `Decl` for each predicate that it defines. You declare the predicates that you pass in.
+- **Scope.** No clause ranges over the whole workspace. Each clause that reads a `ts.` relation also reads the predicate that you pass in, first in its body.
+- **Reasons.** Export resolution uses the fixed reason strings below. Call declaration issues pass through producer reasons as strings and use a fixed fallback for missing evidence.
+
+#### `resolveExportedDecl(options)`
+
+Resolves named exports to declarations and reports each way that the evidence can be missing.
+
+| Option | Value |
+|---|---|
+| `entries` | Your predicate with two arguments: a file and an exported name. It has one row for each export to resolve. |
+| `space` | `dl.name("type")` or `dl.name("value")`: the export space to look in. Any other value throws. |
+| `kinds` | A non-empty array of `Name`, for example `[dl.name("interface"), dl.name("class")]`: the declaration kinds that are acceptable. |
+| `target` | Name of the predicate to define for the resolved declarations. |
+| `issue` | Name of the predicate to define for the reasons that the resolution is not certain. |
+| `uncertain` | Name of the predicate to define that holds when `issue` has a row. |
+
+The helper defines these predicates:
+
+| Predicate | Arguments | Holds for |
+|---|---|---|
+| `<target>` | `Declaration` | A declaration of one of `kinds` that an entry resolves to. |
+| `<issue>` | `Reason` | Each reason below that applies to at least one entry. |
+| `<uncertain>` | none | At least one `<issue>` row exists. |
+| `<target>__binding` | `Export` | The export bindings that the entries name. |
+| `<target>__bound` | `File, Name` | The entries that have a binding. |
+| `<target>__has_target` | `Export` | The bindings that have a known target. |
+
+The reasons in `<issue>`:
+
+| Reason | Meaning |
+|---|---|
+| `"missing export"` | An entry names an export that the module does not have in `space`. The helper checks each entry on its own. |
+| `"export inventory incomplete"` | The list of exports of the module is incomplete. |
+| `"export incomplete"` | The evidence for an export binding is incomplete. |
+| `"missing export target"` | An export binding has no known target declaration. |
+| `"missing or unsupported declaration"` | An export has a target, but it is not a declaration of one of `kinds`. |
+| `"declaration incomplete"` | The metadata of a resolved declaration is incomplete. |
+
+#### `scopedCallSites(options)`
+
+Collects the call sites in the files that you name. It does not collect every call site in the workspace first.
+
+| Option | Value |
+|---|---|
+| `scope` | Your predicate with one argument: a file. |
+| `out` | Name of the predicate to define. |
+
+`<out>(Site, File)` holds for each supported invocation in a scoped file. It includes module-level calls and calls in instance field initializers even when no owner can be attributed. Function-valued argument sites that are not invocations are excluded.
+
+#### `callDeclarationIssues(options)`
+
+Reports the call sites whose declaration is not known.
+
+| Option | Value |
+|---|---|
+| `sites` | Your predicate with two arguments: a site and a file. Normally this is the `out` predicate of `scopedCallSites`. |
+| `issue` | Name of the predicate to define. |
+
+The helper defines `<issue>(Site, File, Reason)`. It also defines `<issue>__declared(Site)` and `<issue>__incomplete(Site)` for its own use. The reasons:
+
+| Reason | Meaning |
+|---|---|
+| Producer reason, such as `"unresolved"`, `"synthetic"` or `"unsupported"` | The site has `ts.call_declaration_incomplete` with that name. The helper converts the name to a string and removes its leading slash. |
+| `"missing declaration"` | The site has neither `ts.call_declaration` nor `ts.call_declaration_incomplete`. |
+
+The helper passes through all incompleteness reasons, including reasons added by a future producer.
+
+#### Example
+
+This rule forbids calls to the declared `write` member of `PublicWriter` in `calls.ts`. It reports a separate row when it cannot establish the policy.
+
+```ts
+import { dl, rule } from "@lintai/sdk";
+import { callDeclarationIssues, resolveExportedDecl, scopedCallSites } from "@lintai/sdk/ts";
+
+const owners = resolveExportedDecl({
+	entries: "owner_entry",
+	space: dl.name("type"),
+	kinds: [dl.name("interface"), dl.name("class")],
+	target: "owner",
+	issue: "selection_issue",
+	uncertain: "selection_uncertain",
+});
+const calls = scopedCallSites({ scope: "policy_scope", out: "selected" });
+const signatures = callDeclarationIssues({ sites: "selected", issue: "signature_issue" });
+
+const policy = dl`
+	Decl policy_scope(File) descr [extensional()].
+	Decl owner_entry(File, Name) descr [extensional()].
+
+	${owners}
+	${calls}
+	${signatures}
+
+	Decl forbidden(Site).
+	forbidden(S) :- selected(S, _), !selection_uncertain(), ts.call_declaration(S, D),
+		ts.declaration_member(D, O, "write"), owner(O).
+	Decl indeterminate(Anchor, File, Reason).
+	indeterminate(S, F, Reason) :- signature_issue(S, F, Reason).
+	indeterminate(M, F, Reason) :- policy_scope(F), ts.module_path(M, F), selection_issue(Reason).
+`;
+
+export default rule("arch.no-writer-write")
+	.version(1)
+	.facts(() => ({
+		policy_scope: [["calls.ts"]],
+		owner_entry: [["contracts.ts", "PublicWriter"]],
+	}))
+	.program(policy)
+	.report("forbidden", "indeterminate")
+	.message((row, ctx) =>
+		ctx.assertion_id === "forbidden"
+			? "Forbidden member: Writer.write"
+			: `Cannot establish Writer.write policy: ${row.Reason}`,
+	);
+```
+
+The [examples](examples.md#18-forbid-a-declared-capability-member) show the same policy with its expected results. A rule written by hand for the same job can differ from the helpers in two ways. `resolveExportedDecl` checks "missing export" for each entry, while a hand-written rule with one flag for all entries can miss a missing entry when another entry resolves. The last two reasons of `resolveExportedDecl` say "declaration" where a hand-written rule for owners may say "owner".
 
 ## Execution model and caveats
 
@@ -445,11 +580,13 @@ lintai schema [--workspace-root <dir>] [--config <file>]
 lintai facts [--workspace-root <dir>] [--config <file>] [--exclude <glob>]... [--source <file>]... [--files tsconfig|walk] [--source-links <file>] [--relation <name>]...
 lintai scope --explain [--json] [--workspace-root <dir>] [--config <file>] [--exclude <glob>]... [--source <file>]... [--files tsconfig|walk] [--source-links <file>]
 lintai lock [--workspace-root <dir>] [--lock-file <path>] [--suppressions-location <path>]
-lintai rules [--workspace-root <dir>] [--json]
+lintai rules [--workspace-root <dir>] [--rules-lock <path>] [--json]
 lintai serve
 ```
 
-`lintai lock` creates the lock file or replaces an existing lintai rules lock. A lock is recognized by its `lintai.rules-lock/` format field. The command refuses to overwrite any other existing file. It also refuses a lock file that names the rule pack or the suppressions file through links, and rejects approval when either reserved location is a dangling symlink.
+`lintai build-rules` always builds the pack from the entries in the workspace-root `lintai.toml`. It writes `.lintai/rules.json` and then `.lintai/rules.inputs.json`. Use it in CI and to publish a pack for approval. In unlocked mode the other commands rebuild the pack when it is stale. See [Automatic rebuild](#automatic-rebuild).
+
+`lintai lock` creates the lock file or replaces an existing lintai rules lock. A lock is recognized by its `lintai.rules-lock/` format field. The command refuses to overwrite any other existing file. It also refuses a lock file that names the rule pack or the suppressions file through links, and rejects approval when either reserved location is a dangling symlink. `lintai lock` does not rebuild the pack. If `.lintai/rules.inputs.json` exists and shows that the pack is stale, the command fails and tells you to run `lintai build-rules` first, so that you cannot approve a stale pack by accident. Without that file it approves the pack that is on disk.
 
 `lintai rules` lists the rules and the settings each one declares. It initializes each packed entry to read its declarations and discards the runtime. Configuration parsing, callbacks and analysis run during checks. Without `--json`, it prints one `<id> <path>` line per rule and sends errors to stderr. With `--json`, it prints:
 
@@ -459,6 +596,7 @@ lintai serve
 		"id": "arch.no-service-imports",
 		"path": "lintai-rules/no-service-imports.ts",
 		"version": 1,
+		"severity": "error",
 		"report": ["violation"],
 		"expectNonEmpty": []
 	}],
@@ -469,14 +607,16 @@ lintai serve
 }
 ```
 
-`version`, `report` and `expectNonEmpty` come from the loaded rule. The arrays are always present, including an empty `expectNonEmpty`, and preserve the declaration order from the rule. `rules` is sorted by id, then by path. Paths are relative to the workspace root.
+`version`, `report` and `expectNonEmpty` come from the loaded rule. The arrays are always present, including an empty `expectNonEmpty`, and preserve the declaration order from the rule. `severity` is `error`, `warning` or `off`: the value of `[rule."<id>"].severity` in `lintai.toml`, `error` by default. It is `error` for every rule when there is no `lintai.toml`. `rules` is sorted by id, then by path. Paths are relative to the workspace root.
+
+`lintai rules` reads `lintai.toml` as an optional file, as `check` and `serve` do. A missing file is not an error when a pack is already on disk. Without `--rules-lock`, the command makes sure that the pack is current before it lists the rules; with no `lintai.toml` and no pack, it fails with the "configure [rules].entries" error. See [Automatic rebuild](#automatic-rebuild). With `--rules-lock <path>`, it never rebuilds and verifies that the selected lock approves the exact pack bytes before inspecting any rule. Listing does not check the effective policy or suppression ceiling; `check` and `serve` enforce the full lock before analysis.
 
 An entry that fails to initialize, has an invalid shape, or shares an ID with another entry appears in `errors`. An error includes the ID when available. A planted violation in a test workspace can verify that the rule detects the intended behavior.
 
 `lintai` and `lintai check` use the same analysis flags:
 
 - `--workspace-root`
-- `--config <file>`: choose a `lintai.toml` file, relative to the invocation directory. See [Snapshot scope](#snapshot-scope).
+- `--config <file>`: choose a `lintai.toml` file, relative to the invocation directory. See [Snapshot scope](#snapshot-scope). In unlocked mode, when the file declares `[rules].entries`, `check` compiles those entries into a pack for that operation in memory. It leaves the workspace's published pack and sidecar untouched. With no entries key, it uses the published pack. `serve`, `rules` and `build-rules` use the workspace-root `lintai.toml`.
 - `--exclude`: a glob, relative to the workspace root, of files to leave out of the snapshot unless explicitly selected. Repeat the flag for more globs.
 - `--source <file>`: add an exact source file, relative to the workspace root or an absolute path inside it. Repeat the flag for more files.
 - `--files`: `tsconfig` or `walk`; absent configuration defaults to `tsconfig`. See [Snapshot scope](#snapshot-scope).
@@ -493,7 +633,7 @@ An entry that fails to initialize, has an invalid shape, or shares an ID with an
 Example:
 
 ```sh
-pnpm exec lintai build-rules && pnpm exec lintai check --json --explain
+pnpm exec lintai check --json --explain
 ```
 
 `lintai schema` prints each configured producer's declarations and prelude under its namespace, followed by the engine helper declarations. It accepts `--workspace-root` and `--config`.
@@ -504,7 +644,7 @@ pnpm exec lintai build-rules && pnpm exec lintai check --json --explain
 pnpm exec lintai facts --workspace-root . --relation ts.ambient_use --relation ts.ambient_key
 ```
 
-`lintai scope --explain` prints the selected paths, compiler eligibility, configurations and pruned boundaries for each producer; `--json` emits the explanation as JSON. Its sorted `compilerFiles` records include the selected config before availability checking, the effective configured or synthetic owner, eligibility and the bounded original-root membership list, including for excluded files. `configurations` contains the real selected and owner configs, not a synthetic sentinel or inventory-only configs. It accepts `--source-links` but does not read that file when explaining scope. `lintai serve` uses JSON-RPC initialization rather than analysis CLI flags.
+`lintai scope --explain` prints the selected paths, compiler eligibility, configurations and pruned boundaries for each producer; `--json` emits the explanation as JSON. Its sorted `compilerFiles` records include the selected config before availability checking, the effective configured or synthetic owner, eligibility and the bounded original-root membership list, including for excluded files. `configurations` contains the real selected and owner configs, not a synthetic sentinel or inventory-only configs. It accepts `--source-links` but does not read that file when explaining scope. `lintai serve` uses JSON-RPC initialization rather than analysis CLI flags. Its protocol, version 7, is described in the [Go API](go-api.md#serve-protocol).
 
 Commands resolve the workspace to an existing physical directory before reading `lintai.toml`. An enabled host plugin, explicit JavaScript session or direct JavaScript client makes the same selection when constructed; a raw `lintai serve` connection selects it during successful initialization. The selected pathname stays in use until that command, plugin, session or connection closes, including after a transport reconnect. The rule pack, rules lock, suppressions file and producers use it. A missing root or a root that is not a directory is an error. Absolute paths under the supplied workspace spelling, including supported source, source-link and policy paths, are rebased onto the selected directory; relative options and external paths keep their usual meanings.
 
@@ -569,13 +709,49 @@ All paths in the file are relative to the workspace root, not to the current dir
 
 lintai treats a broken file as a configuration error and exits with code 2. That covers a file it cannot read or parse, an unsupported version, a missing or wrong-typed field, a bad path, a `sourceTsconfig` that does not exist, and two different entries for one checked file. The server returns the same problem as an analysis error. Problems found while lintai analyzes a valid entry do not stop the run. If no program uses the checked file, the entry gets `source_entry_unapplied`. If the source file, its tsconfig or a matching export is missing, lintai keeps the checked facts and adds incomplete facts. The facts are described in [Source associations](#source-associations). The rules lock does not cover this file or other compiler inputs.
 
+### Automatic rebuild
+
+In unlocked mode, lintai makes sure that `.lintai/rules.json` is current before it uses the pack. The `lintai` command does this itself and starts no Node process.
+
+- `lintai check` prepares its pack before it opens the analysis session. An explicit configuration with an entries list gets an operation-local pack.
+- `lintai rules` does it before it lists the rules.
+- `lintai serve` does it on every request, before the request goes to the analysis session. An edit to a rule file takes effect on the next editor request. If a rebuild gives the same pack bytes, the session can reuse its cached result when its other inputs and reuse conditions also remain valid. A rule source that is also an analyzed source can still invalidate the result.
+- `lintai build-rules` always rebuilds.
+
+With a rules lock, `check`, `serve` and `rules` never rebuild the pack and never read the sidecar file. All three verify the pack digest before running rule code. `check` and `serve` also verify the effective policy and suppression allowances before analysis.
+
+Each build of the workspace's published pack writes `.lintai/rules.inputs.json` after the pack. The file records the lintai version that built the pack, the rule ABI, the sorted entries, the SHA-256 digest of the pack and the SHA-256 digest of every file that the build read. The file is local. It is not part of the pack digest or the lock. Add it to `.gitignore`. An unlocked check with an explicit `--config` and an entries list compiles a separate operation-local pack and writes neither published file.
+
+lintai rebuilds the pack when any of these is true:
+
+- the sidecar file is missing or unreadable, or it has a different format, lintai version or ABI;
+- the entries in the sidecar differ from the sorted `[rules].entries`;
+- the pack is missing, or its digest differs from the digest in the sidecar;
+- a file that the build read is missing or has different content.
+
+A change that alters module resolution without changing a file that the build read is not detected. See [what the automatic rebuild does not detect](trust.md#what-the-automatic-rebuild-does-not-detect). Run `lintai build-rules` after such a change.
+
+Failures:
+
+- **Build error.** The build writes nothing until every entry compiles, so the previous pack stays on disk. The command does not use it. `check` and `rules` print the error and exit with code 3. `serve` returns the error for the request, and the host plugin shows it through `lintai/analysis`.
+- **Read-only workspace.** When a published pack needs rebuilding and lintai cannot write it, the command fails and names the path. A current pack needs no write. An explicit configuration with entries uses an operation-local pack and does not need to write the published pack.
+- **Concurrent rebuilds.** The rule listing of a plugin, `serve` and a `check` in a terminal can rebuild at the same time. Each published file is replaced in one step. Each unlocked operation binds the exact bytes it prepared or validated; if a different published pack is seen when it is opened, the operation fails and can be retried. Explicit configurations with entries use their own in-memory pack.
+
+Without a `lintai.toml`, or with no `[rules].entries` key, lintai does not rebuild. A pack that is already on disk keeps working, and lintai does not read the sidecar. With no pack, the command fails with the error "configure [rules].entries in lintai.toml" and exit code 2. `entries = []` is an empty list, not a missing key, so lintai builds an empty pack for the selected configuration.
+
+`check --config <file>` compiles the file's entries into an operation-local pack when the entries key is present. `serve`, `rules` and `build-rules` use the workspace-root `lintai.toml` and its published pack.
+
+The `engine` package does not rebuild. See the [Go API](go-api.md).
+
 ### Rules lock
 
-After building, review the rule and policy changes and run `lintai lock` to approve them. The command writes `lintai-rules.lock.json`. In CI, run `lintai build-rules && lintai check --rules-lock lintai-rules.lock.json`. A missing or outdated approval, a pack mismatch or an unapproved policy fails integrity verification. The [trust model](trust.md) describes which changes require renewed approval.
+Build the pack with `lintai build-rules`, review the rule and policy changes, and run `lintai lock` to approve them. The command writes `lintai-rules.lock.json`. In CI, run `lintai build-rules && lintai check --rules-lock lintai-rules.lock.json`. With a lock, `check`, `serve` and `rules` never rebuild the pack. Listing rejects a missing, invalid or mismatched lock before inspecting rules. Analysis also rejects an unapproved policy or suppression ceiling before initializing rules. The [trust model](trust.md) describes which changes require renewed approval.
 
 ### Rule severity
 
-Configure `severity` and `options` under `[rule."<semantic-id>"]` in `lintai.toml`. The defaults are `error` and `{}`. An unknown ID is a configuration error. The `warning` level reports violations without failing a clean check. The `off` level skips configuration parsing and execution callbacks after metadata and ID validation. Rule failures have severity `error`.
+Configure `severity` and `options` under `[rule."<semantic-id>"]` in `lintai.toml`. The defaults are `error` and `{}`. An unknown ID is a configuration error. The `warning` level reports violations without failing a clean check. The `off` level skips configuration parsing and execution callbacks after metadata and ID validation, and `check` and `serve` do not evaluate the rule. Rule failures have severity `error`.
+
+This table is the only place where the Go side reads severity and options. The ESLint and Oxlint plugins use the severity as the starting level of each host rule. See [Linter rules](#linter-rules).
 
 Exit codes:
 
@@ -588,82 +764,127 @@ Exit codes:
 
 ## Linter rules
 
-ESLint and Oxlint expose two analysis rules. The `configs.all` preset enables `lintai/error` at error and `lintai/warning` at warning. LintAI decides each finding's severity in Go and prefixes each violation with `[rule-id/assertion-id]`. Infrastructure, integrity, rule execution and source-mismatch errors appear through `lintai/error`. Unused suppressions retain their engine severity.
+The ESLint and Oxlint plugins register one host rule for each lintai rule and one rule for everything else. The `configs.all` preset enables them.
 
-Configure each semantic ID in the workspace's `lintai.toml`.
+| Host rule | Reports |
+|---|---|
+| `lintai/<id>` | The violations of one lintai rule. The plugin registers one host rule for each rule in the pack, in ID order. The rule `arch.no-async` has the host rule `lintai/arch.no-async`. |
+| `lintai/analysis` | Everything else. The list below names each kind of report. |
 
-```toml
-[rule."arch.legacy-imports"]
-severity = "warning"
-```
+Each violation message starts with `[rule-id/assertion-id]`. The authoring rules in `configs.authoring` are separate.
 
-Use `off` to disable a semantic rule and lintai suppression allowances for supported rule-specific exceptions. A host override or inline disable for `lintai/error` or `lintai/warning` affects **every** finding in that category, including analysis failures in the error category.
+`lintai/analysis` reports:
 
-**Rule edits take effect after a successful `lintai build-rules`.** Until then the previous pack remains active. New IDs in a replacement pack appear on the next live operation. Locked projects also need explicit approval for the new bytes. A built pack with zero entries still validates. For authoring-only or intentionally disabled integration, use `createLintaiPlugin({ enabled: false })`. This sets both analysis levels to off, retains `configs.authoring` and starts no child.
+- every workspace problem, for example a failed analysis, an integrity error or a malformed `lintai.toml`. The plugin repeats each problem on every file that the host lints, so a file-local disable cannot hide it;
+- the notice to save a file, when the host text differs from the saved file;
+- every finding that is not a violation: a rule execution error, an unused suppression and any kind of finding that the plugin does not know;
+- a violation of a rule that has no host rule, for example a rule that was added to the pack after the plugin was created. The message ends with " (restart the linter to configure this rule separately)";
+- a notice to restart the linter if errors in the initial rule listing left registration incomplete. The current analysis reports the actual rule errors.
+
+A configuration or an inline disable for `lintai/<id>` affects that rule only. It never hides an analysis failure, a rule execution error or an unused suppression. `configs.all` sets `lintai/analysis` to `"error"`. A host override or inline disable of `lintai/analysis` hides all of the reports above.
+
+### Who decides severity
+
+- `[rule."<id>"]` in `lintai.toml` is the only place where the Go side reads severity and options. When a rule has `severity = "off"`, `lintai check` and `lintai serve` do not evaluate it.
+
+  ```toml
+  [rule."arch.legacy-imports"]
+  severity = "warning"
+  ```
+
+- For a rule that is evaluated, the ESLint or Oxlint configuration decides whether a finding is shown as an error or a warning, for which files, and whether an inline comment disables it. The plugin never reads `lintai.toml`.
+- `configs.all` starts each `lintai/<id>` at the level that matches its severity in `lintai.toml`: `error` gives `"error"`, `warning` gives `"warn"` and `off` gives `"off"`. A later configuration object can change the level for all files or for a `files` glob.
+
+`lintai check` reports at the severity in `lintai.toml` and does not read the host configuration. A per-file override or an inline disable that you wrote for ESLint or Oxlint does not change the result of `lintai check`. Use suppression allowances for exceptions that `lintai check` must honor. To get one result in CI and in the editor, run the host linter in CI with `createCLILintaiPlugin`.
+
+### Rule listing
+
+A host must know the rule names when it reads the configuration, which is before it lints any file. When `createLintaiPlugin` runs and `enabled` is not `false`, the plugin runs `lintai rules --json --workspace-root <root>` once and waits for it. It adds `--rules-lock <path>` when you set the `rulesLock` option.
+
+- **Unlocked.** The listing rebuilds a missing or stale pack first, so a fresh checkout needs no build step.
+- **Locked.** The listing never rebuilds and checks the selected lock against the exact pack bytes before inspecting rules. Analysis checks the full lock, including policy and suppression allowances. When there is no pack on disk, `createLintaiPlugin` throws an error that tells you to run `lintai build-rules`, then retry with the existing lock.
+- **Listing failure.** If the command fails or returns an invalid listing, plugin creation throws the original error while the host configuration is loading. A host rule override therefore cannot hide the cause behind an unknown-rule error.
+- **Incomplete listing.** A listing can succeed while individual entries fail to load. The plugin registers the rules that have a listed severity and reports that registration was incomplete through `lintai/analysis`. Each analysis reports its own current errors, without repeating the initial listing errors. Fix the errors and restart the linter or the editor's language server to register the remaining rules. Until then, a configuration that names an unregistered rule can fail with the host's unknown-rule error, even after the rule loads successfully.
+- **`enabled: false`.** The plugin does not run the binary. It registers an inert `lintai/analysis` and the authoring rules, and `configs.all` sets `lintai/analysis` to `"off"`. Apply a configuration that names `lintai/<id>` only when the plugin is enabled. Otherwise the host fails with an unknown-rule error.
+
+The plugin reads the listing once. A rule that is `off` stays registered, so a configuration that names it does not fail. A severity that you change in `lintai.toml` reaches `configs.all` after you restart the linter. A rule that you add to the pack is reported through `lintai/analysis` until you restart. `lintai serve` reads `lintai.toml` on each request, so a rule that you set to `off` stops running at once.
+
+A rule ID can contain `/`. ESLint and Oxlint resolve `lintai/arch/no-foo` for the rule `arch/no-foo` in the configuration, in a severity override and in an inline disable.
+
+Two names are reserved. The ID `analysis` is reserved for `lintai/analysis`, and the SDK and the Go runtime reject it. When the ID of a pack rule equals the name of an authoring rule, the plugin registers no host rule for it, `lintai/analysis` reports its findings, and the plugin adds a problem that names the collision.
+
+In unlocked mode, a rule edit takes effect on the next editor request, with no build command. See [Automatic rebuild](#automatic-rebuild). A locked project needs explicit approval for the new pack bytes. A built pack with zero entries still validates. For authoring-only or intentionally disabled integration, use `createLintaiPlugin({ enabled: false })`. This registers no `lintai/<id>` rule, retains `configs.authoring` and starts no child.
 
 ### ESLint plugin reference and caveats
 
-Install the adapter, CLI, SDK and your parser, and set the editor's Node runtime to 26.13.1 or later in the supported 26.x line. Use one plugin instance for the workspace in `eslint.config.mjs`.
+Install the adapter, CLI, SDK and your parser. The plugin supports ESLint 9 and ESLint 10 and needs Node 22 or later. ESLint 10 needs Node 22.13 or later. Use one plugin instance for the workspace in `eslint.config.mjs`.
 
 ```js
-import { createLintaiPlugin } from "@lintai/eslint-plugin";
+import { createCLILintaiPlugin, createLintaiPlugin } from "@lintai/eslint-plugin";
 import tsParser from "@typescript-eslint/parser";
 
-const lintai = createLintaiPlugin({
-  workspaceRoot: import.meta.dirname,
-  operation: process.env.LINTAI_HOST_OPERATION === "invocation" ? "invocation" : "live",
-});
+const create =
+  process.env.LINTAI_HOST_OPERATION === "invocation" ? createCLILintaiPlugin : createLintaiPlugin;
+const lintai = create({ workspaceRoot: import.meta.dirname });
 
-export default [{
-  files: ["src/**/*.ts", "src/**/*.tsx"],
-  languageOptions: { parser: tsParser },
-  ...lintai.configs.all,
-}];
+export default [
+  {
+    files: ["src/**/*.ts", "src/**/*.tsx"],
+    languageOptions: { parser: tsParser },
+    ...lintai.configs.all,
+  },
+  { files: ["src/legacy/**/*.ts"], rules: { "lintai/arch.legacy-imports": "off" } },
+];
 ```
 
-Run the whole-project host command in one worker and disable the file-result cache. An imported file or a policy change can affect otherwise unchanged targets.
+The second configuration object turns one rule off for the files that match its glob. A comment silences one rule on one line, for example `// eslint-disable-next-line lintai/arch.legacy-imports`.
+
+Run the whole-project host command in one worker and disable the file-result cache. An imported file or a policy change can affect otherwise unchanged targets. The command needs no build step in unlocked mode.
 
 ```sh
-pnpm exec lintai build-rules &&
-  LINTAI_HOST_OPERATION=invocation pnpm exec eslint --no-cache --concurrency off src
+LINTAI_HOST_OPERATION=invocation pnpm exec eslint --no-cache --concurrency off src
 ```
+
+The `--concurrency` option and the `concurrency` option of the `ESLint` class exist from ESLint 9.34. Before that version, ESLint lints in one thread, so omit them.
 
 ### Oxlint plugin reference and caveats
 
-Install `@lintai/oxlint-plugin`, `@lintai/cli`, `@lintai/sdk` and `oxlint`. Export one plugin instance from `lintai.oxlint.mjs`.
+Install `@lintai/oxlint-plugin`, `@lintai/cli`, `@lintai/sdk` and `oxlint`. Oxlint 1.90.0 needs Node 22.12 or later. Export one plugin instance from `lintai.oxlint.mjs`.
 
 ```js
-import { createLintaiPlugin } from "@lintai/oxlint-plugin";
+import { createCLILintaiPlugin, createLintaiPlugin } from "@lintai/oxlint-plugin";
 
-export default createLintaiPlugin({
-  workspaceRoot: import.meta.dirname,
-  operation: process.env.LINTAI_HOST_OPERATION === "invocation" ? "invocation" : "live",
-});
+const create =
+  process.env.LINTAI_HOST_OPERATION === "invocation" ? createCLILintaiPlugin : createLintaiPlugin;
+export default create({ workspaceRoot: import.meta.dirname });
 ```
 
-Load the module in `oxlint.config.ts`.
+Load the module in `oxlint.config.ts` and enable the rules that the plugin registers.
 
 ```ts
 import { defineConfig } from "oxlint";
+import lintai from "./lintai.oxlint.mjs";
 
 export default defineConfig({
   jsPlugins: ["./lintai.oxlint.mjs"],
-  rules: { "lintai/error": "error", "lintai/warning": "warn" },
+  rules: lintai.configs.all.rules,
+  overrides: [{ files: ["src/legacy/**/*.ts"], rules: { "lintai/arch.legacy-imports": "off" } }],
 });
 ```
 
 Oxlint 1.90.0 shares its JS plugin across native lint workers and runs this command with no file-result cache. On Linux the active plugin starts a small helper before Oxlint reserves its worker address space. It can start a new Go child after a transport failure.
 
 ```sh
-pnpm exec lintai build-rules &&
-  LINTAI_HOST_OPERATION=invocation pnpm exec oxlint -c oxlint.config.ts src
+LINTAI_HOST_OPERATION=invocation pnpm exec oxlint -c oxlint.config.ts src
 ```
 
 ### Programmatic captures
 
-Both adapters default to `operation: "live"`. A live visit resolves the host file to its canonical physical path, validates the saved workspace once and receives the findings of that document with the workspace problems. Both severity rules use that response. For a raw CLI command, `operation: "invocation"` captures the whole workspace on its first visit and looks up each later visit in that capture. A raw plugin presents workspace problems, identifying the bound workspace, through `lintai/error` on each enabled visit, alongside valid document findings. A file-local disable cannot hide the problem on a second enabled file. An embedder reusing a host process across commands should create a fresh invocation instance per command and call `dispose()` when done.
+Both adapters default to `operation: "live"`. A live visit resolves the host file to its canonical physical path, validates the saved workspace once and receives the findings of that document with the workspace problems. All host rules use that response, so one visit makes one request however many rules are enabled. For a raw CLI command, `operation: "invocation"` captures the whole workspace on its first visit and looks up each later visit in that capture. `createCLILintaiPlugin(options)` is `createLintaiPlugin({ ...options, operation: "invocation" })`. A raw plugin presents workspace problems, identifying the bound workspace, through `lintai/analysis` on each enabled visit, alongside valid document findings. A file-local disable cannot hide the problem on a second enabled file. An embedder reusing a host process across commands should create a fresh invocation instance per command and call `dispose()` when done.
 
-An in-process embedder creates a session, captures the workspace once, binds a plugin to the capture and lints the files it chooses. A capture is a detached, read-only result: it holds the workspace problems and every analyzed or diagnostic-bearing document, and owns no process or connection. The embedder presents `capture.problems` once for the operation. The captured plugin displays matching document findings and save notices; it never broadcasts workspace problems through file callbacks. `dispose()` stops new captures; completed captures remain usable after disposal, later captures and reconnects. A bound plugin never starts a Go process.
+In `"live"` mode, a plugin that serves more than 25 distinct documents within 5 seconds writes one warning to stderr that recommends `createCLILintaiPlugin`. It writes the warning at most once for each plugin instance. Set `LINTAI_SILENCE_HINTS=1` to turn it off.
+
+An in-process embedder creates a session, captures the workspace once, binds a plugin to the capture and lints the files it chooses. A capture is a detached, read-only result: it holds the workspace problems, every analyzed or diagnostic-bearing document, and `rules`, the list of the rules of the analyzed pack with their severities. It owns no process or connection. `capture.problems` exposes the workspace problems directly, also when the operation visits no file, so the embedder presents them once for the operation. The captured plugin registers `lintai/<id>` for every entry of `capture.rules`, including rules with no findings and rules set to `off`, and `lintai/analysis`. It builds `configs.all` from the severities in the capture. A failed capture has an empty `rules` list, so the plugin registers only `lintai/analysis` and the authoring rules. A partial capture can also omit rules that failed to load. A host configuration naming an omitted rule can fail with an unknown-rule error; after fixing the problem, create a new capture and plugin before naming it. The captured plugin displays matching document findings and save notices. On every visit it also reports each entry of `capture.problems` through `lintai/analysis`. `dispose()` stops new captures; completed captures remain usable after disposal, later captures and reconnects. A bound plugin never starts a Go process and reads no file.
 
 ```js
 import { ESLint } from "eslint";
@@ -685,17 +906,19 @@ export async function lintSavedFiles(session, hostCwd, filenames) {
 }
 ```
 
-Create the session with `createLintaiSession({ workspaceRoot })` and dispose it when finished. If its workspace alias now names a different project, dispose it and create a new session to select that project. Present the returned `problems` once alongside the file results, including when `filenames` is empty.
+The `concurrency` option exists from ESLint 9.34. Remove that line for an earlier ESLint 9 version.
+
+Create the session with `createLintaiSession({ workspaceRoot })` and dispose it when finished. If its workspace alias now names a different project, dispose it and create a new session to select that project. Present the returned `problems` once for the operation, including when `filenames` is empty. Each linted file also reports the same problems through `lintai/analysis`, so do not count those repeats in the file results as new problems.
 
 Rule failures and recoverable configuration or analysis errors, including malformed TOML, appear in `capture.problems`, even with no documents or host visits. A failed analysis can have no files, while a partial result retains findings from successful rules. A broken connection, incompatible protocol or malformed response throws. `@lintai/oxlint-plugin` exports the same `createLintaiSession` and `createCapturedLintaiPlugin`.
 
 A visit shows findings for the document observed when the callback runs and the text the host supplies. The adapter resolves the host filename, relative to the host's working directory, to its canonical physical path with `fs.realpathSync.native` and looks it up in the capture. This also finds an external document actually analyzed by the workspace. If a symlinked root later points elsewhere, a host file that now resolves into the new directory has no findings in the old capture, even when its bytes are identical. A file that does not exist on disk cannot be identified and gets the save/rerun notice instead of findings. Files added after a capture join the next operation. A session or rule factory copies its options when it opens. Native server startup remains lazy; reconnects use the bound directory.
 
-The adapter then compares the host text with the captured SHA-256 digest of the analyzed logical text, encoded as UTF-8 with exactly one leading BOM removed and line endings preserved. The digest comes from the producer that owns the reported ranges. A matching earlier buffer can display findings after the saved file changes. A mismatch, or ranges without a digest, produces a save/rerun notice through `lintai/error` instead of ranged findings. ESLint 10 can strip two leading BOMs from the buffer it exposes to plugins. A saved file that starts with two BOMs therefore gets the source-mismatch notice in that host. A raw live transport failure surfaces on that visit and a later visit can reconnect; an invocation presents its failure on subsequent visits, and a new invocation can reconnect.
+The adapter then compares the host text with the captured SHA-256 digest of the analyzed logical text, encoded as UTF-8 with exactly one leading BOM removed and line endings preserved. The digest comes from the producer that owns the reported ranges. A matching earlier buffer can display findings after the saved file changes. A mismatch, or ranges without a digest, produces a save/rerun notice through `lintai/analysis` instead of ranged findings. ESLint 9.5 and later, and ESLint 10, strip two leading BOMs from the buffer they expose to plugins. ESLint 9.0 to 9.4 keep the second BOM. A saved file that starts with two BOMs therefore gets the source-mismatch notice in ESLint 9.5 and later and in ESLint 10. A raw live transport failure surfaces on that visit and a later visit can reconnect; an invocation presents its failure on subsequent visits, and a new invocation can reconnect.
 
 A raw host that visits zero files has nowhere to display workspace failures. For enforcement, CI can run `lintai build-rules && lintai check --rules-lock lintai-rules.lock.json`. The native check reports workspace failures even with zero host callbacks.
 
-The factories accept `binary`, `workspaceRoot`, `ruleWorkers`, `factLimit`, `rulesLock` and `suppressionsLocation` alongside `operation` and `enabled`. Paths in the saved workspace policy resolve in Go. The independent `configs.authoring` preset checks rule modules.
+The factories accept `binary`, `workspaceRoot`, `ruleWorkers`, `factLimit`, `rulesLock` and `suppressionsLocation` alongside `operation` and `enabled`. `createCLILintaiPlugin` always uses `operation: "invocation"`. Paths in the saved workspace policy resolve in Go. The independent `configs.authoring` preset checks rule modules.
 
 ## Diagnostic shape and caveats
 

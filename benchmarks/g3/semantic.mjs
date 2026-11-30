@@ -3,6 +3,9 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { out, root } from "./settings.mjs";
 
+// The rules of the benchmark. Each host reports a finding through lintai/<id>.
+export const benchmarkRules = ["benchmark.functions", "benchmark.modules"];
+
 export const names = JSON.parse(readFileSync(new URL("./analyzed-files.json", import.meta.url)));
 export const hostNames = names.filter((name) => name.endsWith(".ts"));
 assert.equal(names.length, 511);
@@ -50,7 +53,7 @@ export function eslintRows(name, messages) {
 	const rows = [];
 	const notices = new Set();
 	for (const m of messages) {
-		if (m.ruleId !== "lintai/error" && m.ruleId !== "lintai/warning") {
+		if (typeof m.ruleId !== "string" || !m.ruleId.startsWith("lintai/")) {
 			const location = `${name}:${m.line}:${m.column}`;
 			assert.ok(eslintDirectives.has(location), `${name} unexpected ESLint rule: ${m.ruleId}`);
 			assert.ok(!notices.has(location), `${location} duplicate ESLint directive notice`);
@@ -71,9 +74,14 @@ export function eslintRows(name, messages) {
 			m.severity === 1 || m.severity === 2,
 			`${name} unexpected ESLint severity: ${m.severity}`,
 		);
+		assert.ok(
+			benchmarkRules.some((id) => m.ruleId === `lintai/${id}`),
+			`${name} unexpected lintai rule: ${m.ruleId}: ${m.message}`,
+		);
 		const severity = m.severity === 1 ? "warning" : "error";
-		assert.equal(m.ruleId, `lintai/${severity}`, `${name} ESLint rule/severity mismatch`);
-		rows.push(finding(name, severity, m.message, [m.line, m.column, m.endLine, m.endColumn]));
+		const row = finding(name, severity, m.message, [m.line, m.column, m.endLine, m.endColumn]);
+		assert.equal(m.ruleId, `lintai/${row[1]}`, `${name} ESLint rule/message mismatch`);
+		rows.push(row);
 	}
 	return rows;
 }
@@ -85,14 +93,13 @@ export function oxlintRows(diagnostics) {
 	return diagnostics.map((d) => {
 		const name = path.relative(root, path.resolve(root, d.filename));
 		assert.ok(
-			d.code === "lintai(error)" || d.code === "lintai(warning)",
-			`${name} unexpected Oxlint rule: ${d.code}`,
+			benchmarkRules.some((id) => d.code === `lintai(${id})`),
+			`${name} unexpected Oxlint rule: ${d.code}: ${d.message}`,
 		);
 		assert.ok(
 			d.severity === "error" || d.severity === "warning",
 			`${name} unexpected Oxlint severity: ${d.severity}`,
 		);
-		assert.equal(d.code, `lintai(${d.severity})`, `${name} Oxlint rule/severity mismatch`);
 		if (!sources.has(name)) {
 			const bytes = readFileSync(path.join(root, name));
 			const starts = [0];
@@ -106,10 +113,12 @@ export function oxlintRows(diagnostics) {
 			return [line + 1, bytes.toString("utf8", starts[line], offset).length + 1];
 		};
 		const { offset, length } = d.labels[0].span;
-		return finding(name, d.severity, d.message, [
+		const row = finding(name, d.severity, d.message, [
 			...position(offset),
 			...position(offset + length),
 		]);
+		assert.equal(d.code, `lintai(${row[1]})`, `${name} Oxlint rule/message mismatch`);
+		return row;
 	});
 }
 

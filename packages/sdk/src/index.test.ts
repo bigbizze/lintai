@@ -33,6 +33,26 @@ test("rule validates its id", () => {
 	}
 });
 
+test("rule rejects the id that is reserved for the host rule lintai/analysis", () => {
+	assert.throws(
+		() => rule("analysis"),
+		(error: unknown) =>
+			error instanceof TypeError &&
+			error.message.includes('"analysis"') &&
+			error.message.includes("reserved") &&
+			error.message.includes("lintai/analysis"),
+	);
+	for (const id of [
+		"analysis.core",
+		"analysis/core",
+		"analysis2",
+		"my-analysis",
+		"arch.analysis",
+	]) {
+		assert.equal(rule(id).id, id);
+	}
+});
+
 test("suppression declarations retain the typed by columns", () => {
 	const columns = ["Reason"];
 	const definition = rule("arch.reasoned")

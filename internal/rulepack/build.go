@@ -4,6 +4,7 @@ package rulepack
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -11,7 +12,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/bigbizze/lintai/internal/atomicfile"
 	"github.com/dop251/goja"
 	"github.com/evanw/esbuild/pkg/api"
 	"golang.org/x/text/cases"
@@ -49,62 +49,141 @@ func (names entryNames) add(name string) error {
 	return nil
 }
 
+// ErrNoEntries is the error for a workspace whose configuration does not say
+// which files are rules.
+var ErrNoEntries = errors.New("configure [rules].entries in lintai.toml (use [] for an empty pack)")
+
+// buildAttempts bounds how often a build starts over when an input changes
+// while it runs.
+const buildAttempts = 3
+
+// afterCompile is a test hook that runs once every entry has compiled and
+// before the inputs are verified.
+var afterCompile func()
+
+// Build compiles the entries into the pack and records the inputs it used.
+// It writes nothing until every entry has compiled. The pack is written first
+// and the inputs record second, each as one atomic replacement. A crash between
+// them leaves a record whose pack digest does not match, which counts as stale.
 func Build(ctx context.Context, root string, names []string) error {
+	_, err := build(ctx, root, names)
+	return err
+}
+
+// Compile builds a pack for one operation without publishing it or a sidecar.
+func Compile(ctx context.Context, root string, names []string) ([]byte, error) {
+	data, _, err := compilePack(ctx, root, names)
+	return data, err
+}
+
+// build returns the identity of the bytes it published, even if another
+// builder replaces the shared path before this call returns.
+func build(ctx context.Context, root string, names []string) (string, error) {
+	root, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	data, record, err := compilePack(ctx, root, names)
+	if err != nil {
+		return "", err
+	}
+	output := filepath.Join(root, Path)
+	if err := os.MkdirAll(filepath.Dir(output), 0755); err != nil {
+		return "", fmt.Errorf("update %s: %w", output, err)
+	}
+	if err := publish(ctx, output, data, "rule pack"); err != nil {
+		return "", err
+	}
+	encoded, err := encodeInputs(record)
+	if err != nil {
+		return "", err
+	}
+	if err := publish(ctx, filepath.Join(root, InputsPath), encoded, "rule inputs"); err != nil {
+		return "", err
+	}
+	return record.Pack, nil
+}
+
+func compilePack(ctx context.Context, root string, names []string) ([]byte, inputsRecord, error) {
 	if names == nil {
-		return fmt.Errorf("configure [rules].entries in lintai.toml (use [] for an empty pack)")
+		return nil, inputsRecord{}, ErrNoEntries
 	}
 	root, err := filepath.Abs(root)
 	if err != nil {
-		return err
+		return nil, inputsRecord{}, err
 	}
 	workspace, err := os.OpenRoot(root)
 	if err != nil {
-		return err
+		return nil, inputsRecord{}, err
 	}
 	defer workspace.Close()
-	output := filepath.Join(root, Path)
-	previous, err := atomicfile.Read(output)
-	if err != nil {
-		return err
-	}
-	pack := Pack{Format: Format, ABI: ABI, Entries: make([]Entry, 0, len(names))}
 	names = slices.Sorted(slices.Values(names))
 	seen := make(entryNames)
 	for _, name := range names {
 		if err := seen.add(name); err != nil {
-			return err
+			return nil, inputsRecord{}, err
 		}
 	}
-	for _, name := range names {
-		if err := ctx.Err(); err != nil {
-			return err
+	var pack Pack
+	var files *loadedFiles
+	for attempt := 1; ; attempt++ {
+		pack, files, err = compileEntries(ctx, root, workspace, names)
+		if !errors.Is(err, errInputsChanged) || attempt == buildAttempts {
+			break
 		}
-		if info, err := workspace.Stat(filepath.FromSlash(name)); err != nil {
-			return fmt.Errorf("rule entry %s: %w", name, err)
-		} else if !info.Mode().IsRegular() {
-			return fmt.Errorf("rule entry %s must be a regular file", name)
-		}
-		code, err := compile(root, name)
-		if err != nil {
-			return err
-		}
-		pack.Entries = append(pack.Entries, Entry{name, code})
+	}
+	if err != nil {
+		return nil, inputsRecord{}, err
 	}
 	data, err := json.Marshal(pack)
 	if err != nil {
-		return err
+		return nil, inputsRecord{}, err
 	}
+	data = append(data, '\n')
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, inputsRecord{}, err
 	}
-	if err := os.MkdirAll(filepath.Dir(output), 0755); err != nil {
-		return err
+	record := inputsRecord{
+		Format: InputsFormat, Builder: BuilderVersion, ABI: ABI,
+		Entries: append([]string{}, names...), Pack: packDigest(data), Inputs: files.files(workspaceRoots(root)),
 	}
-	return atomicfile.Write(ctx, output, previous, append(data, '\n'), "rule pack", "", atomicfile.Snapshot{}, "")
+	return data, record, nil
 }
 
-func compile(root, name string) (string, error) {
-	result := api.Build(api.BuildOptions{
+// compileEntries compiles every entry and returns the files esbuild loaded, with
+// the digest of the bytes it read. It returns errInputsChanged when a file
+// changed while the entries compiled.
+func compileEntries(ctx context.Context, root string, workspace *os.Root, names []string) (Pack, *loadedFiles, error) {
+	pack := Pack{Format: Format, ABI: ABI, Entries: make([]Entry, 0, len(names))}
+	files := newLoadedFiles()
+	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return Pack{}, nil, err
+		}
+		if info, err := workspace.Stat(filepath.FromSlash(name)); err != nil {
+			return Pack{}, nil, fmt.Errorf("rule entry %s: %w", name, err)
+		} else if !info.Mode().IsRegular() {
+			return Pack{}, nil, fmt.Errorf("rule entry %s must be a regular file", name)
+		}
+		code, err := compile(root, name, files)
+		if err != nil {
+			return Pack{}, nil, err
+		}
+		pack.Entries = append(pack.Entries, Entry{name, code})
+	}
+	if afterCompile != nil {
+		afterCompile()
+	}
+	if err := files.verify(workspaceRoots(root)); err != nil {
+		return Pack{}, nil, err
+	}
+	return pack, files, nil
+}
+
+// buildOptions are the esbuild options of every entry. The same options with
+// no plugin must give the same code: the inputs observer changes nothing.
+func buildOptions(root, name string) api.BuildOptions {
+	return api.BuildOptions{
 		AbsWorkingDir: root,
 		EntryPoints:   []string{"./" + name},
 		Bundle:        true,
@@ -130,7 +209,13 @@ func compile(root, name string) (string, error) {
 			"unsupported-require-call":     api.LogLevelError,
 			"unsupported-dynamic-import":   api.LogLevelError,
 		},
-	})
+	}
+}
+
+func compile(root, name string, files *loadedFiles) (string, error) {
+	options := buildOptions(root, name)
+	options.Plugins = []api.Plugin{files.plugin()}
+	result := api.Build(options)
 	if len(result.Errors) > 0 {
 		return "", fmt.Errorf("build %s: %s", name, strings.Join(api.FormatMessages(result.Errors, api.FormatMessagesOptions{Kind: api.ErrorMessage}), ""))
 	}
