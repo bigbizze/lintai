@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext, mock } from "node:test";
 import { fileURLToPath } from "node:url";
-import { type LintaiOptions, MissingRulePackError } from "./client.js";
+import { LintAIClient, type LintaiOptions, MissingRulePackError } from "./client.js";
 import { FrameDecoder, encodeFrame } from "./frames.js";
 import {
 	type HostOptions,
@@ -34,6 +34,15 @@ const restartSuffix = " (restart the linter to configure this rule separately)";
 const ranged = [1, 1, 1, 2];
 
 type Config = Record<string, unknown>;
+
+function isolateHints(t: TestContext) {
+	const previous = process.env.LINTAI_SILENCE_HINTS;
+	Reflect.deleteProperty(process.env, "LINTAI_SILENCE_HINTS");
+	t.after(() => {
+		if (previous === undefined) Reflect.deleteProperty(process.env, "LINTAI_SILENCE_HINTS");
+		else process.env.LINTAI_SILENCE_HINTS = previous;
+	});
+}
 
 // A temporary workspace whose fake lintai answers from fake-lintai.json.
 function workspace(t: TestContext, config: Config = {}) {
@@ -152,7 +161,7 @@ test("the registry follows the listing: ID order, levels, off rules, slash IDs, 
 		},
 		// arch.dup failed to load at startup and has loaded since.
 		document: {
-			problems: [],
+			problems: ["current analysis failure"],
 			sourceDigest: "",
 			findings: [found({ ruleId: "arch.dup", message: "recovered" })],
 		},
@@ -175,13 +184,59 @@ test("the registry follows the listing: ID order, levels, off rules, slash IDs, 
 	for (const name of ["a.js", "b.js"]) {
 		const reports = visit(rules, space.source(name));
 		assert.ok(reports.analysis.includes(`[arch.dup/violation] recovered${restartSuffix}`));
-		const failed = reports.analysis.filter((message) => /could not be loaded/.test(message));
-		assert.equal(failed.length, 3, "every rule file that did not load, on every file");
-		assert.match(
-			failed.join("\n"),
-			/rule file lintai-rules\/broken\.ts could not be loaded: SyntaxError: boom/,
+		assert.equal(
+			reports.analysis.filter((message) => /current analysis failure/.test(message)).length,
+			1,
 		);
+		assert.ok(
+			reports.analysis.some((message) =>
+				/registration was incomplete.*restart the linter/.test(message),
+			),
+		);
+		assert.ok(!reports.analysis.some((message) => /SyntaxError: boom|duplicate/.test(message)));
 	}
+});
+
+test("an incomplete listing keeps restart guidance but reports only current analysis errors", (t) => {
+	const space = workspace(t, {
+		listing: { rules: [listed("arch.a")], errors: [{ path: "broken.ts", message: "old error" }] },
+		document: { problems: ["first error"], sourceDigest: "", findings: [] },
+	});
+	const rules = live(t, space);
+	const file = space.source("a.js");
+	const messages = () => visit(rules, file).analysis.join("\n");
+	assert.match(messages(), /first error/);
+	space.configure({ document: { problems: ["new error"], sourceDigest: "", findings: [] } });
+	assert.match(messages(), /new error/);
+	assert.doesNotMatch(messages(), /old error|first error/);
+	space.configure({ document: { problems: [], sourceDigest: "", findings: [] } });
+	assert.match(messages(), /registration was incomplete.*restart the linter/);
+	assert.doesNotMatch(messages(), /old error|first error|new error/);
+});
+
+test("an invocation uses its captured analysis errors instead of the listing errors", (t) => {
+	const listing = {
+		rules: [listed("arch.a")],
+		errors: [{ path: "broken.ts", message: "old listing error" }],
+	};
+	const space = workspace(t);
+	const configure = (problems: string[]) =>
+		space.configure({
+			listing,
+			workspace: { problems, physicalRoot: space.root, rules: [listed("arch.a")], files: [] },
+		});
+	configure(["current capture error"]);
+	const rules = live(t, space, { operation: "invocation" });
+	const file = space.source("a.js");
+	const messages = (current: HostRules) => visit(current, file).analysis.join("\n");
+	assert.match(messages(rules), /current capture error/);
+	assert.doesNotMatch(messages(rules), /old listing error/);
+	configure([]);
+	assert.match(messages(rules), /current capture error/, "the invocation keeps its capture");
+	const next = live(t, space, { operation: "invocation" });
+	assert.match(messages(next), /registration was incomplete.*restart the linter/);
+	assert.doesNotMatch(messages(next), /old listing error|current capture error/);
+	assert.equal(space.count("diagnostics/workspace"), 2);
 });
 
 test("a disabled plugin starts no process and registers an inert analysis rule", () => {
@@ -197,7 +252,7 @@ test("a disabled plugin starts no process and registers an inert analysis rule",
 	rules.dispose();
 });
 
-test("a listing that fails registers only analysis and reports why on every file", (t) => {
+test("a failed or invalid listing throws during rule creation", (t) => {
 	const space = workspace(t);
 	const failures: [Config, RegExp][] = [
 		[
@@ -215,22 +270,25 @@ test("a listing that fails registers only analysis and reports why on every file
 	];
 	for (const [config, reason] of failures) {
 		space.configure(config);
-		const rules = live(t, space);
-		assert.deepEqual(Object.keys(rules.rules), ["analysis"], String(reason));
-		for (const name of ["a.js", "b.js"]) {
-			const failure = visit(rules, space.source(name)).analysis.find((message) =>
-				message.includes("lintai rules failed"),
-			);
-			assert.ok(failure, String(reason));
-			assert.ok(failure.startsWith(`[lintai] Workspace ${space.root}: `), failure);
-			assert.match(failure, reason);
-			assert.match(failure, /restart the linter/);
-		}
+		assert.throws(() => createLintaiRules(space.options), reason);
 	}
-	const absent = live(t, space, { binary: "/absent/lintai" });
-	assert.match(
-		visit(absent, space.source("a.js")).analysis.join(),
+	assert.throws(
+		() => createLintaiRules({ ...space.options, binary: "/absent/lintai" }),
 		/lintai rules \(\/absent\/lintai\) failed/,
+	);
+	assert.equal(space.count("serve"), 0);
+});
+
+test("rule creation rethrows the original listing error", (t) => {
+	const space = workspace(t);
+	const failure = new Error("listing failed");
+	const list = mock.method(LintAIClient.prototype, "listRules", () => {
+		throw failure;
+	});
+	t.after(() => list.mock.restore());
+	assert.throws(
+		() => createLintaiRules(space.options),
+		(error) => error === failure,
 	);
 });
 
@@ -247,7 +305,7 @@ test("with a rules lock and no pack on disk, creating the rules throws and names
 	// With the pack present, the same failure is an ordinary listing failure.
 	mkdirSync(path.join(space.root, ".lintai"));
 	writeFileSync(path.join(space.root, ".lintai", "rules.json"), "{}");
-	assert.deepEqual(Object.keys(live(t, space, locked).rules), ["analysis"]);
+	assert.throws(() => createLintaiRules({ ...space.options, ...locked }), /rule pack is missing/);
 });
 
 test("routing: lintai/<id> shows its violations and analysis shows everything else", (t) => {
@@ -365,7 +423,8 @@ test("a rule named like an authoring rule gets no host rule and is reported by a
 	assert.ok(!text.includes(restartSuffix), "a restart does not fix a collision");
 });
 
-test("the bulk hint fires once for more than 25 distinct documents within 5 seconds", () => {
+test("the bulk hint fires once for more than 25 distinct documents within 5 seconds", (t) => {
+	isolateHints(t);
 	const messages: string[] = [];
 	let clock = 0;
 	const hint = createBulkHint(
@@ -386,6 +445,17 @@ test("the bulk hint fires once for more than 25 distinct documents within 5 seco
 	);
 	for (let i = 0; i < 100; i++, clock += 1000) spaced(`/w/${i}.ts`);
 	assert.deepEqual(slow, [], "one document a second never adds up");
+
+	process.env.LINTAI_SILENCE_HINTS = "1";
+	const silent: string[] = [];
+	const silenced = createBulkHint(
+		(message) => silent.push(message),
+		() => 0,
+	);
+	for (let i = 0; i < 30; i++) silenced(`/w/${i}.ts`);
+	Reflect.deleteProperty(process.env, "LINTAI_SILENCE_HINTS");
+	silenced("/w/another.ts");
+	assert.deepEqual(silent, [], "silence remains effective after the threshold");
 });
 
 test("a live plugin, which is the default, warns once on stderr in a bulk run unless silenced, and an invocation plugin never does", (t) => {
@@ -394,12 +464,10 @@ test("a live plugin, which is the default, warns once on stderr in a bulk run un
 		document: { problems: [], sourceDigest: "", findings: [] },
 		workspace: { problems: [], physicalRoot: "", rules: [listed("arch.a")], files: [] },
 	});
-	const files = Array.from({ length: 30 }, (_, i) => space.source(`f${i}.js`));
-	const previous = process.env.LINTAI_SILENCE_HINTS;
-	t.after(() => {
-		if (previous === undefined) Reflect.deleteProperty(process.env, "LINTAI_SILENCE_HINTS");
-		else process.env.LINTAI_SILENCE_HINTS = previous;
-	});
+	const files = Array.from({ length: 26 }, (_, i) => space.source(`f${i}.js`));
+	isolateHints(t);
+	const clock = mock.method(Date, "now", () => 0);
+	t.after(() => clock.mock.restore());
 	const write = mock.method(process.stderr, "write", () => true);
 	t.after(() => write.mock.restore());
 	const hints = () =>

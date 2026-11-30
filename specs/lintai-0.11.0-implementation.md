@@ -5,7 +5,7 @@
 - **Baseline:** 0.10.0 (`c350d6a7d9cd2c4fd23a5cae6117c728a53b5b57`)
 - **Platforms:** Linux and macOS, x64 and arm64. Windows stays out of scope.
 
-You are working in a clone of `bigbizze/lintai` at the baseline commit. Before writing code, copy this document into the repository as `specs/lintai-0.11.0-ergonomics.md`. Bump every package to 0.11.0.
+You are working in a clone of `bigbizze/lintai` at the baseline commit. Bump every package to 0.11.0.
 
 ## 0. What changed
 
@@ -235,7 +235,7 @@ Keep the existing `visits` map so that one file visit makes one request however 
 - the unsaved-file notice;
 - every finding whose `kind` is not `architecture_violation`, including kinds the plugin does not know;
 - every `architecture_violation` whose `ruleId` has no registered host rule, with the suffix " (restart the linter to configure this rule separately)";
-- every error in the `errors` array of the listing.
+- a restart notice when the initial listing had errors and registration was incomplete. The current analysis owns the actual rule errors; do not repeat the initial listing errors.
 
 Reserved IDs:
 
@@ -258,7 +258,8 @@ Plugin behaviour:
 - `configs.all` sets `lintai/analysis` to `"error"` and each `lintai/<id>` to `"error"`, `"warn"` or `"off"` according to the listed severity. Rules set to `off` are still registered, so a configuration that names them does not fail.
 - Fresh checkout, unlocked: the listing builds the pack, so every `lintai/<id>` exists when the configuration is evaluated.
 - Locked with no pack on disk: `createLintaiPlugin` throws an error that says to run `lintai build-rules`. A configuration that names `lintai/<id>` would otherwise fail with the host's unknown-rule error, which says nothing useful.
-- Any other failure of the listing command: register only `lintai/analysis` and the authoring rules, and report the failure as a problem on every file.
+- Any failure of the listing command or validation of its output: throw the original error during plugin creation, before host configuration or overrides can produce an unknown-rule error.
+- An incomplete listing still registers entries with a listed severity. An entry in `errors` has no host rule. Report current analysis errors and a separate notice to restart the linter after fixing them; do not keep stale listing errors. A configuration naming an unregistered rule can fail with the host's unknown-rule error until the restart.
 - `enabled: false`: the plugin does not run the binary and registers only `lintai/analysis` (inert) and the authoring rules. Document that a configuration naming `lintai/<id>` must be applied only when the plugin is enabled.
 - The listing is read once. A severity changed in `lintai.toml` reaches `configs.all` after the linter restarts. `serve` itself re-reads `lintai.toml` on each request, so a rule set to `off` stops being evaluated immediately.
 
@@ -275,6 +276,7 @@ Carry the rule list on the capture:
 - `LintaiCapture` gains `readonly rules: readonly { id: string; severity: "error" | "warning" | "off" }[]`, frozen like the rest of the capture, filled from the workspace result (section 6).
 - `createCapturedLintaiPlugin(capture)` registers `lintai/<id>` for every entry of `capture.rules`, registers `lintai/analysis`, and builds `configs.all` from the severities by the mapping of section 5.3. It starts no process and reads no file.
 - A failed capture has an empty `rules` list. The plugin then registers only `lintai/analysis` and the authoring rules, and reports the capture's problems there.
+- A partial capture can omit rules that failed to load. A host configuration naming one of them can fail with an unknown-rule error; after repair, create a new capture and plugin to register it.
 - Routing, the collision rule for authoring names and the orphan rule of section 5.2 apply unchanged.
 
 `createLintaiPlugin` and `createCLILintaiPlugin` keep using the listing command of section 5.3, because they must know the rule IDs when the configuration is evaluated, which is before any capture exists.
@@ -414,6 +416,8 @@ Create `CHANGELOG.md` at the repository root with a 0.11.0 entry, and add a "Mig
 - Behaviour 8: every existing rule fixture and golden file passes without edits other than the port above.
 
 ### Host rules
+
+In the client and real ESLint tests, a complete listing failure throws its original error during configuration, including when a later override names a rule. A partial listing reports current analysis errors once, stops reporting them after repair, and retains restart guidance for its incomplete registration. An embedder using a partial capture can configure an omitted rule after creating a new capture and plugin. Exercise the bulk-hint threshold and plugin wiring with a fake clock and an isolated `LINTAI_SILENCE_HINTS` environment.
 
 In both `pnpm smoke:npm` and `pnpm smoke:oxlint`:
 

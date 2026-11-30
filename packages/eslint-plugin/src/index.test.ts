@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { rules as authoringRules } from "@lintai/authoring-rules";
+import { RuleListingError } from "@lintai/client";
 import { Linter } from "eslint";
 import {
 	createCLILintaiPlugin,
@@ -56,9 +57,9 @@ function workspace(t: TestContext, config: Record<string, unknown>) {
 		options: { workspaceRoot: root, binary },
 		linter: new Linter({ cwd: root }),
 		// Writes a source file and the analysis of it.
-		source(name: string, text: string, findings: unknown[] = []) {
+		source(name: string, text: string, findings: unknown[] = [], problems: string[] = []) {
 			writeFileSync(path.join(root, name), text);
-			documents[path.join(root, name)] = { problems: [], sourceDigest: digestOf(text), findings };
+			documents[path.join(root, name)] = { problems, sourceDigest: digestOf(text), findings };
 			write();
 			return name;
 		},
@@ -70,7 +71,7 @@ function workspace(t: TestContext, config: Record<string, unknown>) {
 	};
 }
 
-test("an infrastructure failure throws from capture and is reported by a live plugin", () => {
+test("an infrastructure failure throws from capture", () => {
 	const session = createLintaiSession({ binary: "/absent/lintai" });
 	assert.throws(() => session.capture(), /lintai serve \(\/absent\/lintai\) failed/);
 	session.dispose();
@@ -78,16 +79,84 @@ test("an infrastructure failure throws from capture and is reported by a live pl
 	assert.throws(() => session.capture(), /disposed/);
 });
 
-test("a live plugin reports an unavailable server on each visit", (t) => {
-	const plugin = createLintaiPlugin({ binary: "/absent/lintai" });
+test("a listing failure reaches ESLint configuration even with a rule override", (t) => {
+	const space = workspace(t, { listingFailure: { status: 3, stderr: "original build error\n" } });
+	const text = "export const a = 1;\n";
+	const file = space.source("src/a.js", text);
+	for (const override of [false, true]) {
+		assert.throws(
+			() => {
+				const plugin = createLintaiPlugin(space.options);
+				try {
+					space.linter.verify(
+						text,
+						[
+							{ files: ["**/*.js"], ...plugin.configs.all },
+							...(override
+								? [{ files: ["src/*.js"], rules: { "lintai/arch.a": "error" as const } }]
+								: []),
+						],
+						{ filename: file },
+					);
+				} finally {
+					plugin.dispose();
+				}
+			},
+			(error: Error) =>
+				error instanceof RuleListingError && /status 3: original build error/.test(error.message),
+		);
+	}
+	assert.equal(space.requests("diagnostics/document"), 0);
+});
+
+test("a live plugin reports a server failure on each ESLint visit", (t) => {
+	const space = workspace(t, { protocolVersion: 99 });
+	const text = "export const a = 1;\n";
+	const file = space.source("src/a.js", text);
+	const plugin = createLintaiPlugin(space.options);
 	t.after(() => plugin.dispose());
 	const verify = () =>
-		new Linter().verify("const a = 1;", plugin.configs.all, import.meta.filename);
+		space.linter.verify(text, [{ files: ["**/*.js"], ...plugin.configs.all }], { filename: file });
 	for (let visit = 0; visit < 2; visit++) {
 		const messages = verify();
-		assert.ok(messages.some((message) => /Could not analyze the workspace/.test(message.message)));
+		assert.ok(
+			messages.some((message) => /incompatible lintai serve protocol/.test(message.message)),
+		);
 		assert.ok(messages.every((message) => message.ruleId === "lintai/analysis"));
 	}
+});
+
+test("ESLint receives current analysis errors and restart guidance after an incomplete listing", (t) => {
+	const space = workspace(t, {
+		listing: {
+			rules: [listed("arch.a")],
+			errors: [{ path: "bad.ts", message: "stale listing error" }],
+		},
+	});
+	const text = "// header\nexport const a = 1;\n";
+	const file = space.source("src/a.js", text, [finding("arch.a")], ["current load error"]);
+	const plugin = createLintaiPlugin(space.options);
+	t.after(() => plugin.dispose());
+	const lint = () =>
+		space.linter.verify(text, [{ files: ["**/*.js"], ...plugin.configs.all }], { filename: file });
+	const first = lint();
+	assert.equal(first.filter((item) => item.message.includes("current load error")).length, 1);
+	assert.ok(first.some((item) => item.ruleId === "lintai/arch.a"));
+	assert.ok(
+		first.some((item) => /registration was incomplete.*restart the linter/.test(item.message)),
+	);
+	assert.ok(first.every((item) => !item.message.includes("stale listing error")));
+
+	space.source("src/a.js", text, [finding("arch.a"), finding("arch.recovered")]);
+	const repaired = lint();
+	assert.ok(repaired.every((item) => !/stale listing error|current load error/.test(item.message)));
+	assert.ok(
+		repaired.some(
+			(item) =>
+				item.ruleId === "lintai/analysis" &&
+				/arch.recovered.*restart the linter/.test(item.message),
+		),
+	);
 });
 
 test("ESLint resolves lintai/<id>, applies its levels and overrides and honors inline disables", (t) => {
@@ -161,6 +230,47 @@ test("createCLILintaiPlugin analyzes the workspace once, whatever operation it i
 	}
 	assert.equal(space.requests("diagnostics/workspace"), 1);
 	assert.equal(space.requests("diagnostics/document"), 0);
+});
+
+test("a repaired partial capture needs a new plugin before ESLint can configure its rule", (t) => {
+	const text = "// header\nexport const a = 1;\n";
+	const space = workspace(t, {});
+	const file = space.source("src/a.js", text);
+	const setCapture = (problems: string[], rules: { id: string; severity: string }[]) => {
+		writeFileSync(
+			path.join(space.root, "fake-lintai.json"),
+			JSON.stringify({
+				workspace: { problems, physicalRoot: space.root, rules, files: [] },
+			}),
+		);
+	};
+	setCapture(["current load error"], [{ id: "arch.a", severity: "error" }]);
+	const session = createLintaiSession(space.options);
+	t.after(() => session.dispose());
+	const capture = session.capture();
+	const plugin = createCapturedLintaiPlugin(capture);
+	const lint = (configured: typeof plugin) =>
+		space.linter.verify(
+			text,
+			[
+				{ files: ["**/*.js"], ...configured.configs.all },
+				{ files: ["src/*.js"], rules: { "lintai/arch.recovered": "error" } },
+			],
+			{ filename: file },
+		);
+	assert.match(capture.problems.join(), /current load error/);
+	assert.throws(() => lint(plugin), /arch\.recovered/);
+
+	setCapture(
+		[],
+		[
+			{ id: "arch.a", severity: "error" },
+			{ id: "arch.recovered", severity: "error" },
+		],
+	);
+	const repaired = createCapturedLintaiPlugin(session.capture());
+	assert.deepEqual(lint(repaired), []);
+	assert.throws(() => lint(plugin), /arch\.recovered/);
 });
 
 test("a captured plugin loads in a configuration that names a rule with no findings and a rule set to off", (t) => {

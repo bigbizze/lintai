@@ -11,7 +11,6 @@ import {
 	cloneWorkspace,
 	encodedSources,
 	hostAnalysis,
-	hostBulkHint,
 	hostEnv,
 	hostLateRule,
 	hostRules,
@@ -386,12 +385,25 @@ step("lintai serve rebuilds with no Node on PATH");
 
 await hostRules(repoDir, eslintHost);
 step("host rules, overrides, inline disables and captured plugin");
+{
+	const dir = await cloneWorkspace(repoDir, "host-listing-failure", eslintHost.entries);
+	await fs.writeFile(path.join(dir, "lintai.toml"), "[workspace\n");
+	for (const operation of ["live", "invocation"]) {
+		await eslintHost.configure(dir, {
+			operation,
+			overrides: [{ files: ["src/example.ts"], rules: { "lintai/arch.no-async": "warn" } }],
+		});
+		const failed = eslintHost.lint(dir, ["src/example.ts"]);
+		assert.equal(failed.status, 2, failed.stdout + failed.stderr);
+		assert.match(failed.stderr, /lintai rules.*config/is);
+		assert.doesNotMatch(failed.stderr, /Could not find .* in plugin/);
+	}
+}
+step("listing failure with an explicit rule override");
 await hostLateRule(repoDir, eslintHost);
 step("a rule added after plugin creation");
 await hostAnalysis(repoDir, eslintHost);
 step("analysis problems with every rule off");
-await hostBulkHint(repoDir, eslintHost);
-step("bulk hint");
 
 // A disable comment for lintai/<id> hides no analysis failure, not even in its
 // own file, and a disable of lintai/analysis in one file leaves every other
@@ -563,8 +575,8 @@ try {
 	assert.equal(installed(repoDir, "lintai", ["check", "--json"]).status, 3);
 
 	// A workspace that cannot be analyzed has its problem and no files. Its
-	// plugin has no lintai/<id> rule and shows the problem on every visit, and
-	// the live plugin reports that the listing failed.
+	// captured plugin shows the problem on every visit. A raw plugin fails when
+	// its initial listing reads the malformed configuration.
 	await fs.writeFile(config, "[workspace\n");
 	const broken = session.capture();
 	assert.match(broken.problems.join(" "), /config/);
@@ -574,7 +586,12 @@ try {
 		assert.deepEqual(ruleIdsOf(shown), ["lintai/analysis"]);
 		assert.match(messages(shown), /config/);
 	}
-	assertRawProblem("config");
+	for (const operation of ["live", "invocation"]) {
+		assert.throws(
+			() => createLintaiPlugin({ workspaceRoot: repoDir, operation }),
+			/lintai rules.*config/i,
+		);
+	}
 	assert.equal(installed(repoDir, "lintai", ["check", "--json"]).status, 2);
 
 	await fs.writeFile(config, configText);

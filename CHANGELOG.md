@@ -31,6 +31,7 @@ See [Migrating from 0.10.0](docs/api.md#migrating-from-0100) for the steps to ta
 
 ### Changed
 
+- **Host plugin startup.** A failed rule listing now throws its original error while the host configuration loads. When a listing has individual rule errors, the plugin reports current analysis errors and advises a restart to complete rule registration.
 - **`lintai lock`.** If `.lintai/rules.inputs.json` exists and shows that the pack is stale, `lintai lock` fails and tells you to run `lintai build-rules`. A stale pack cannot be approved by accident.
 - **Locked mode.** `check`, `serve` and `rules` with a rules lock never rebuild and never read the sidecar. Verification before any rule code runs is unchanged.
 - **Reason text.** Only for a rule ported to the helpers: two reasons say "declaration" where a hand-written rule may have said "owner".

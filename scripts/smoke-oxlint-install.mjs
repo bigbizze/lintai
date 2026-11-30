@@ -10,7 +10,6 @@ import {
 	assertStopped,
 	encodedSources,
 	hostAnalysis,
-	hostBulkHint,
 	hostEnv,
 	hostLateRule,
 	hostRules,
@@ -188,8 +187,6 @@ await hostLateRule(repoDir, oxlintHost);
 step("a rule added after plugin creation");
 await hostAnalysis(repoDir, oxlintHost);
 step("analysis problems with every rule off");
-await hostBulkHint(repoDir, oxlintHost);
-step("bulk hint");
 
 const lspRepoDir = path.join(path.dirname(repoDir), "lsp-repo");
 await fs.mkdir(lspRepoDir);
