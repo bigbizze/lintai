@@ -54,18 +54,22 @@ const user = npmWhoAmI();
 console.log(`npm authenticated as ${user}`);
 assertVersionsAligned();
 
-execFileSync("pnpm", ["build"], {
-	cwd: root,
-	stdio: "inherit",
-});
-execFileSync("pnpm", ["build:npm-binaries"], {
-	cwd: root,
-	stdio: "inherit",
-});
-execFileSync("pnpm", ["smoke:npm"], {
-	cwd: root,
-	stdio: "inherit",
-});
+if (process.argv.includes("--prebuilt")) {
+	console.log("--prebuilt: skipping build, binaries and smoke test");
+} else {
+	execFileSync("pnpm", ["build"], {
+		cwd: root,
+		stdio: "inherit",
+	});
+	execFileSync("pnpm", ["build:npm-binaries"], {
+		cwd: root,
+		stdio: "inherit",
+	});
+	execFileSync("pnpm", ["smoke:npm"], {
+		cwd: root,
+		stdio: "inherit",
+	});
+}
 
 for (const dir of publishOrder) {
 	publishPackage(dir);
