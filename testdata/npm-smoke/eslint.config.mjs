@@ -1,10 +1,9 @@
-import { createLintaiPlugin } from "@lintai/eslint-plugin";
+import { createCLILintaiPlugin, createLintaiPlugin } from "@lintai/eslint-plugin";
 import tsParser from "@typescript-eslint/parser";
 
-const lintai = createLintaiPlugin({
-	workspaceRoot: import.meta.dirname,
-	operation: process.env.LINTAI_HOST_OPERATION === "invocation" ? "invocation" : "live",
-});
+const create =
+	process.env.LINTAI_HOST_OPERATION === "invocation" ? createCLILintaiPlugin : createLintaiPlugin;
+const lintai = create({ workspaceRoot: import.meta.dirname });
 
 export default [
 	{
@@ -16,6 +15,6 @@ export default [
 	},
 	{
 		files: ["src/legacy.ts"],
-		rules: { "lintai/error": "off" },
+		rules: { "lintai/arch.no-async": "off" },
 	},
 ];
