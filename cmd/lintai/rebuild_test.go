@@ -487,12 +487,14 @@ func TestConcurrentConfigurationPackBinding(t *testing.T) {
 // match the lock is rejected before any rule code runs.
 func TestLockedModeNeverRebuilds(t *testing.T) {
 	root := rebuildWorkspace(t)
-	for _, command := range []string{"build-rules", "lock"} {
-		if code, _, stderr := execute(t, command, "--workspace-root", root); code != exitClean {
-			t.Fatalf("%s: exit %d: %s", command, code, stderr)
-		}
+	const lockName = "reviewed.lock.json"
+	if code, _, stderr := execute(t, "build-rules", "--workspace-root", root); code != exitClean {
+		t.Fatalf("build-rules: exit %d: %s", code, stderr)
 	}
-	lock := []string{"--rules-lock", engine.DefaultRulesLockFile}
+	if code, _, stderr := execute(t, "lock", "--workspace-root", root, "--lock-file", lockName); code != exitClean {
+		t.Fatalf("lock: exit %d: %s", code, stderr)
+	}
+	lock := []string{"--rules-lock", lockName}
 	if got := checkLabels(t, root, exitViolations, lock...); !slices.Equal(got, []string{"one:a"}) {
 		t.Fatalf("approved pack: %q", got)
 	}
@@ -503,7 +505,7 @@ func TestLockedModeNeverRebuilds(t *testing.T) {
 	if got := checkLabels(t, root, exitViolations, lock...); !slices.Equal(got, []string{"one:a"}) {
 		t.Fatalf("locked check used the edited rule: %q", got)
 	}
-	session, err := bindServeSession(server.InitializeParams{WorkspaceRoot: root, RuleWorkers: 1, RulesLock: engine.DefaultRulesLockFile})
+	session, err := bindServeSession(server.InitializeParams{WorkspaceRoot: root, RuleWorkers: 1, RulesLock: lockName})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -512,10 +514,12 @@ func TestLockedModeNeverRebuilds(t *testing.T) {
 		t.Fatalf("locked serve used the edited rule: %q", got)
 	}
 	code, stdout, stderr := execute(t, append([]string{"rules", "--workspace-root", root, "--json"}, lock...)...)
-	if code != exitClean || !strings.Contains(stdout, `"id": "sample"`) {
-		t.Fatalf("locked rules: exit %d, %s, %s", code, stdout, stderr)
+	var listing ruleListing
+	if err := json.Unmarshal([]byte(stdout), &listing); code != exitClean || err != nil || len(listing.Rules) != 1 || listing.Rules[0].ID != "sample" || len(listing.Errors) != 0 {
+		t.Fatalf("locked rules: exit %d, stdout %q, stderr %q, decode %v", code, stdout, stderr, err)
 	}
 	requireNoWrites(t, before, dotLintai(t, root))
+	approvedPack := read(t, root, rulepack.Path)
 
 	// An explicit build changes the pack. The lock now rejects it, and no
 	// finding of either pack is reported.
@@ -526,9 +530,31 @@ func TestLockedModeNeverRebuilds(t *testing.T) {
 	if code != exitRuleError || len(items) != 1 || items[0].Phase != "integrity" || !strings.Contains(items[0].Message, "pack digest") {
 		t.Fatalf("mismatched pack: exit %d, %+v", code, items)
 	}
-	// Listing also rejects the changed pack before inspecting its entries.
-	if code, stdout, stderr := execute(t, append([]string{"rules", "--workspace-root", root, "--json"}, lock...)...); code != exitRuleError || stdout != "" || !strings.Contains(stderr, "pack digest") {
-		t.Fatalf("rules with a lock that no longer matches: exit %d, stdout %q, stderr %s", code, stdout, stderr)
+	// Even a byte-only change is rejected. A throwing entry must not be
+	// inspected before the digest mismatch is reported.
+	pack, err := rulepack.Decode(approvedPack)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pack.Entries[0].Code = `throw new Error("unapproved rule initialized");`
+	poisoned, err := json.Marshal(pack)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"byte-only change", append(bytes.Clone(approvedPack), ' ')},
+		{"unapproved entry", poisoned},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeFiles(t, root, map[string]string{rulepack.Path: string(tc.data)})
+			code, stdout, stderr := execute(t, append([]string{"rules", "--workspace-root", root, "--json"}, lock...)...)
+			if code != exitRuleError || stdout != "" || !strings.Contains(stderr, "rule pack digest changed") || !strings.Contains(stderr, lockName) {
+				t.Fatalf("locked rules: exit %d, stdout %q, stderr %q", code, stdout, stderr)
+			}
+		})
 	}
 	// A deleted pack is reported, not rebuilt.
 	if err := os.Remove(filepath.Join(root, rulepack.Path)); err != nil {
