@@ -838,12 +838,35 @@ The rule reads the source entry as an analyzed module. If other packages import 
 
 Suppose a function receives a store that can read and write. You want to forbid calls to the declared `Writer.write` member while allowing `Reader.read`. TypeScript can identify those members even when lintai cannot find the implementation supplied to the function.
 
-The reusable example is in [testdata/call-provenance](../testdata/call-provenance). It contains [contracts.ts](../testdata/call-provenance/contracts.ts), [calls.ts](../testdata/call-provenance/calls.ts), a tsconfig and the actual [writer-policy.ts rule](../testdata/call-provenance/writer-policy.ts). Declared call provenance is implemented in this change and is unavailable in published 0.7.0.
+The reusable example is in [testdata/call-provenance](../testdata/call-provenance). It contains [contracts.ts](../testdata/call-provenance/contracts.ts), [calls.ts](../testdata/call-provenance/calls.ts), a tsconfig and two versions of the rule. The actual [writer-policy.ts rule](../testdata/call-provenance/writer-policy.ts) uses the fail-closed helpers of `@lintai/sdk/ts`. [writer-policy-manual.ts](../testdata/call-provenance/writer-policy-manual.ts) is the same rule written without helpers. Declared call provenance is implemented in this change and is unavailable in published 0.7.0.
 
-The contract exports `Writer` under the alias `PublicWriter`. The rule selects that type-space export in `contracts.ts`, follows `export_target` to its owner declaration, then joins the selected call declaration to `declaration_member`. It never matches receiver text or a type's display name. This is the key join from the rule:
+The contract exports `Writer` under the alias `PublicWriter`. The rule selects that type-space export in `contracts.ts`, follows `export_target` to its owner declaration, then joins the selected call declaration to `declaration_member`. It never matches receiver text or a type's display name.
+
+Most of the code in such a rule makes it fail closed. It has to find every way in which the evidence can be missing: an export that does not exist, an export with an unknown target, a call with an unresolved declaration. A rule that leaves one of them out passes when the evidence is missing. Three helpers of `@lintai/sdk/ts` write this code, so the rule only has to state the policy. Each helper returns a fragment that you interpolate into the `dl` program. You declare the predicates that you pass in, and each helper declares the predicates that it defines. The program of the rule contains these three interpolations:
+
+```ts
+${resolveExportedDecl({
+	entries: "owner_entry",
+	space: dl.name("type"),
+	kinds: [dl.name("interface"), dl.name("class")],
+	target: "owner",
+	issue: "selection_issue",
+	uncertain: "selection_uncertain",
+})}
+${scopedCallSites({ scope: "policy_scope", out: "selected" })}
+${callDeclarationIssues({ sites: "selected", issue: "signature_issue" })}
+```
+
+- `resolveExportedDecl` reads the rows of `owner_entry` (file, exported name). For each row it finds the export in the type space and follows it to a declaration of kind `interface` or `class`. It defines `owner(Declaration)` for the declarations that it finds. It defines `selection_issue(Reason)` for every way in which this can fail: `missing export`, `export inventory incomplete`, `export incomplete`, `missing export target`, `missing or unsupported declaration` and `declaration incomplete`. `selection_uncertain()` holds when `selection_issue` has any row. The helper checks each row of `owner_entry` on its own, so a missing entry is reported even when another entry resolves.
+- `scopedCallSites` defines `selected(Site, File)` for the call sites in the files of `policy_scope`.
+- `callDeclarationIssues` defines `signature_issue(Site, File, Reason)` for each selected site whose declaration is not fully known: `unresolved`, `synthetic`, `unsupported` or `missing declaration`.
+
+The helpers name their internal predicates `<output>__<suffix>`, for example `owner__binding`. A predicate name that you pass in must start with a lowercase letter, can contain only lowercase letters, digits and `_`, and must not contain `__`. Two helper calls in one program must not use the same output name. The [API reference](api.md#fail-closed-helpers) lists the options and the predicates of each helper.
+
+The policy is the rest of the program. This is the key join:
 
 ```mangle
-forbidden(S) :- selected(S), !selection_uncertain(), ts.call_declaration(S, D),
+forbidden(S) :- selected(S, _), !selection_uncertain(), ts.call_declaration(S, D),
   ts.declaration_member(D, O, "write"), owner(O).
 ```
 
@@ -865,9 +888,9 @@ The fixture produces these results:
 | Line 16: `dynamic()` | Cannot establish policy: `unresolved`; the callee is `any`. |
 | Lines 20–21: `local()` and `Date.now()` | Allowed; complete signatures without the banned member. |
 
-The CLI and serve both report exactly two forbidden diagnostics and three indeterminate diagnostics. The first four capability calls remain runtime-unresolved; the rule does not use that fact as a declaration error. Removing the `PublicWriter` export alias replaces the two forbidden diagnostics with one `missing export` diagnostic at `calls.ts:1`, while keeping the three signature diagnostics. The behavioral test checks the full diagnostic lists, including rule id, assertion, source file, line and message.
+The CLI and serve both report exactly two forbidden diagnostics and three indeterminate diagnostics. The first four capability calls remain runtime-unresolved; the rule does not use that fact as a declaration error. Removing the `PublicWriter` export alias replaces the two forbidden diagnostics with one `missing export` diagnostic at `calls.ts:1`, while keeping the three signature diagnostics. The behavioral test checks the full diagnostic lists, including rule id, assertion, source file, line and message. It runs both rule files on every variant and requires the same rule, assertion, file, range and message from both. There are two intended differences. The helpers say `declaration` where the hand-written rule says `owner`, in the reasons `missing or unsupported declaration` and `declaration incomplete`. And the helper checks each row of `owner_entry` on its own: if you add a row for an export that does not exist, the helper reports `missing export`. The hand-written rule uses one flag for all rows, so it does not report the missing row while another row resolves.
 
-The rule checks all three signature reasons and catches missing declaration evidence without treating it as compliance. It also checks export inventory, export target and owner completeness. Owner selection does not require an observed `write` member: a scope containing no forbidden calls produces no false owner uncertainty. A forbidden result still requires the positive member join above. A retained forbidden member and an incomplete signature can produce both outcomes at one site. These calls are all actual invocations. A function-valued argument is a separate `ts.fn_value_escape` site, not a call site; use `ts.fn_value_escape_unknown` when a policy needs to report an unknown transferred implementation.
+The rule checks all three signature reasons and catches missing declaration evidence without treating it as compliance. It also checks export inventory, export target and declaration completeness. Owner selection does not require an observed `write` member: a scope containing no forbidden calls produces no false owner uncertainty. A forbidden result still requires the positive member join above. A retained forbidden member and an incomplete signature can produce both outcomes at one site. These calls are all actual invocations. A function-valued argument is a separate `ts.fn_value_escape` site, not a call site; use `ts.fn_value_escape_unknown` when a policy needs to report an unknown transferred implementation.
 
 The test also covers a variant with no forbidden writes. CLI analysis returns exit 1 for the five findings; serve returns the same five diagnostics and shuts down with exit 0.
 

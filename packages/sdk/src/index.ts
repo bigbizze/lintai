@@ -254,10 +254,17 @@ export class RuleDefinition<Env> {
 
 export const ruleIdPattern = /^[a-z0-9][a-z0-9._/-]*$/;
 
+const analysisRuleId = "analysis";
+
 export function rule<Env = Record<string, JsonValue>>(id: string): RuleDefinition<Env> {
 	if (typeof id !== "string" || !ruleIdPattern.test(id)) {
 		throw new TypeError(
 			`rule id ${JSON.stringify(id)} is not valid: it must match ${ruleIdPattern}`,
+		);
+	}
+	if (id === analysisRuleId) {
+		throw new TypeError(
+			`rule id ${JSON.stringify(id)} is reserved for the host rule lintai/analysis; choose another id`,
 		);
 	}
 	return new RuleDefinition<Env>({ id });
