@@ -34,6 +34,7 @@ See [Migrating from 0.10.0](docs/api.md#migrating-from-0100) for the steps to ta
 - **`lintai lock`.** If `.lintai/rules.inputs.json` exists and shows that the pack is stale, `lintai lock` fails and tells you to run `lintai build-rules`. A stale pack cannot be approved by accident.
 - **Locked mode.** `check`, `serve` and `rules` with a rules lock never rebuild and never read the sidecar. Verification before any rule code runs is unchanged.
 - **Reason text.** Only for a rule ported to the helpers: two reasons say "declaration" where a hand-written rule may have said "owner".
+- **Captured plugins report the capture problems.** `createCapturedLintaiPlugin(capture)` reports each entry of `capture.problems` through `lintai/analysis` on every visit. 0.10.0 reported none on a visit. `capture.problems` still holds the same list, also when no file is visited. A tool that shows `capture.problems` and the lint results of the files now shows each problem in both.
 - **CI.** The workflow has a leg that runs the JavaScript package tests and both installed-host smoke tests on Node 22 with ESLint 9, beside the legs on the Node version in `.node-version` with ESLint 10.
 
 ### Fixed
@@ -44,5 +45,4 @@ See [Migrating from 0.10.0](docs/api.md#migrating-from-0100) for the steps to ta
 
 - **Rule IDs that contain `/`.** An ID such as `arch/no-foo` still works. ESLint 9.0.0, 9.39.5, 10.15.0 and 10.16.0, and Oxlint 1.90.0 and 1.95.0, resolved `lintai/arch/no-foo` in the configuration, applied a severity override from a `files` glob and honored an inline disable. `ruleIdPattern` is unchanged.
 - **Runtime floors.** An audit of the published JavaScript packages found no use of a Node API newer than Node 22.0.0 and no use of an ESLint API newer than ESLint 9.0.0. Outside tests, the packages import only the core modules `child_process`, `crypto`, `fs`, `module`, `path`, `stream` and `url`. Every package keeps the floor `>=22.0.0`.
-- **Authoring rule on Node 22.** `@lintai/authoring-rules` builds the list of Node built-in modules for `no-top-level-node-imports` from `module.builtinModules`. Node 26 includes the modules that exist only with the `node:` prefix: `node:test`, `node:sqlite`, `node:sea`, `node:ffi` and `node:test/reporters`. Node 22 does not, so on Node 22 the rule does not flag those five. It flags every other built-in module on both versions.
 - **Host requirements.** The floor of each host adds to the floor of lintai. ESLint 10 and `@typescript-eslint/parser` 8.74 need Node 22.13 or later on the 22 line, and Oxlint 1.90.0 needs Node 22.12 or later. ESLint 9 runs on Node 22.0.0 and later. The `--concurrency` option of ESLint exists from ESLint 9.34.
