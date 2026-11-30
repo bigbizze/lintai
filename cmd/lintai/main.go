@@ -306,39 +306,39 @@ func (s *serveSession) configure(ctx context.Context) (err error) {
 }
 
 // ensureRules makes the rule pack current for the configuration that configure
-// just read. It runs before the engine is asked anything: the engine returns its
-// published result while the pack file is unchanged, and the pack file does not
-// change until this step rebuilds it. A rules lock turns the step off, because a
-// locked pack is verified and never rebuilt.
-func (s *serveSession) ensureRules(ctx context.Context) error {
+// just read and returns its identity for the engine's next operation. A rules
+// lock turns this step off, because a locked pack is verified and never rebuilt.
+func (s *serveSession) ensureRules(ctx context.Context) (string, error) {
 	if s.params.RulesLock != "" {
-		return nil
+		return "", nil
 	}
-	err := s.rules.Ensure(ctx, s.root, s.config.Entries, observe.Quick)
+	digest, err := s.rules.EnsureDigest(ctx, s.root, s.config.Entries, observe.Quick)
 	if failedRebuild(ctx, err) {
-		return fmt.Errorf("cannot rebuild the rule pack: %w", err)
+		return "", fmt.Errorf("cannot rebuild the rule pack: %w", err)
 	}
-	return err
+	return digest, err
 }
 
 func (s *serveSession) RefreshFile(ctx context.Context, file string) (engine.FilesResult, error) {
 	if err := s.configure(ctx); err != nil {
 		return engine.FilesResult{}, err
 	}
-	if err := s.ensureRules(ctx); err != nil {
+	digest, err := s.ensureRules(ctx)
+	if err != nil {
 		return engine.FilesResult{}, err
 	}
-	return s.session.RefreshFile(ctx, file)
+	return s.session.RefreshFile(rulepack.WithExpectedDigest(ctx, digest), file)
 }
 
 func (s *serveSession) RefreshAll(ctx context.Context) (engine.FilesResult, error) {
 	if err := s.configure(ctx); err != nil {
 		return engine.FilesResult{}, err
 	}
-	if err := s.ensureRules(ctx); err != nil {
+	digest, err := s.ensureRules(ctx)
+	if err != nil {
 		return engine.FilesResult{}, err
 	}
-	return s.session.RefreshAll(ctx)
+	return s.session.RefreshAll(rulepack.WithExpectedDigest(ctx, digest))
 }
 
 // release closes the engine. The session keeps its bound directory.
@@ -539,8 +539,10 @@ type projectFlags struct {
 	excludes, sources                              stringList
 	// beforeOpen runs after the configuration is read and before the session
 	// opens. A command uses it for work that needs the configuration, such as
-	// keeping the rule pack current.
-	beforeOpen func(physical string, config workspace.WorkspaceConfig) error
+	// keeping the rule pack current. It returns the pack identity for the
+	// operation that consumes it.
+	beforeOpen func(physical string, config workspace.WorkspaceConfig) (string, error)
+	packDigest string
 }
 
 func newProjectFlags(flags *flag.FlagSet) *projectFlags {
@@ -566,8 +568,10 @@ func (p *projectFlags) open(options engine.Config) (*engine.Session, engine.Conf
 	if err != nil {
 		return nil, engine.Config{}, err
 	}
+	p.packDigest = ""
 	if p.beforeOpen != nil {
-		if err := p.beforeOpen(physical, config); err != nil {
+		p.packDigest, err = p.beforeOpen(physical, config)
+		if err != nil {
 			return nil, engine.Config{}, err
 		}
 	}
@@ -602,9 +606,9 @@ func runOnce(ctx context.Context, args []string, stdout io.Writer) error {
 	if *explain && !*jsonOutput {
 		return fmt.Errorf("--explain requires --json")
 	}
-	project.beforeOpen = func(physical string, config workspace.WorkspaceConfig) error {
+	project.beforeOpen = func(physical string, config workspace.WorkspaceConfig) (string, error) {
 		if *rulesLock != "" {
-			return nil
+			return "", nil
 		}
 		return ensureRulePack(ctx, physical, config.Entries, observe.Full)
 	}
@@ -613,6 +617,7 @@ func runOnce(ctx context.Context, args []string, stdout io.Writer) error {
 		return err
 	}
 	defer runner.Close()
+	ctx = rulepack.WithExpectedDigest(ctx, project.packDigest)
 	update := engine.SuppressionUpdate{All: *suppressAll, Rules: suppressRules, Prune: *pruneSuppressions}
 	var result engine.Result
 	if update.All || len(update.Rules) > 0 || update.Prune {
@@ -621,7 +626,7 @@ func runOnce(ctx context.Context, args []string, stdout io.Writer) error {
 		result, err = runner.Check(ctx)
 	}
 	if err != nil {
-		return err
+		return packConsumptionError(err)
 	}
 	for _, warning := range result.Warnings {
 		fmt.Fprintln(os.Stderr, warning)
@@ -699,22 +704,22 @@ func runLock(ctx context.Context, args []string, stdout io.Writer) error {
 	if flags.NArg() != 0 {
 		return fmt.Errorf("unexpected arguments: %v", flags.Args())
 	}
-	project.beforeOpen = func(physical string, config workspace.WorkspaceConfig) error {
-		reason, err := rulepack.Stale(ctx, physical, config.Entries)
+	project.beforeOpen = func(physical string, config workspace.WorkspaceConfig) (string, error) {
+		reason, digest, err := rulepack.StaleDigest(ctx, physical, config.Entries)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if reason != "" {
-			return fmt.Errorf("the rule pack is stale: %s; run lintai build-rules first, so that the lock approves the current rules", reason)
+			return "", fmt.Errorf("the rule pack is stale: %s; run lintai build-rules first, so that the lock approves the current rules", reason)
 		}
-		return nil
+		return digest, nil
 	}
 	session, options, err := project.open(engine.Config{})
 	if err != nil {
 		return err
 	}
 	defer session.Close()
-	lock, err := session.ApproveRules(ctx, engine.RebasePath(*project.root, options.WorkspaceRoot, *path))
+	lock, err := session.ApproveRules(rulepack.WithExpectedDigest(ctx, project.packDigest), engine.RebasePath(*project.root, options.WorkspaceRoot, *path))
 	if err != nil {
 		return err
 	}
@@ -740,10 +745,17 @@ func failedRebuild(ctx context.Context, err error) bool {
 // ensureRulePack makes the rule pack current before an unlocked command reads
 // it. A pack that cannot be rebuilt stops the command: lintai does not check
 // with rules it knows are out of date. That is a rule error.
-func ensureRulePack(ctx context.Context, root string, entries []string, mode observe.Mode) error {
-	err := rulepack.Ensure(ctx, root, entries, mode)
+func ensureRulePack(ctx context.Context, root string, entries []string, mode observe.Mode) (string, error) {
+	digest, err := rulepack.EnsureDigest(ctx, root, entries, mode)
 	if failedRebuild(ctx, err) {
-		return &exitError{code: exitRuleError, message: "lintai: cannot rebuild the rule pack: " + err.Error()}
+		return "", &exitError{code: exitRuleError, message: "lintai: cannot rebuild the rule pack: " + err.Error()}
+	}
+	return digest, err
+}
+
+func packConsumptionError(err error) error {
+	if errors.Is(err, rulepack.ErrPackChanged) {
+		return &exitError{code: exitRuleError, message: "lintai: " + err.Error()}
 	}
 	return err
 }
@@ -790,13 +802,15 @@ func runRules(ctx context.Context, args []string, stdout io.Writer) error {
 		return err
 	}
 	if *rulesLock == "" {
-		if err := ensureRulePack(ctx, physical, config.Entries, observe.Full); err != nil {
+		digest, err := ensureRulePack(ctx, physical, config.Entries, observe.Full)
+		if err != nil {
 			return err
 		}
+		ctx = rulepack.WithExpectedDigest(ctx, digest)
 	}
 	list, err := engine.ListRules(ctx, physical)
 	if err != nil {
-		return err
+		return packConsumptionError(err)
 	}
 	if *jsonOutput {
 		rules := make([]listedRule, 0, len(list.Rules))

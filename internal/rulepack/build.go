@@ -66,16 +66,23 @@ var afterCompile func()
 // and the inputs record second, each as one atomic replacement. A crash between
 // them leaves a record whose pack digest does not match, which counts as stale.
 func Build(ctx context.Context, root string, names []string) error {
+	_, err := build(ctx, root, names)
+	return err
+}
+
+// build returns the identity of the bytes it published, even if another
+// builder replaces the shared path before this call returns.
+func build(ctx context.Context, root string, names []string) (string, error) {
 	if names == nil {
-		return ErrNoEntries
+		return "", ErrNoEntries
 	}
 	root, err := filepath.Abs(root)
 	if err != nil {
-		return err
+		return "", err
 	}
 	workspace, err := os.OpenRoot(root)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer workspace.Close()
 	output := filepath.Join(root, Path)
@@ -83,7 +90,7 @@ func Build(ctx context.Context, root string, names []string) error {
 	seen := make(entryNames)
 	for _, name := range names {
 		if err := seen.add(name); err != nil {
-			return err
+			return "", err
 		}
 	}
 	var pack Pack
@@ -95,30 +102,34 @@ func Build(ctx context.Context, root string, names []string) error {
 		}
 	}
 	if err != nil {
-		return err
+		return "", err
 	}
 	data, err := json.Marshal(pack)
 	if err != nil {
-		return err
+		return "", err
 	}
 	data = append(data, '\n')
 	if err := ctx.Err(); err != nil {
-		return err
+		return "", err
 	}
 	if err := os.MkdirAll(filepath.Dir(output), 0755); err != nil {
-		return fmt.Errorf("update %s: %w", output, err)
+		return "", fmt.Errorf("update %s: %w", output, err)
 	}
 	if err := publish(ctx, output, data, "rule pack"); err != nil {
-		return err
+		return "", err
 	}
+	digest := packDigest(data)
 	record, err := encodeInputs(inputsRecord{
 		Format: InputsFormat, Builder: BuilderVersion, ABI: ABI,
-		Entries: append([]string{}, names...), Pack: packDigest(data), Inputs: files.files(workspaceRoots(root)),
+		Entries: append([]string{}, names...), Pack: digest, Inputs: files.files(workspaceRoots(root)),
 	})
 	if err != nil {
-		return err
+		return "", err
 	}
-	return publish(ctx, filepath.Join(root, InputsPath), record, "rule inputs")
+	if err := publish(ctx, filepath.Join(root, InputsPath), record, "rule inputs"); err != nil {
+		return "", err
+	}
+	return digest, nil
 }
 
 // compileEntries compiles every entry and returns the files esbuild loaded, with

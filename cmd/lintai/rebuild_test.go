@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,6 +18,8 @@ import (
 	"github.com/bigbizze/lintai/engine"
 	"github.com/bigbizze/lintai/internal/rulepack"
 	"github.com/bigbizze/lintai/internal/testpack"
+	"github.com/bigbizze/lintai/internal/workspace"
+	"github.com/bigbizze/lintai/observe"
 	"github.com/bigbizze/lintai/server"
 )
 
@@ -354,6 +359,128 @@ func TestCheckConfigFlagRebuildsThePackForThatFile(t *testing.T) {
 	if got := checkLabels(t, root, exitViolations); !slices.Equal(got, []string{"one:a"}) {
 		t.Fatalf("default configuration again: %q", got)
 	}
+}
+
+func TestConcurrentConfigurationPackBinding(t *testing.T) {
+	ctx := context.Background()
+
+	// Reproduce the controlled interleaving: a check ensures the alternate
+	// configuration, then an editor listing publishes the empty root pack.
+	for _, warm := range []bool{false, true} {
+		name := "rebuild"
+		if warm {
+			name = "current pack"
+		}
+		t.Run("check/"+name, func(t *testing.T) {
+			root := rebuildWorkspace(t)
+			writeFiles(t, root, map[string]string{
+				"lintai.toml": "[rules]\nentries = []\n",
+				"other.toml":  "[rules]\nentries = ['lintai-rules/rule.ts']\n",
+			})
+			other := filepath.Join(root, "other.toml")
+			if got := checkLabels(t, root, exitViolations, "--config", other); !slices.Equal(got, []string{"one:a"}) {
+				t.Fatalf("control: %v", got)
+			}
+			if !warm {
+				if err := runRules(ctx, []string{"--workspace-root", root, "--json"}, io.Discard); err != nil {
+					t.Fatal(err)
+				}
+			}
+			flags := flag.NewFlagSet("interleaved check", flag.ContinueOnError)
+			project := newProjectFlags(flags)
+			if err := flags.Parse([]string{"--workspace-root", root, "--config", other}); err != nil {
+				t.Fatal(err)
+			}
+			project.beforeOpen = func(physical string, config workspace.WorkspaceConfig) (string, error) {
+				digest, err := ensureRulePack(ctx, physical, config.Entries, observe.Full)
+				if err != nil {
+					return "", err
+				}
+				return digest, runRules(ctx, []string{"--workspace-root", root, "--json"}, io.Discard)
+			}
+			runner, _, err := project.open(engine.Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer runner.Close()
+			result, err := runner.Check(rulepack.WithExpectedDigest(ctx, project.packDigest))
+			if !errors.Is(err, rulepack.ErrPackChanged) || result.RulesLoaded != 0 || len(result.Diagnostics) != 0 {
+				t.Fatalf("interleaved check: result=%+v, error=%v", result, err)
+			}
+			if got := exitCode(packConsumptionError(err), io.Discard); got != exitRuleError {
+				t.Fatalf("replacement exit code: %d", got)
+			}
+			if got := checkLabels(t, root, exitViolations, "--config", other); !slices.Equal(got, []string{"one:a"}) {
+				t.Fatalf("retry: %v", got)
+			}
+		})
+	}
+
+	t.Run("listing and lock", func(t *testing.T) {
+		root := rebuildWorkspace(t)
+		entries := []string{"lintai-rules/rule.ts"}
+		digest, err := ensureRulePack(ctx, root, entries, observe.Full)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reason, lockDigest, err := rulepack.StaleDigest(ctx, root, entries)
+		if err != nil || reason != "" || digest != lockDigest {
+			t.Fatalf("lock validation: reason=%q digest=%q error=%v", reason, lockDigest, err)
+		}
+		if _, err := rulepack.EnsureDigest(ctx, root, []string{}, observe.Full); err != nil {
+			t.Fatal(err)
+		}
+		if list, err := engine.ListRules(rulepack.WithExpectedDigest(ctx, digest), root); !errors.Is(err, rulepack.ErrPackChanged) {
+			t.Fatalf("interleaved listing: %+v, %v", list, err)
+		}
+		session, err := openSession(engine.Config{WorkspaceRoot: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer session.Close()
+		if _, err := session.ApproveRules(rulepack.WithExpectedDigest(ctx, lockDigest), ""); !errors.Is(err, rulepack.ErrPackChanged) {
+			t.Fatalf("interleaved lock: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(root, engine.DefaultRulesLockFile)); !os.IsNotExist(err) {
+			t.Fatalf("lock was written: %v", err)
+		}
+	})
+
+	t.Run("serve cached result", func(t *testing.T) {
+		root := rebuildWorkspace(t)
+		session, err := bindServeSession(server.InitializeParams{WorkspaceRoot: root, RuleWorkers: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer session.Close()
+		if err := session.configure(ctx); err != nil {
+			t.Fatal(err)
+		}
+		// Seed a reusable publication of another configuration's pack, as an
+		// unbound engine load could have done before this correction.
+		if _, err := rulepack.EnsureDigest(ctx, root, []string{}, observe.Full); err != nil {
+			t.Fatal(err)
+		}
+		if result, err := session.session.RefreshAll(ctx); err != nil || result.RulesLoaded != 0 {
+			t.Fatalf("initial cached result: %+v, %v", result, err)
+		}
+		oldPack := read(t, root, rulepack.Path)
+		digest, err := session.ensureRules(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A different writer restores the pack for the cached result after the
+		// new pack was ensured, before the engine checks its cached result.
+		if err := os.WriteFile(filepath.Join(root, rulepack.Path), oldPack, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if result, err := session.session.RefreshFile(rulepack.WithExpectedDigest(ctx, digest), "src/a.ts"); !errors.Is(err, rulepack.ErrPackChanged) {
+			t.Fatalf("interleaved serve: %+v, %v", result, err)
+		}
+		if got := serveLabels(t, session); !slices.Equal(got, []string{"one:a"}) {
+			t.Fatalf("serve retry: %v", got)
+		}
+	})
 }
 
 // Behaviour 6: with a rules lock nothing is rebuilt, and a pack that does not

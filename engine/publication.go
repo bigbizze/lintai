@@ -50,6 +50,7 @@ type publishedResult struct {
 	result        Result
 	sourceDigests map[string]string
 	observations  observe.Set
+	packDigest    string
 	reusable      bool
 }
 

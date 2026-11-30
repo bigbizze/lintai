@@ -38,25 +38,41 @@ func Ensure(ctx context.Context, root string, entries []string, mode observe.Mod
 
 // Ensure is the form for a caller that checks repeatedly, as serve does.
 func (e *Ensurer) Ensure(ctx context.Context, root string, entries []string, mode observe.Mode) error {
+	_, err := e.EnsureDigest(ctx, root, entries, mode)
+	return err
+}
+
+// EnsureDigest returns the identity of the pack it built or validated. With no
+// configured entries the prebuilt pack is intentionally unrestricted, so the
+// identity is empty and the inputs record is not read.
+func EnsureDigest(ctx context.Context, root string, entries []string, mode observe.Mode) (string, error) {
+	return new(Ensurer).EnsureDigest(ctx, root, entries, mode)
+}
+
+// EnsureDigest is the form for a caller that checks repeatedly, as serve does.
+func (e *Ensurer) EnsureDigest(ctx context.Context, root string, entries []string, mode observe.Mode) (string, error) {
 	root, err := filepath.Abs(root)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if entries == nil {
 		_, err := os.Stat(filepath.Join(root, filepath.FromSlash(Path)))
 		switch {
 		case err == nil:
-			return nil
+			return "", nil
 		case errors.Is(err, fs.ErrNotExist):
-			return Build(ctx, root, nil)
+			return "", ErrNoEntries
 		}
-		return err
+		return "", err
 	}
 	reason, _, err := e.assess(ctx, root, entries, mode)
-	if err != nil || reason == "" {
-		return err
+	if err != nil {
+		return "", err
 	}
-	return Build(ctx, root, entries)
+	if reason == "" {
+		return e.record.Pack, nil
+	}
+	return build(ctx, root, entries)
 }
 
 // Stale says why the inputs record shows the pack out of date for entries. It
@@ -64,15 +80,26 @@ func (e *Ensurer) Ensure(ctx context.Context, root string, entries []string, mod
 // by. Unlike Ensure, it judges a nil entries like an empty list, so a record of
 // other entries shows the pack stale.
 func Stale(ctx context.Context, root string, entries []string) (string, error) {
-	root, err := filepath.Abs(root)
-	if err != nil {
-		return "", err
-	}
-	reason, found, err := new(Ensurer).assess(ctx, root, entries, observe.Full)
-	if !found {
-		return "", err
-	}
+	reason, _, err := StaleDigest(ctx, root, entries)
 	return reason, err
+}
+
+// StaleDigest also returns the validated pack identity, if a record exists and
+// is current. Without a record the prebuilt pack remains unrestricted.
+func StaleDigest(ctx context.Context, root string, entries []string) (reason, digest string, err error) {
+	root, err = filepath.Abs(root)
+	if err != nil {
+		return "", "", err
+	}
+	ensurer := new(Ensurer)
+	reason, found, err := ensurer.assess(ctx, root, entries, observe.Full)
+	if !found {
+		return "", "", err
+	}
+	if reason != "" || err != nil {
+		return reason, "", err
+	}
+	return "", ensurer.record.Pack, nil
 }
 
 // assess returns why the pack must be rebuilt, or "" when it is current. found

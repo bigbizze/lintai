@@ -89,12 +89,15 @@ func openRuleCatalog(ctx context.Context, workspaceRoot string, session *Session
 	if err != nil {
 		return nil, err
 	}
+	sum := sha256.Sum256(data)
+	digest := hex.EncodeToString(sum[:])
+	if expected := rulepack.ExpectedDigest(ctx); expected != "" && expected != "sha256:"+digest {
+		return nil, rulepack.ErrPackChanged
+	}
 	pack, err := rulepack.Decode(data)
 	if err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256(data)
-	digest := hex.EncodeToString(sum[:])
 	obs, err := observe.New([]observe.Record{{Kind: observe.Content, Path: path, Value: observe.Value(digest)}})
 	if err != nil {
 		return nil, err

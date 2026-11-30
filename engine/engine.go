@@ -12,6 +12,7 @@ import (
 	"github.com/bigbizze/lintai/backend"
 	"github.com/bigbizze/lintai/diagnostics"
 	"github.com/bigbizze/lintai/facts"
+	"github.com/bigbizze/lintai/internal/rulepack"
 	"github.com/bigbizze/lintai/internal/workspace"
 	"github.com/bigbizze/lintai/observe"
 	"github.com/bigbizze/lintai/suppressions"
@@ -246,7 +247,8 @@ func (e *Session) refresh(ctx context.Context, files []string, all bool) (FilesR
 	e.mu.Lock()
 	current := e.currentResult
 	e.mu.Unlock()
-	if current != nil && current.reusable {
+	expectedPack := rulepack.ExpectedDigest(checkCtx)
+	if current != nil && current.reusable && (expectedPack == "" || current.packDigest == expectedPack) {
 		changed, err := current.observations.Changed(checkCtx, observe.Quick)
 		if err != nil {
 			return FilesResult{}, err
@@ -318,6 +320,7 @@ func (e *Session) runAndPublish(checkCtx context.Context, update SuppressionUpda
 	}
 	reusable := evidence.reusable && !update.writing()
 	published := newPublishedResult(result, config.WorkspaceRoot, verifiedSourceDigests(result, config.WorkspaceRoot, &evidence), observe.Union(evidence.observations, state.observations), reusable)
+	published.packDigest = evidence.packDigest
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
@@ -421,6 +424,7 @@ func (e *Session) analyzeWithEvidence(ctx context.Context, mode observe.Mode, st
 		return Result{}, run, evidence, err
 	}
 	defer ruleCatalog.close()
+	evidence.packDigest = ruleCatalog.digest
 	evidence.observations = ruleCatalog.observations
 	if config.RulesLock != "" {
 		lock, err := ReadRulesLock(config.RulesLock)
@@ -559,6 +563,7 @@ type ruleOutcome struct {
 type executionEvidence struct {
 	sourceDigests map[string]string
 	digestOwners  map[string]map[string]struct{}
+	packDigest    string
 	// findings holds the typed finding of each diagnostic in Result.Diagnostics
 	// at the same index, or nil.
 	findings     []*violation
