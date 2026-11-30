@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"strings"
@@ -22,12 +23,15 @@ func TestInspectPureBundle(t *testing.T) {
 	tests := []struct {
 		name, script, wantError string
 		knownID                 bool
+		wantID                  string
 	}{
 		{name: "fragment", script: `globalThis.LintAIPureModule = {default: base};`},
 		{name: "callback", script: `base.programValue = () => { throw new Error("program called during inspection") }; globalThis.LintAIPureModule = {default: base};`},
 		{name: "each property read once", script: `let seen = {}; globalThis.LintAIPureModule = {default: new Proxy(base, {get(target, key) { if (seen[key]) throw new Error("property read twice: " + key); seen[key] = true; return target[key] }})};`},
 		{name: "helper", script: `globalThis.LintAIPureModule = {};`, wantError: "default-export"},
 		{name: "invalid id", script: `base.id = "Invalid ID"; globalThis.LintAIPureModule = {default: base};`, wantError: "not valid"},
+		{name: "reserved id", script: `base.id = "analysis"; globalThis.LintAIPureModule = {default: base};`, wantError: "reserved for the host rule lintai/analysis"},
+		{name: "id that only contains the reserved id", script: `base.id = "analysis.imports"; globalThis.LintAIPureModule = {default: base};`, wantID: "analysis.imports"},
 		{name: "invalid version", script: `base.versionValue = 9007199254740992; globalThis.LintAIPureModule = {default: base};`, wantError: "positive integer", knownID: true},
 		{name: "missing program", script: `delete base.programValue; globalThis.LintAIPureModule = {default: base};`, wantError: "missing program", knownID: true},
 		{name: "missing message", script: `delete base.messageFn; globalThis.LintAIPureModule = {default: base};`, wantError: "missing message", knownID: true},
@@ -59,7 +63,7 @@ func TestInspectPureBundle(t *testing.T) {
 				t.Fatalf("valid rule rejected: %+v %v", inspection, err)
 			}
 			metadata := inspection.Metadata
-			if metadata.ID != "fixture.rule" || metadata.Version != 1 ||
+			if metadata.ID != cmp.Or(test.wantID, "fixture.rule") || metadata.Version != 1 ||
 				len(metadata.Report) != 1 || metadata.Report[0] != "violation" || len(metadata.ExpectNonEmpty) != 1 || metadata.ExpectNonEmpty[0] != "violation" || len(metadata.Suppressions) != 1 || metadata.Suppressions[0].Assertion != "violation" {
 				t.Fatalf("incorrect metadata: %+v", metadata)
 			}

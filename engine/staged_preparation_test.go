@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/bigbizze/lintai/diagnostics"
 )
 
 // Exercise isolation and deterministic ordering across initialization, configuration,
@@ -65,6 +68,21 @@ func TestMixedRuleOutcomes(t *testing.T) {
 	}
 	if !bytes.Equal(got, want) {
 		t.Fatalf("ordered diagnostics changed:\n--- got\n%s\n--- want\n%s", got, want)
+	}
+
+	// Every rule with an ID of its own is listed in ID order, whether it is off or
+	// its configuration failed. A shared ID and an entry that has no ID are not.
+	all, err := session.RefreshAll(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRules := []RuleStatus{
+		{ID: "fixture.config", Severity: diagnostics.SeverityError},
+		{ID: "fixture.disabled", Severity: diagnostics.SeverityOff},
+		{ID: "fixture.healthy", Severity: diagnostics.SeverityError},
+	}
+	if !reflect.DeepEqual(all.Rules, wantRules) {
+		t.Fatalf("rules = %+v, want %+v", all.Rules, wantRules)
 	}
 }
 

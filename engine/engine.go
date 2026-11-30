@@ -78,6 +78,8 @@ type Result struct {
 	// SuppressionsWritten is true when the run wrote the suppressions
 	// file.
 	SuppressionsWritten bool
+	// rules is the list that FilesResult.Rules reports.
+	rules []RuleStatus
 }
 
 type Session struct {
@@ -465,7 +467,7 @@ func (e *Session) analyzeWithEvidence(ctx context.Context, mode observe.Mode, st
 	} else {
 		e.currentFacts = nil
 	}
-	result := Result{RulesLoaded: loaded, FactRevision: assembled.snapshotID, AnalyzedFiles: sortedSet(assembled.analyzedFiles)}
+	result := Result{RulesLoaded: loaded, FactRevision: assembled.snapshotID, AnalyzedFiles: sortedSet(assembled.analyzedFiles), rules: ruleStatuses(ruleCatalog, config)}
 	evidence.observations = observe.Union(evidence.observations, assembled.observations)
 	evidence.reusable = evidence.reusable && assembled.reusableFromObservations
 	producerNames := append([]string(nil), assembled.namespaces...)

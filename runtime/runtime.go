@@ -56,10 +56,18 @@ type Name struct {
 // RuleIDPattern defines the semantic IDs used by configuration and diagnostics.
 var RuleIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._/-]*$`)
 
-// ValidateRuleID returns an error when id does not match RuleIDPattern.
+// ReservedRuleID is the ID of the host rule that reports analysis problems.
+// No rule of a pack may use it.
+const ReservedRuleID = "analysis"
+
+// ValidateRuleID returns an error when id does not match RuleIDPattern or is
+// ReservedRuleID.
 func ValidateRuleID(id string) error {
 	if !RuleIDPattern.MatchString(id) {
 		return fmt.Errorf("rule id %q is not valid: it must match %s", id, RuleIDPattern)
+	}
+	if id == ReservedRuleID {
+		return fmt.Errorf("rule id %q is reserved for the host rule lintai/%s", id, ReservedRuleID)
 	}
 	return nil
 }
