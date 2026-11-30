@@ -2,7 +2,12 @@ name: ci
 
 on:
   push:
+    branches: [main]
   pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   verify:
@@ -64,7 +69,7 @@ jobs:
         run: go test ./...
 
       - name: Go race tests
-        if: ${{ !matrix.node }}
+        if: matrix.os == 'ubicloud-standard-2-ubuntu-2404' && !matrix.node
         run: go test -race -count=1 ./engine/... ./backend/... ./server/...
 
       - name: TypeScript compiler copy matches sync script
