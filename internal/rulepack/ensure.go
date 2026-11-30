@@ -60,12 +60,10 @@ func (e *Ensurer) Ensure(ctx context.Context, root string, entries []string, mod
 }
 
 // Stale says why the inputs record shows the pack out of date for entries. It
-// returns "" when the pack is current, and when there is no record or no
-// configured entries to judge it by.
+// returns "" when the pack is current, and when there is no record to judge it
+// by. Unlike Ensure, it judges a nil entries like an empty list, so a record of
+// other entries shows the pack stale.
 func Stale(ctx context.Context, root string, entries []string) (string, error) {
-	if entries == nil {
-		return "", nil
-	}
 	root, err := filepath.Abs(root)
 	if err != nil {
 		return "", err
