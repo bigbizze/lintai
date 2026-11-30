@@ -44,13 +44,13 @@ options = { directory = "src" }
 ```
 
 ```sh
-pnpm exec lintai build-rules && pnpm exec lintai check
+pnpm exec lintai check
 ```
 
 An exported `config.parse(value)` receives this rule's options object. In this example, it produces `{ directory: "src", pattern: "*.ts" }`. Omit the parser to use the raw options. A rule without a configuration table receives `{}` and has severity `error`. Use `severity = "warning"` or `"off"` in its table to change enforcement.
 
 The parser must return synchronous JSON data with finite numbers. LintAI detaches and deeply freezes the result before passing it as `env` to `.facts()` and `.program()`. A thrown error, Promise, cycle or unrepresentable value produces a configuration diagnostic. Initialization, parsing and callbacks share a fresh pure runtime for each rule execution. Use static imports for helpers and policy data maintained with the rule. Use producer facts for observations about the current application.
 
-**Rebuild after editing a rule or an imported dependency.** Local checks and editors continue using the previous `.lintai/rules.json` until a build succeeds. To approve a reviewed build and policy, run `pnpm exec lintai lock`. In CI, run `pnpm exec lintai build-rules && pnpm exec lintai check --rules-lock lintai-rules.lock.json`.
+**There is no build step.** In unlocked mode, `lintai check` and the editor rebuild `.lintai/rules.json` when you edit a rule or an imported dependency. Add `.lintai/rules.inputs.json` to `.gitignore`. To approve a reviewed build and policy, run `pnpm exec lintai build-rules && pnpm exec lintai lock`. In CI, run `pnpm exec lintai build-rules && pnpm exec lintai check --rules-lock lintai-rules.lock.json`.
 
-For typed Datalog interpolation, generated facts, expectations, and suppression declarations, see the [rule authoring reference](https://github.com/bigbizze/lintai/blob/main/docs/api.md#rule-module-shape-and-caveats).
+For typed Datalog interpolation, generated facts, expectations, and suppression declarations, see the [rule authoring reference](https://github.com/bigbizze/lintai/blob/main/docs/api.md#rule-module-shape-and-caveats). The entry point `@lintai/sdk/ts` has [fail-closed helpers](https://github.com/bigbizze/lintai/blob/main/docs/api.md#fail-closed-helpers) that resolve exported declarations and collect call sites, and report missing evidence instead of passing.

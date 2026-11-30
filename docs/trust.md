@@ -1,6 +1,8 @@
 # Approving rules and lint policy
 
-**An unbuilt rule edit leaves the previous pack active.** Run `lintai build-rules` after editing a rule, its static imports or its SDK dependencies. The compiler reads the entries in workspace-root `lintai.toml` and publishes a complete `.lintai/rules.json`. A failed build leaves the previous pack available for local analysis.
+**In unlocked mode, lintai rebuilds the rule pack when a rule changes.** `lintai check`, `lintai serve` and `lintai rules` rebuild `.lintai/rules.json` when a rule, a static import or an SDK dependency changed. The compiler reads the entries in workspace-root `lintai.toml` and publishes a complete pack. A failed build stops the command, and lintai does not analyze with the previous pack. The rebuild is a convenience for local work, not an approval. Anyone who can edit a rule file changes what the next unlocked check enforces.
+
+**With a rules lock, lintai never rebuilds.** It rejects a pack that does not match the lock before it runs any rule code.
 
 For an intentional approval, review the rule sources, dependencies, project configuration and suppression allowances, then run these commands from the workspace root.
 
@@ -25,11 +27,24 @@ Allowance filenames are compared by reporting document, so equivalent absolute a
 
 The engine verifies the published bytes, lint policy and saved allowances before initializing any rule in a locked check. A missing, invalid or mismatched approval produces an integrity diagnostic and exit code 3. To replace an outdated lock, explicitly run `lintai lock` after review. It prints the new digests and replaces the file atomically.
 
+`lintai lock` does not rebuild the pack. If `.lintai/rules.inputs.json` exists and shows that the pack is stale, `lintai lock` fails and asks you to run `lintai build-rules` first, so that you cannot approve a stale pack by accident. Without that file, it approves the pack that is on disk.
+
+## What the automatic rebuild does not detect
+
+In unlocked mode, every build writes `.lintai/rules.inputs.json`. The file records the lintai version, the rule ABI, the entries, the digest of the pack and the digest of every file that the build read. lintai rebuilds when any of these changed. The file is local. It is not part of the pack digest or the lock, and locked mode never reads it. Do not treat it as approval: the lock approves the exact bytes of the pack.
+
+lintai does not detect a change that alters module resolution without changing any file that the build read. Two examples:
+
+- You add `helper.ts` beside a `helper.js` that a rule imports.
+- You edit the `exports` map in the `package.json` of a package that a rule imports.
+
+Run `lintai build-rules` after such a change. It always rebuilds. A locked workflow is not affected, because it never rebuilds and checks the exact approved bytes.
+
 ## Rule execution and changing source
 
 A check runs packed JavaScript in Go and works without Node on PATH. Each executed rule gets a fresh VM. Its configuration parser, facts, program and message callbacks share that VM for the operation. Rules receive frozen JSON configuration and producer facts. The runtime denies access to the filesystem, network, process, random numbers and wall-clock time.
 
-Application source and live producer inputs change as developers work. Their observations determine which facts to collect or reuse. Rechecking edited application code can change findings under the same approved pack and policy. For a policy list that travels with a rule, import its JSON statically and rebuild the pack when the list changes.
+Application source and live producer inputs change as developers work. Their observations determine which facts to collect or reuse. Rechecking edited application code can change findings under the same approved pack and policy. For a policy list that travels with a rule, import its JSON statically. In unlocked mode, lintai rebuilds the pack when the list changes. In locked mode, run `lintai build-rules`, review the new pack and approve it with `lintai lock`.
 
 ## Protect the approval
 

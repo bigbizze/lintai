@@ -1,6 +1,6 @@
 {
 	"name": "@lintai/oxlint-plugin",
-	"version": "0.10.0",
+	"version": "0.11.0",
 	"type": "module",
 	"license": "MIT",
 	"repository": {
@@ -26,7 +26,7 @@
 	"main": "dist/index.js",
 	"types": "dist/index.d.ts",
 	"engines": {
-		"node": ">=26.13.1 <27"
+		"node": ">=22.0.0"
 	},
 	"scripts": {
 		"build": "tsc",
