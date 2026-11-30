@@ -111,10 +111,12 @@ func TestRuleCatalogIsolatesInvalidMetadata(t *testing.T) {
 	writeTestFile(t, workspace, "lintai-rules/throwing.ts", `
 export default { get id() { throw new Error("metadata getter failed"); } };
 `)
+	// A rule written without the SDK cannot take the ID of the host rule lintai/analysis.
+	writeTestFile(t, workspace, "lintai-rules/reserved.ts", `export default { id: "analysis", versionValue: 1, programValue: { __lintaiKind: "fragment", text: "Decl violation(Entity)." }, messageFn: () => "reserved", reportPredicates: ["violation"] };`)
 	writeTestFile(t, workspace, "lintai-rules/valid.ts", parallelRuleSource("fixture.valid", "Decl violation(Entity, Code). violation(Entity, Code) :- catalog.usable(Entity, Code).", "(row) => row.Code"))
 	options := parallelFixtureOptions(t, repoRoot, workspace)
 	list, err := ListRules(context.Background(), options.WorkspaceRoot)
-	if err != nil || len(list.Rules) != 1 || list.Rules[0].ID != "fixture.valid" || len(list.Errors) != 3 {
+	if err != nil || len(list.Rules) != 1 || list.Rules[0].ID != "fixture.valid" || len(list.Errors) != 4 {
 		t.Fatalf("invalid metadata was not isolated while listing: %+v %v", list, err)
 	}
 	messages := map[string]string{}
@@ -124,6 +126,7 @@ export default { get id() { throw new Error("metadata getter failed"); } };
 	for path, message := range map[string]string{
 		"lintai-rules/empty.ts":    "not a lintai rule",
 		"lintai-rules/missing.ts":  "missing program()",
+		"lintai-rules/reserved.ts": "reserved for the host rule lintai/analysis",
 		"lintai-rules/throwing.ts": "metadata getter failed",
 	} {
 		if !strings.Contains(messages[path], message) {
@@ -146,7 +149,21 @@ export default { get id() { throw new Error("metadata getter failed"); } };
 			t.Errorf("unexpected diagnostic: %+v", item)
 		}
 	}
-	if loadingErrors != 3 || findings != 3 {
-		t.Fatalf("expected three loading errors and three valid findings, got %+v", result.Diagnostics)
+	if loadingErrors != 4 || findings != 3 {
+		t.Fatalf("expected four loading errors and three valid findings, got %+v", result.Diagnostics)
+	}
+
+	// An entry with no usable ID, such as the reserved one, is not a rule of the
+	// pack. One with a usable ID that failed to load still is.
+	all, err := engine.RefreshAll(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRules := []RuleStatus{
+		{ID: "fixture.missing", Severity: diagnostics.SeverityError},
+		{ID: "fixture.valid", Severity: diagnostics.SeverityError},
+	}
+	if !reflect.DeepEqual(all.Rules, wantRules) {
+		t.Fatalf("rules = %+v, want %+v", all.Rules, wantRules)
 	}
 }

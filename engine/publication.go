@@ -23,14 +23,26 @@ type FileGroup struct {
 	Diagnostics  []diagnostics.Diagnostic
 }
 
+// RuleStatus is one rule of an analyzed pack and the severity the session's
+// policy gives it. Severity is error, warning or off.
+type RuleStatus struct {
+	ID       string
+	Severity diagnostics.Severity
+}
+
 // FilesResult contains document groups and workspace problems from one
 // completed publication. PhysicalRoot is the session's workspace directory.
+// Rules lists, sorted by ID, every pack entry that has a valid ID that no other
+// entry uses, whatever its severity and whether or not its evaluation
+// succeeded. It is empty when the pack was not analyzed, for example when a
+// rules lock rejects it.
 type FilesResult struct {
 	Files             []FileGroup
 	PhysicalRoot      string
 	WorkspaceProblems []diagnostics.Diagnostic
 	FactRevision      string
 	RulesLoaded       int
+	Rules             []RuleStatus
 	Warnings          []string
 }
 
@@ -192,6 +204,7 @@ func (p *publishedResult) project(files []string, all bool) FilesResult {
 	result := FilesResult{
 		Files: make([]FileGroup, 0, len(files)), PhysicalRoot: index.root,
 		FactRevision: p.result.FactRevision, RulesLoaded: p.result.RulesLoaded,
+		Rules:    slices.Clone(p.result.rules),
 		Warnings: slices.Clone(p.result.Warnings),
 	}
 	for _, file := range files {

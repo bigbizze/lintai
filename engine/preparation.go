@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/bigbizze/lintai/diagnostics"
@@ -42,6 +43,26 @@ func classifyRuleIDs(catalog *ruleCatalog) (map[string]struct{}, int) {
 		rule.disposition = ruleDuplicate
 	}
 	return known, loaded
+}
+
+// ruleStatuses lists the entries of the catalog that have a valid ID that no
+// other entry has, sorted by ID. An entry is listed even when it failed to load
+// or to evaluate.
+func ruleStatuses(catalog *ruleCatalog, options Config) []RuleStatus {
+	entries := make(map[string]int, len(catalog.rules))
+	for _, rule := range catalog.rules {
+		if id := rule.metadata.ID; id != "" && runtime.ValidateRuleID(id) == nil {
+			entries[id]++
+		}
+	}
+	statuses := make([]RuleStatus, 0, len(entries))
+	for id, count := range entries {
+		if count == 1 {
+			statuses = append(statuses, RuleStatus{ID: id, Severity: severityOf(options, id)})
+		}
+	}
+	slices.SortFunc(statuses, func(left, right RuleStatus) int { return strings.Compare(left.ID, right.ID) })
+	return statuses
 }
 
 func generateRulePrograms(catalog *ruleCatalog, options Config) {

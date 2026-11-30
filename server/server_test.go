@@ -7,11 +7,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
+	"github.com/bigbizze/lintai/backend/typescript"
 	"github.com/bigbizze/lintai/diagnostics"
 	"github.com/bigbizze/lintai/engine"
+	"github.com/bigbizze/lintai/internal/testpack"
 	"github.com/bigbizze/lintai/jsonrpc"
 )
 
@@ -106,17 +111,113 @@ func TestFramedOperations(t *testing.T) {
 			}
 		case 7:
 			var result DocumentResult
-			if err := json.Unmarshal(body, &result); err != nil || result.SourceDigest != "digest" || result.Findings == nil || !reflect.DeepEqual(result.Problems, problems) || bytes.Contains(body, []byte("physicalRoot")) {
+			if err := json.Unmarshal(body, &result); err != nil || result.SourceDigest != "digest" || result.Findings == nil || !reflect.DeepEqual(result.Problems, problems) || bytes.Contains(body, []byte("physicalRoot")) || bytes.Contains(body, []byte("rules")) {
 				t.Fatalf("document: %s", body)
 			}
 		case 8:
 			var result WorkspaceResult
-			if err := json.Unmarshal(body, &result); err != nil || len(result.Files) != 2 || result.Files[1].File != "b.ts" || result.PhysicalRoot != "/workspace" || !reflect.DeepEqual(result.Problems, problems) {
+			// The field is required, so an analysis without rules sends an empty array.
+			if err := json.Unmarshal(body, &result); err != nil || len(result.Files) != 2 || result.Files[1].File != "b.ts" || result.PhysicalRoot != "/workspace" || !reflect.DeepEqual(result.Problems, problems) || !bytes.Contains(body, []byte(`"rules":[]`)) {
 				t.Fatalf("workspace: %s", body)
 			}
 		}
 	}
 	if a.all != 1 || len(a.files) != 2 || a.closed != 1 || !reflect.DeepEqual(bound, []string{"/workspace"}) {
 		t.Fatalf("unexpected analyzer calls: %+v", a)
+	}
+}
+
+// A real analysis behind the framed protocol reports the rule outcomes that a
+// host has to tell apart: findings, none, off, a failure, and an allowance that
+// the run no longer needs.
+func TestServeReportsRulesAndKindsOfARealAnalysis(t *testing.T) {
+	repo, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace := t.TempDir()
+	write := func(name, contents string) {
+		t.Helper()
+		path := filepath.Join(workspace, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(contents), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rule := func(file, id, program, message string) {
+		t.Helper()
+		write("lintai-rules/"+file, "import { dl, rule } from \"@lintai/sdk\";\nexport default rule(\""+id+"\").version(1)\n\t.program(dl`"+program+"`)\n\t.report(\"v\").message("+message+");\n")
+	}
+	const async = "Decl v(Fn). v(Fn) :- ts.fn_async(Fn)."
+	write("src/a.ts", "export async function a() {}\n")
+	// The rule files are in the reverse of the ID order.
+	rule("a.ts", "arch.broken", "Decl v(M). v(M) :- ts.module(M).", `() => { throw new Error("message failed"); }`)
+	rule("b.ts", "arch.off", async, `() => "off"`)
+	rule("c.ts", "arch.quiet", `Decl v(M). v(M) :- ts.module(M), ts.module_path(M, "never.ts").`, `() => "quiet"`)
+	rule("d.ts", "arch.no-async", async, `() => "no async"`)
+	config := engine.Config{
+		WorkspaceRoot: testpack.Build(t, repo, workspace, "lintai-rules/*.ts"),
+		Rule:          map[string]engine.RulePolicy{"arch.off": {Severity: "off"}, "arch.quiet": {Severity: "warning"}},
+	}
+	session, err := engine.Open(config, typescript.New(typescript.Options{Files: typescript.FileScopeWalk}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+	// Allow the async function of a.ts, then fix it and add another one in b.ts.
+	if recorded, err := session.UpdateSuppressions(context.Background(), engine.SuppressionUpdate{Rules: []string{"arch.no-async"}}); err != nil || !recorded.SuppressionsWritten {
+		t.Fatalf("allowance was not recorded: %v %v", recorded.Warnings, err)
+	}
+	write("src/a.ts", "export function a() {}\n")
+	write("src/b.ts", "export async function b() {}\n")
+
+	var input, output bytes.Buffer
+	for i, request := range []struct {
+		method string
+		params any
+	}{
+		{"initialize", InitializeParams{ProtocolVersion: ProtocolVersion, WorkspaceRoot: config.WorkspaceRoot}},
+		{"diagnostics/workspace", map[string]any{}},
+	} {
+		payload, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": i + 1, "method": request.method, "params": request.params})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(&input, "Content-Length: %d\r\n\r\n%s", len(payload), payload)
+	}
+	factory := func(InitializeParams) (Analyzer, error) { return session, nil }
+	if err := NewWithFactory(factory).Serve(context.Background(), &input, &output); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(&output)
+	var bodies []string
+	for range 2 {
+		response, err := jsonrpc.ReadResponse(reader)
+		if err != nil || response.Error != nil {
+			t.Fatalf("response: %+v %v", response, err)
+		}
+		body, err := json.Marshal(response.Result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bodies = append(bodies, string(body))
+	}
+
+	if bodies[0] != `{"protocolVersion":7}` {
+		t.Fatalf("handshake: %s", bodies[0])
+	}
+	// The list is sorted by ID and has the quiet, the disabled and the failed rule.
+	const wantRules = `"rules":[{"id":"arch.broken","severity":"error"},{"id":"arch.no-async","severity":"error"},{"id":"arch.off","severity":"off"},{"id":"arch.quiet","severity":"warning"}]`
+	if !strings.Contains(bodies[1], wantRules) || !strings.Contains(bodies[1], "rule arch.broken could not run") {
+		t.Fatalf("rules or problems: %s", bodies[1])
+	}
+	// The violation in b.ts and the unused allowance for a.ts name the same rule,
+	// so the kind is what tells them apart.
+	for _, kind := range []string{"architecture_violation", "unused_suppression"} {
+		if !strings.Contains(bodies[1], `"kind":"`+kind+`"`) {
+			t.Errorf("no finding of kind %s: %s", kind, bodies[1])
+		}
 	}
 }
