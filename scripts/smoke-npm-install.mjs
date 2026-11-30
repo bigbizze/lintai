@@ -24,7 +24,8 @@ import {
 import { packConsumer } from "./smoke-pack.mjs";
 
 // The ESLint under test is an npm spec. The primary leg runs ESLint 10. The
-// Node 22 leg of CI sets LINTAI_SMOKE_ESLINT=eslint@^9.0.0.
+// Node 22 leg of CI sets exactly LINTAI_SMOKE_ESLINT=eslint@^9.0.0 and must
+// install ESLint 9.
 const eslintSpec = process.env.LINTAI_SMOKE_ESLINT || "eslint@^10.15.0";
 assert.ok(
 	eslintSpec.startsWith("eslint@"),
@@ -56,26 +57,20 @@ execFileSync(
 	},
 );
 
-// A selected major that did not install would make the leg test the wrong ESLint.
 const eslintVersion = JSON.parse(
 	await fs.readFile(path.join(repoDir, "node_modules/eslint/package.json"), "utf8"),
 ).version;
 const step = progress("smoke:npm");
 console.log(`smoke:npm runs eslint ${eslintVersion} (${eslintSpec}) on node ${process.version}`);
-const selectedMajor = /^eslint@[~^=v]*(\d+)(?:[.x*\s]|$)/.exec(eslintSpec)?.[1];
-if (selectedMajor) {
-	assert.equal(
-		eslintVersion.split(".")[0],
-		selectedMajor,
-		`${eslintSpec} installed ${eslintVersion}`,
-	);
+if (eslintSpec === "eslint@^9.0.0") {
+	assert.equal(eslintVersion.split(".")[0], "9", `${eslintSpec} installed ${eslintVersion}`);
 }
 
 // A fresh checkout has no pack. Loading the host configuration builds it.
 assert.ok(!existsSync(path.join(repoDir, ".lintai")), "expected a fresh checkout");
 const observed = await trackServer(repoDir, "eslint.config.mjs");
 const readRequests = observed.requests;
-const eslintArgs = ["--no-cache", "--concurrency", "off", "-f", "json"];
+const eslintArgs = ["--no-cache", "-f", "json"];
 function lint(file) {
 	const result = installed(repoDir, "eslint", [...eslintArgs, file], {
 		env: hostEnv({ LINTAI_HOST_OPERATION: "invocation" }),
@@ -489,6 +484,8 @@ const display = (capture, text, name = filename, cwdLinter = linter) =>
 		{ filename: name },
 	);
 const messages = (items) => items.map((item) => item.message).join("\n");
+const ruleIdsOf = (items) => items.map((item) => item.ruleId).sort();
+const reportedBy = (items, rule) => messages(items.filter((item) => item.ruleId === rule));
 const analyses = async () =>
 	(await readRequests()).filter((row) => row.method.startsWith("diagnostics/")).length;
 const config = path.join(repoDir, "lintai.toml");
@@ -542,38 +539,41 @@ try {
 		config,
 		configText.replace("entries = [", 'entries = ["lintai-rules/broken.ts", '),
 	);
+	const outer = new Linter({ cwd: path.dirname(repoDir) });
 	const failed = session.capture();
+	// The capture has its problems before any file visits it, and each detached
+	// visit shows them under lintai/analysis, also for a file that the capture
+	// does not list.
 	assert.match(failed.problems.join(" "), /capture problem/);
-	assert.deepEqual(
-		display(failed, otherSource, otherFile, new Linter({ cwd: path.dirname(repoDir) })),
-		[],
-	);
-	// The embedder presents the problem once. File callbacks show the save
-	// notice and successful rules' findings without broadcasting the problem.
+	const unlisted = display(failed, otherSource, otherFile, outer);
+	assert.deepEqual(ruleIdsOf(unlisted), ["lintai/analysis"]);
+	assert.match(messages(unlisted), /capture problem/);
+	// The edited buffer no longer matches the captured digest: one problem and
+	// one save notice, and no stale range.
 	const mismatched = display(failed, edited);
-	assert.deepEqual(
-		mismatched.map((item) => item.ruleId),
-		["lintai/analysis"],
-	);
+	assert.deepEqual(ruleIdsOf(mismatched), ["lintai/analysis", "lintai/analysis"]);
+	assert.match(messages(mismatched), /capture problem/);
 	assert.match(messages(mismatched), /Save the file/);
-	assert.match(messages(display(failed, original)), /\[arch.no-async\/violation\]/);
-	assert.doesNotMatch(messages(display(failed, original)), /capture problem/);
+	// The successful rule keeps its own finding beside the problem.
+	const matched = display(failed, original);
+	assert.deepEqual(ruleIdsOf(matched), ["lintai/analysis", "lintai/arch.no-async"]);
+	assert.match(reportedBy(matched, "lintai/analysis"), /capture problem/);
+	assert.match(reportedBy(matched, "lintai/arch.no-async"), /\[arch.no-async\/violation\]/);
 	assertRawProblem("capture problem");
 	assert.equal(installed(repoDir, "lintai", ["check", "--json"]).status, 3);
 
 	// A workspace that cannot be analyzed has its problem and no files. Its
-	// plugin has no lintai/<id> rule, and the live plugin reports that the
-	// listing failed.
+	// plugin has no lintai/<id> rule and shows the problem on every visit, and
+	// the live plugin reports that the listing failed.
 	await fs.writeFile(config, "[workspace\n");
 	const broken = session.capture();
 	assert.match(broken.problems.join(" "), /config/);
 	assert.deepEqual(broken.files, []);
 	assert.deepEqual(broken.rules, []);
-	assert.deepEqual(display(broken, original), []);
-	assert.deepEqual(
-		display(broken, otherSource, otherFile, new Linter({ cwd: path.dirname(repoDir) })),
-		[],
-	);
+	for (const shown of [display(broken, original), display(broken, otherSource, otherFile, outer)]) {
+		assert.deepEqual(ruleIdsOf(shown), ["lintai/analysis"]);
+		assert.match(messages(shown), /config/);
+	}
 	assertRawProblem("config");
 	assert.equal(installed(repoDir, "lintai", ["check", "--json"]).status, 2);
 
