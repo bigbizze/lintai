@@ -135,7 +135,7 @@ test("the listing runs once at creation, with the workspace root and the lock wh
 	);
 });
 
-test("the registry follows the listing: ID order, levels, off and failed rules, slash IDs", (t) => {
+test("the registry follows the listing: ID order, levels, off rules, slash IDs, no rule for an ID that only failed", (t) => {
 	const space = workspace(t, {
 		listing: {
 			rules: [
@@ -150,28 +150,31 @@ test("the registry follows the listing: ID order, levels, off and failed rules, 
 				{ path: "lintai-rules/two.ts", id: "arch.dup", message: "duplicate" },
 			],
 		},
+		// arch.dup failed to load at startup and has loaded since.
+		document: {
+			problems: [],
+			sourceDigest: "",
+			findings: [found({ ruleId: "arch.dup", message: "recovered" })],
+		},
 	});
 	const rules = live(t, space);
 	assert.deepEqual(Object.keys(rules.rules), [
 		"arch.a",
 		"arch.b",
 		"arch.c",
-		"arch.dup",
 		"arch/no-foo",
 		"analysis",
 	]);
-	// A rule that failed to load keeps its host rule, so a configuration naming it still loads.
 	assert.deepEqual(rules.levels, {
 		"lintai/analysis": "error",
 		"lintai/arch.a": "error",
 		"lintai/arch.b": "warn",
 		"lintai/arch.c": "off",
-		"lintai/arch.dup": "error",
 		"lintai/arch/no-foo": "error",
 	});
 	for (const name of ["a.js", "b.js"]) {
 		const reports = visit(rules, space.source(name));
-		assert.deepEqual(reports["arch.dup"], []);
+		assert.ok(reports.analysis.includes(`[arch.dup/violation] recovered${restartSuffix}`));
 		const failed = reports.analysis.filter((message) => /could not be loaded/.test(message));
 		assert.equal(failed.length, 3, "every rule file that did not load, on every file");
 		assert.match(
