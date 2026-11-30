@@ -43,16 +43,14 @@ const authoringCases: Record<keyof typeof authoringRules, AuthoringCases> = {
 	},
 	"no-top-level-node-imports": {
 		valid: [`import { rule } from "@lintai/sdk";`],
-		invalid: [
-			{
-				code: `import fs from "node:fs";`,
-				errors: [
-					{
-						message: 'Top-level Node built-in import "node:fs" is not allowed in pure rule modules',
-					},
-				],
-			},
-		],
+		// Node's builtinModules differs by version (node:test is only in Node 26's,
+		// _stream_readable only in Node 22's), so the rule must not depend on it.
+		invalid: ["node:fs", "fs", "node:test", "node:sqlite", "_stream_readable"].map((name) => ({
+			code: `import x from "${name}";`,
+			errors: [
+				{ message: `Top-level Node built-in import "${name}" is not allowed in pure rule modules` },
+			],
+		})),
 	},
 };
 

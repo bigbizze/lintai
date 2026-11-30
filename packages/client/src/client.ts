@@ -1,16 +1,25 @@
+import { spawnSync } from "node:child_process";
 import { constants, accessSync, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 
 import { FrameDecoder, encodeFrame } from "./frames.js";
 import { type ServeTransport, spawnNativeServe } from "./transport.js";
 
+/** The kind of a finding that a rule's violation produces. */
+export const architectureViolation = "architecture_violation";
+
 export type Finding = {
 	ruleId: string;
 	assertionId: string;
+	/** The diagnostic kind. Kinds this client does not know are passed through. */
+	kind: string;
 	severity: "error" | "warning";
 	message: string;
 	range?: [number, number, number, number];
 };
+
+export type RuleSeverity = "error" | "warning" | "off";
+export type RuleStatus = { id: string; severity: RuleSeverity };
 
 export type LintaiOptions = {
 	enabled?: boolean;
@@ -24,8 +33,16 @@ export type LintaiOptions = {
 };
 
 export type FileAnalysis = { file: string; sourceDigest: string; findings: Finding[] };
-/** Every document of one analysis. A file is relative to physicalRoot inside it. */
-export type WorkspaceAnalysis = { problems: string[]; physicalRoot: string; files: FileAnalysis[] };
+/**
+ * Every document of one analysis, and every rule of the analyzed pack. A file
+ * is relative to physicalRoot inside it.
+ */
+export type WorkspaceAnalysis = {
+	problems: string[];
+	physicalRoot: string;
+	rules: RuleStatus[];
+	files: FileAnalysis[];
+};
 /** One document of an analysis and its workspace problems. */
 export type DocumentAnalysis = {
 	problems: string[];
@@ -33,7 +50,7 @@ export type DocumentAnalysis = {
 	findings: Finding[];
 };
 
-export const protocolVersion = 6;
+export const protocolVersion = 7;
 type Response = {
 	jsonrpc: string;
 	id: number;
@@ -44,6 +61,20 @@ export type SpawnServe = (binary: string, args: string[], cwd: string) => ServeT
 
 /** A recoverable workspace analysis failure reported by the server. */
 export class AnalysisError extends Error {}
+
+/** One rule of the pack on disk, as `lintai rules --json` lists it. */
+export type ListedRule = { id: string; path: string; severity: RuleSeverity };
+/** A rule file that did not load. A duplicate or malformed rule carries its ID. */
+export type RuleListError = { path: string; id?: string; message: string };
+export type RuleListing = { rules: ListedRule[]; errors: RuleListError[] };
+
+/** `lintai rules --json` failed or returned something that is not a listing. */
+export class RuleListingError extends Error {}
+
+/** A locked project has no rule pack, and a locked project never builds one. */
+export class MissingRulePackError extends RuleListingError {}
+
+const rulePackPath = path.join(".lintai", "rules.json");
 
 export class LintAIClient {
 	private transport?: ServeTransport;
@@ -101,6 +132,50 @@ export class LintAIClient {
 	/** Analyzes the saved workspace once and returns the document at a physical path. */
 	getDocument(file: string): DocumentAnalysis {
 		return this.analyze("diagnostics/document", { file }, isDocument);
+	}
+
+	/**
+	 * Lists the rules of the pack with `lintai rules --json`, which starts no
+	 * server. Without a rules lock the command rebuilds a stale pack first. With
+	 * one it never builds, and it does not verify the lock.
+	 */
+	listRules(): RuleListing {
+		if (this.disposed) throw new Error("lintai client is disposed");
+		const { workspaceRoot, binary, rulesLock } = this.options;
+		const executable = binary ?? findBinary(workspaceRoot);
+		const args = ["rules", "--json", "--workspace-root", workspaceRoot];
+		if (rulesLock) args.push("--rules-lock", rulesLock);
+		const result = spawnSync(executable, args, {
+			cwd: workspaceRoot,
+			encoding: "utf8",
+			maxBuffer: 64 * 1024 * 1024,
+			timeout: 60_000,
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		const command = `lintai rules (${executable})`;
+		if (result.error) throw new RuleListingError(`${command} failed: ${result.error.message}`);
+		if (result.status !== 0) {
+			if (rulesLock && !existsSync(path.join(workspaceRoot, rulePackPath))) {
+				throw new MissingRulePackError(
+					`rulesLock is set, so lintai never builds the rule pack, and ${path.join(workspaceRoot, rulePackPath)} does not exist. Run lintai build-rules, then lintai lock`,
+				);
+			}
+			const stderr = result.stderr.trim();
+			throw new RuleListingError(
+				`${command} ${result.status === null ? `stopped on signal ${result.signal}` : `exited with status ${result.status}`}${stderr ? `: ${stderr}` : ""}`,
+			);
+		}
+		let listing: unknown;
+		try {
+			listing = JSON.parse(result.stdout);
+		} catch (error) {
+			throw new RuleListingError(
+				`${command} returned invalid JSON: ${error instanceof Error ? error.message : error}`,
+			);
+		}
+		const problem = listingProblem(listing);
+		if (problem) throw new RuleListingError(`${command} returned an invalid listing: ${problem}`);
+		return listing as RuleListing;
 	}
 
 	private analyze<T>(method: string, params: unknown, valid: (value: unknown) => value is T): T {
@@ -209,6 +284,7 @@ const isFinding = (value: unknown): value is Finding => {
 		typeof item === "object" &&
 		isString(item.ruleId) &&
 		isString(item.assertionId) &&
+		isString(item.kind) &&
 		(item.severity === "error" || item.severity === "warning") &&
 		isString(item.message) &&
 		(item.range === undefined ||
@@ -234,12 +310,27 @@ function isDocument(value: unknown): value is DocumentAnalysis {
 	);
 }
 
+const ruleSeverities: readonly unknown[] = ["error", "warning", "off"];
+const isRuleSeverity = (value: unknown): value is RuleSeverity => ruleSeverities.includes(value);
+const isRuleStatus = (value: unknown): value is RuleStatus => {
+	const item = value as RuleStatus;
+	return (
+		!!item &&
+		typeof item === "object" &&
+		isString(item.id) &&
+		item.id !== "" &&
+		isRuleSeverity(item.severity)
+	);
+};
+
 function isWorkspace(value: unknown): value is WorkspaceAnalysis {
 	const result = value as WorkspaceAnalysis;
 	return (
 		!!result &&
 		isProblems(result.problems) &&
 		isString(result.physicalRoot) &&
+		Array.isArray(result.rules) &&
+		result.rules.every(isRuleStatus) &&
 		Array.isArray(result.files) &&
 		result.files.every(
 			(group) =>
@@ -250,6 +341,28 @@ function isWorkspace(value: unknown): value is WorkspaceAnalysis {
 				isFindings(group.findings),
 		)
 	);
+}
+
+// The first reason a value is not the output of `lintai rules --json`, or
+// undefined when it is one.
+function listingProblem(value: unknown): string | undefined {
+	const listing = value as RuleListing;
+	if (!listing || typeof listing !== "object") return "it is not an object";
+	if (!Array.isArray(listing.rules)) return "rules is not an array";
+	for (const [index, item] of listing.rules.entries()) {
+		if (!item || typeof item !== "object" || !isString(item.id) || item.id === "")
+			return `rules[${index}] has no id`;
+		if (!isString(item.path)) return `rules[${index}] has no path`;
+		if (!isRuleSeverity(item.severity))
+			return `rules[${index}] has no severity of "error", "warning" or "off"`;
+	}
+	if (!Array.isArray(listing.errors)) return "errors is not an array";
+	for (const [index, item] of listing.errors.entries()) {
+		if (!item || typeof item !== "object" || !isString(item.path) || !isString(item.message))
+			return `errors[${index}] has no path and message`;
+		if (item.id !== undefined && !isString(item.id)) return `errors[${index}].id is not a string`;
+	}
+	return undefined;
 }
 
 export function findWorkspaceRoot(from: string): string {

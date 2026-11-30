@@ -19,7 +19,12 @@ import path from "node:path";
 import test from "node:test";
 import { LintAIClient, type LintaiOptions, findBinary, protocolVersion } from "./client.js";
 import { FrameDecoder, encodeFrame } from "./frames.js";
-import { createCapturedRules, createLintaiRules, createLintaiSession } from "./plugin.js";
+import {
+	type HostRules,
+	createCapturedRules,
+	createLintaiRules,
+	createLintaiSession,
+} from "./plugin.js";
 import { type Report, mismatchMessage } from "./reports.js";
 import { NativeServeTransport } from "./transport.js";
 
@@ -38,6 +43,7 @@ const group = (file: string) => ({ file, sourceDigest: "", findings: [] as unkno
 const workspace = (files: string[]) => ({
 	problems: [] as string[],
 	physicalRoot: process.cwd(),
+	rules: [] as unknown[],
 	files: files.map(group),
 });
 
@@ -91,7 +97,13 @@ test("a malformed analysis closes the connection and the next request can reconn
 });
 
 test("finding ranges must have ordered start and end coordinates", () => {
-	const finding = { ruleId: "rule", assertionId: "assertion", severity: "warning", message: "m" };
+	const finding = {
+		ruleId: "rule",
+		assertionId: "assertion",
+		kind: "architecture_violation",
+		severity: "warning",
+		message: "m",
+	};
 	const withRanges = (...ranges: number[][]) => ({
 		...workspace([]),
 		files: [{ ...group("a.ts"), findings: ranges.map((range) => ({ ...finding, range })) }],
@@ -102,6 +114,71 @@ test("finding ranges must have ordered start and end coordinates", () => {
 	]) {
 		reconnectAfterMalformed(withRanges(range), withRanges([1, 5, 1, 5], [1, 5, 2, 1]));
 	}
+});
+
+// What a client reads from a server that answers every analysis with `result`.
+function analyzed<T>(result: unknown, read: (client: LintAIClient) => T): T {
+	const client = new LintAIClient({ workspaceRoot: process.cwd() }, () => {
+		let current: { id: number; method: string };
+		const decoder = new FrameDecoder();
+		return {
+			write(bytes) {
+				[current] = decoder.push(bytes) as (typeof current)[];
+			},
+			read() {
+				const reply = current.method === "initialize" ? { protocolVersion } : result;
+				return encodeFrame({ jsonrpc: "2.0", id: current.id, result: reply });
+			},
+			close() {},
+			failure() {
+				return undefined;
+			},
+		};
+	});
+	try {
+		return read(client);
+	} finally {
+		client.dispose();
+	}
+}
+
+test("a finding needs a string kind, a workspace result needs rules, and unknown kinds pass through", () => {
+	const finding = { ruleId: "rule", assertionId: "assertion", severity: "warning", message: "m" };
+	const result = (kind: unknown, rules: unknown = []) => ({
+		...workspace([]),
+		rules,
+		files: [{ ...group("a.ts"), findings: [{ ...finding, kind }] }],
+	});
+	const malformed = [
+		...[undefined, 7, null, ["unused_suppression"]].map((kind) => result(kind)),
+		{ ...result("architecture_violation"), rules: undefined },
+		...[
+			null,
+			{},
+			["arch.a"],
+			[{ id: "arch.a" }],
+			[{ id: "arch.a", severity: "fatal" }],
+			[{ id: "", severity: "error" }],
+		].map((rules) => result("architecture_violation", rules)),
+	];
+	for (const bad of malformed) reconnectAfterMalformed(bad, result("architecture_violation"));
+
+	const rules = ["error", "warning", "off"].map((severity) => ({
+		id: `arch.${severity}`,
+		severity,
+	}));
+	const accepted = analyzed(result("from_a_later_release", rules), (client) =>
+		client.getWorkspace(),
+	);
+	assert.equal(accepted.files[0].findings[0].kind, "from_a_later_release");
+	assert.deepEqual(accepted.rules, rules);
+	const document = {
+		problems: [],
+		sourceDigest: "",
+		findings: [{ ...finding, kind: "rule_execution_error" }],
+	};
+	const read = analyzed(document, (client) => client.getDocument("/a.ts"));
+	assert.equal(read.findings[0].kind, "rule_execution_error");
 });
 
 test("a client binds once before connecting and keeps its workspace on reconnect", () => {
@@ -139,7 +216,15 @@ test("a client binds once before connecting and keeps its workspace on reconnect
 					result: {
 						problems: [],
 						sourceDigest: "",
-						findings: [{ ruleId: "r", assertionId: "a", severity: "error", message: cwd }],
+						findings: [
+							{
+								ruleId: "r",
+								assertionId: "a",
+								kind: "architecture_violation",
+								severity: "error",
+								message: cwd,
+							},
+						],
 					},
 				});
 			},
@@ -225,7 +310,7 @@ test("construction rejects unusable workspaces and an old handshake precedes ana
 		try {
 			assert.throws(
 				() => client.getWorkspace(),
-				/incompatible lintai serve protocol: expected 6, received 5/,
+				/incompatible lintai serve protocol: expected 7, received 5/,
 			);
 			assert.deepEqual(methods, ["initialize"]);
 		} finally {
@@ -236,9 +321,10 @@ test("construction rejects unusable workspaces and an old handshake precedes ana
 	}
 });
 
-// A fake lintai serve. `respond` is the body of (method, params) => reply,
-// evaluated in the child with node:fs as `fs`.
-function fakeServe(dir: string, respond: string) {
+// A fake lintai. `lintai rules --json` prints `listing`. `lintai serve` answers
+// with `respond`, the body of (method, params) => reply, evaluated in the
+// child with node:fs as `fs`.
+function fakeServe(dir: string, respond: string, listing: unknown = { rules: [], errors: [] }) {
 	const binary = path.join(dir, "fake-serve.mjs");
 	const log = path.join(dir, "requests.jsonl");
 	writeFileSync(
@@ -246,6 +332,10 @@ function fakeServe(dir: string, respond: string) {
 		`#!${process.execPath}
 import fs from "node:fs";
 import { FrameDecoder, encodeFrame } from ${JSON.stringify(new URL("./frames.js", import.meta.url).href)};
+if (process.argv[2] === "rules") {
+	process.stdout.write(${JSON.stringify(JSON.stringify(listing))});
+	process.exit(0);
+}
 const respond = (method, params) => { ${respond} };
 const decoder = new FrameDecoder();
 process.stdin.on("data", (chunk) => {
@@ -273,16 +363,18 @@ process.stdin.on("data", (chunk) => {
 // A document request gets one finding naming the requested path. A workspace
 // request gets FILES. A document outside the server's workspace has no finding.
 const echoFindings = `
-	if (method === "initialize") return { result: { protocolVersion: 6 } };
-	const finding = (message) => [{ ruleId: "r", assertionId: "a", severity: "error", message }];
+	if (method === "initialize") return { result: { protocolVersion: 7 } };
+	const finding = (message) => [{ ruleId: "r", assertionId: "a", kind: "architecture_violation", severity: "error", message }];
 	const physicalRoot = fs.realpathSync.native(process.cwd());
 	if (method === "diagnostics/document")
 		return { result: { problems: [], sourceDigest: "", findings: params.file.startsWith(physicalRoot + "/") ? finding(params.file) : [] } };
 	const files = FILES.map((file) => ({ file, sourceDigest: "", findings: finding(file) }));
-	return { result: { problems: [], physicalRoot, files } };
+	return { result: { problems: [], physicalRoot, rules: [{ id: "r", severity: "error" }], files } };
 `;
 
-function visit(rules: ReturnType<typeof createCapturedRules>, physicalFilename: string, text = "") {
+const ruleR = { rules: [{ id: "r", path: "lintai-rules/r.ts", severity: "error" }], errors: [] };
+
+function visit(rules: HostRules, physicalFilename: string, text = "") {
 	const messages: string[] = [];
 	const context = {
 		physicalFilename,
@@ -290,7 +382,7 @@ function visit(rules: ReturnType<typeof createCapturedRules>, physicalFilename: 
 		report: (report: Report) => messages.push(report.message),
 	};
 	// Hosts create every listener before they enter Program.
-	const listeners = [rules.rules.error.create(context), rules.rules.warning.create(context)];
+	const listeners = Object.values(rules.rules).map((rule) => rule.create(context));
 	for (const listener of listeners) listener.Program();
 	return messages;
 }
@@ -303,12 +395,12 @@ test("captures own workspace problems and later captures recover", () => {
 		root,
 		`
 		const failed = (message) => ({ error: { code: -32010, message } });
-		if (method === "initialize") return { result: { protocolVersion: 6 } };
+		if (method === "initialize") return { result: { protocolVersion: 7 } };
 		const refreshes = fs.readdirSync(".").filter((name) => name.startsWith("refresh")).length;
 		fs.writeFileSync("refresh" + refreshes, "");
 		if (refreshes === 0) return failed("invalid TOML");
-		if (refreshes === 1) return { result: { problems: ["rule threw"], physicalRoot: process.cwd(), files: [] } };
-		return { result: { problems: [], physicalRoot: process.cwd(), files: [] } };
+		if (refreshes === 1) return { result: { problems: ["rule threw"], physicalRoot: process.cwd(), rules: [], files: [] } };
+		return { result: { problems: [], physicalRoot: process.cwd(), rules: [], files: [] } };
 	`,
 	);
 	const session = createLintaiSession({ binary: serve.binary, workspaceRoot: root });
@@ -316,13 +408,14 @@ test("captures own workspace problems and later captures recover", () => {
 		const first = session.capture();
 		assert.deepEqual(first.files, []);
 		assert.match(first.problems[0], /Could not analyze the workspace: invalid TOML/);
-		assert.deepEqual(visit(createCapturedRules(first), serve.binary), []);
-		assert.deepEqual(visit(createCapturedRules(first), path.join(other, "b.js")), []);
+		// A captured plugin shows the capture's problems on every visit, inside the workspace or not.
+		assert.deepEqual(visit(createCapturedRules(first), serve.binary), first.problems);
+		assert.deepEqual(visit(createCapturedRules(first), path.join(other, "b.js")), first.problems);
 
 		const second = session.capture();
 		assert.match(second.problems[0], /rule threw/);
-		assert.deepEqual(visit(createCapturedRules(second), serve.binary), []);
-		assert.deepEqual(visit(createCapturedRules(second), path.join(other, "b.js")), []);
+		assert.deepEqual(visit(createCapturedRules(second), serve.binary), second.problems);
+		assert.deepEqual(visit(createCapturedRules(second), path.join(other, "b.js")), second.problems);
 
 		assert.deepEqual(session.capture().problems, []);
 		assert.deepEqual(
@@ -346,12 +439,13 @@ test("raw live and invocation visits display both kinds of workspace problem", (
 	const serve = fakeServe(
 		root,
 		`
-		if (method === "initialize") return { result: { protocolVersion: 6 } };
+		if (method === "initialize") return { result: { protocolVersion: 7 } };
 		if (!fs.existsSync("valid")) return { error: { code: -32010, message: "invalid TOML" } };
-		const finding = { ruleId: "r", assertionId: "a", severity: "error", message: "valid finding" };
+		const finding = { ruleId: "r", assertionId: "a", kind: "architecture_violation", severity: "error", message: "valid finding" };
 		if (method === "diagnostics/document") return { result: { problems: ["rule threw"], sourceDigest: "", findings: [finding] } };
-		return { result: { problems: ["rule threw"], physicalRoot: process.cwd(), files: [{ file: "a.js", sourceDigest: "", findings: [finding] }] } };
+		return { result: { problems: ["rule threw"], physicalRoot: process.cwd(), rules: [{ id: "r", severity: "error" }], files: [{ file: "a.js", sourceDigest: "", findings: [finding] }] } };
 	`,
+		ruleR,
 	);
 	try {
 		for (const operation of ["live", "invocation"] as const) {
@@ -441,9 +535,9 @@ test("a capture projects analyzed external documents without rereading contents"
 	const serve = fakeServe(
 		root,
 		`
-		if (method === "initialize") return { result: { protocolVersion: 6 } };
-		const findings = [{ ruleId: "r", assertionId: "a", severity: "error", message: "m", range: [1, 1, 1, 2] }];
-		return { result: { problems: [], physicalRoot: ${JSON.stringify(root)}, files: [
+		if (method === "initialize") return { result: { protocolVersion: 7 } };
+		const findings = [{ ruleId: "r", assertionId: "a", kind: "architecture_violation", severity: "error", message: "m", range: [1, 1, 1, 2] }];
+		return { result: { problems: [], physicalRoot: ${JSON.stringify(root)}, rules: [{ id: "r", severity: "error" }], files: [
 			{ file: "src/a.js", sourceDigest: ${JSON.stringify(digest)}, findings },
 			{ file: ${JSON.stringify(external)}, sourceDigest: ${JSON.stringify(digest)}, findings },
 		] } };
@@ -486,7 +580,11 @@ test("a moved workspace link does not show another document's findings", () => {
 		writeFileSync(path.join(root, name, "src", "a.js"), "");
 	}
 	symlinkSync(path.join(root, "a"), current, "dir");
-	const serve = fakeServe(path.join(root, "a"), echoFindings.replace("FILES", '["src/a.js"]'));
+	const serve = fakeServe(
+		path.join(root, "a"),
+		echoFindings.replace("FILES", '["src/a.js"]'),
+		ruleR,
+	);
 	const live = createLintaiRules({ workspaceRoot: current, binary: serve.binary });
 	const session = createLintaiSession({ workspaceRoot: current, binary: serve.binary });
 	const file = path.join(current, "src", "a.js");

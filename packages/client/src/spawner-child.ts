@@ -63,8 +63,11 @@ function handle(message: HostMessage): void {
 		case "end":
 			children.get(message.id)?.stdin?.end();
 			return;
-		case "kill":
-			children.get(message.id)?.kill();
+		case "kill": {
+			// A process that did not start has no pid; see NativeServeTransport.close.
+			const child = children.get(message.id);
+			if (child?.pid !== undefined) child.kill();
 			return;
+		}
 	}
 }
