@@ -1,4 +1,4 @@
-// eslint-disable-next-line lintai/arch.no-async -- stub
+// eslint-disable-next-line lintai/arch.no-async
 export async function allowed() {
 	return 1;
 }
