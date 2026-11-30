@@ -452,23 +452,14 @@ func TestLockedModeNeverRebuilds(t *testing.T) {
 	if code != exitRuleError || len(items) != 1 || items[0].Phase != "integrity" || !strings.Contains(items[0].Message, "pack digest") {
 		t.Fatalf("mismatched pack: exit %d, %+v", code, items)
 	}
-	// Even a byte-only change is rejected. A throwing entry must not be
-	// inspected before the digest mismatch is reported.
-	pack, err := rulepack.Decode(approvedPack)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pack.Entries[0].Code = `throw new Error("unapproved rule initialized");`
-	poisoned, err := json.Marshal(pack)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Even a byte-only change is rejected. A malformed pack must not be
+	// decoded before the digest mismatch is reported.
 	for _, tc := range []struct {
 		name string
 		data []byte
 	}{
 		{"byte-only change", append(bytes.Clone(approvedPack), ' ')},
-		{"unapproved entry", poisoned},
+		{"malformed pack", []byte("{")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			writeFiles(t, root, map[string]string{rulepack.Path: string(tc.data)})

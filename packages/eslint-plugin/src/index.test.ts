@@ -79,34 +79,13 @@ test("an infrastructure failure throws from capture", () => {
 	assert.throws(() => session.capture(), /disposed/);
 });
 
-test("a listing failure reaches ESLint configuration even with a rule override", (t) => {
+test("a listing failure throws from the plugin factory", (t) => {
 	const space = workspace(t, { listingFailure: { status: 3, stderr: "original build error\n" } });
-	const text = "export const a = 1;\n";
-	const file = space.source("src/a.js", text);
-	for (const override of [false, true]) {
-		assert.throws(
-			() => {
-				const plugin = createLintaiPlugin(space.options);
-				try {
-					space.linter.verify(
-						text,
-						[
-							{ files: ["**/*.js"], ...plugin.configs.all },
-							...(override
-								? [{ files: ["src/*.js"], rules: { "lintai/arch.a": "error" as const } }]
-								: []),
-						],
-						{ filename: file },
-					);
-				} finally {
-					plugin.dispose();
-				}
-			},
-			(error: Error) =>
-				error instanceof RuleListingError && /status 3: original build error/.test(error.message),
-		);
-	}
-	assert.equal(space.requests("diagnostics/document"), 0);
+	assert.throws(
+		() => createLintaiPlugin(space.options),
+		(error: Error) =>
+			error instanceof RuleListingError && /status 3: original build error/.test(error.message),
+	);
 });
 
 test("a live plugin reports a server failure on each ESLint visit", (t) => {

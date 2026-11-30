@@ -485,8 +485,6 @@ test("a live plugin, which is the default, warns once on stderr in a bulk run un
 	});
 	const files = Array.from({ length: 26 }, (_, i) => space.source(`f${i}.js`));
 	isolateHints(t);
-	const clock = mock.method(Date, "now", () => 0);
-	t.after(() => clock.mock.restore());
 	const write = mock.method(process.stderr, "write", () => true);
 	t.after(() => write.mock.restore());
 	const hints = () =>
@@ -500,7 +498,13 @@ test("a live plugin, which is the default, warns once on stderr in a bulk run un
 		if (silence) process.env.LINTAI_SILENCE_HINTS = silence;
 		else Reflect.deleteProperty(process.env, "LINTAI_SILENCE_HINTS");
 		const before = hints();
-		const rules = live(t, space, { operation });
+		const clock = mock.method(Date, "now", () => 0);
+		let rules: HostRules;
+		try {
+			rules = live(t, space, { operation });
+		} finally {
+			clock.mock.restore();
+		}
 		for (const file of [...files, ...files]) visit(rules, file);
 		assert.equal(hints() - before, expected, `${operation ?? "unset"} ${silence ?? ""}`);
 	}
