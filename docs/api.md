@@ -974,18 +974,3 @@ Fields:
 Diagnostic caveat:
 
 - rule failures surface as `rule_execution_error` diagnostics instead of stopping the whole run
-
-## Migrating from 0.10.0
-
-These changes can require an edit in your project. The [changelog](../CHANGELOG.md) lists every change in 0.11.0. The pack format, the rule ABI, the lock format, the `lintai.toml` schema, the `ts.` vocabulary and the prelude did not change.
-
-1. **Host rule names.** `lintai/error` and `lintai/warning` no longer exist, and a configuration that names them fails with an unknown-rule error. Use `lintai.configs.all`, or name the `lintai/<id>` rules and keep `"lintai/analysis": "error"`. Replace each inline disable of `lintai/error` or `lintai/warning` with a disable of the specific `lintai/<id>` rule. In an Oxlint configuration, replace `rules: { "lintai/error": "error", "lintai/warning": "warn" }` with `rules: lintai.configs.all.rules`, as shown in the [Oxlint plugin reference](#oxlint-plugin-reference-and-caveats).
-2. **Serve protocol 7.** A client that talks to `lintai serve` directly sends `protocolVersion: 7` and reads the required `kind` field of each finding. `@lintai/client` and the plugins already do this.
-3. **Automatic rebuild.** In unlocked mode, you no longer need `lintai build-rules` after an edit. Add `.lintai/rules.inputs.json` to `.gitignore`. Locked workflows are unchanged: CI still runs `lintai build-rules && lintai check --rules-lock lintai-rules.lock.json`.
-4. **`lintai rules --json`.** Each rule has a new `severity` field.
-5. **Workspace result and captures.** The `diagnostics/workspace` result has a required `rules` array, and `LintaiCapture` has a `rules` property. Code that builds either one by hand must add it.
-6. **Captured plugin problems.** `createCapturedLintaiPlugin(capture)` now reports each entry of `capture.problems` through `lintai/analysis` on every visit. 0.10.0 reported none on a visit. `capture.problems` still holds the same list, also when no file is visited. If your tool shows `capture.problems` and the lint results of the files, each problem now appears in both. Show `capture.problems` once for the operation, and do not count the repeats in the file results as new problems. See [Programmatic captures](#programmatic-captures).
-7. **Reserved rule ID.** A rule can no longer have the ID `analysis`. Rename the rule.
-8. **`lintai check --config <file>`.** In unlocked mode, `check` compiles the file's `[rules].entries` for that operation without changing the published pack. In 0.10.0 it used the pack that was on disk.
-9. **Reason text.** This applies only to a rule that you port to the [fail-closed helpers](#fail-closed-helpers). Two reasons say "declaration" where a hand-written rule may have said something else, for example "owner". Update any code that matches those strings.
-10. **Node and ESLint ranges.** Node 22 and ESLint 9 are supported again, beside Node 26 and ESLint 10. 0.10.0 required Node 26 and ESLint 10. The requirement of your linter still applies. See [Install and Caveats](install.md#requirements-and-caveats).

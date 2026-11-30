@@ -194,7 +194,3 @@ In unlocked mode, lintai rebuilds the pack on the next request. Lint the source 
 - A new rule ID, or a severity that you changed in `lintai.toml`, reaches the plugin when the linter restarts. Until then lintai reports a violation of a new rule through `lintai/analysis`, with the text "restart the linter to configure this rule separately".
 - A change that alters module resolution without changing a file that the build read is not detected. An example is a new `helper.ts` beside an imported `helper.js`. Run `pnpm exec lintai build-rules`.
 - In locked mode, run `lintai build-rules` and approve the replacement pack with `lintai lock` after review.
-
-### The host reports an unknown rule such as `lintai/error`
-
-A configuration for 0.10.0 names `lintai/error` or `lintai/warning`. These rules no longer exist. Use `lintai.configs.all`, or name the `lintai/<id>` rules and keep `"lintai/analysis": "error"`. See [Migrating from 0.10.0](api.md#migrating-from-0100).
