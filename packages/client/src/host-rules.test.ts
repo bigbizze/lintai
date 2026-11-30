@@ -309,15 +309,22 @@ test("with a rules lock and no pack on disk, creating the rules explains how to 
 	assert.throws(() => createLintaiRules({ ...space.options, ...locked }), /rule pack is missing/);
 });
 
-test("a locked pack mismatch is reported through analysis", (t) => {
+test("a locked pack mismatch throws during rule creation without requesting diagnostics", (t) => {
 	const space = workspace(t, {
 		listingFailure: { status: 3, stderr: "rule pack digest changed; review and run lintai lock\n" },
 	});
 	mkdirSync(path.join(space.root, ".lintai"));
 	writeFileSync(path.join(space.root, ".lintai", "rules.json"), "{}");
-	const rules = live(t, space, { rulesLock: "approved.lock" });
-	assert.deepEqual(Object.keys(rules.rules), ["analysis"]);
-	assert.match(visit(rules, space.source("a.js")).analysis.join(), /rule pack digest changed/);
+	for (const operation of [undefined, "live", "invocation"] as const) {
+		assert.throws(
+			() => createLintaiRules({ ...space.options, rulesLock: "approved.lock", operation }),
+			/status 3: rule pack digest changed; review and run lintai lock/,
+		);
+	}
+	assert.equal(space.count("rules"), 3);
+	assert.equal(space.count("serve"), 0);
+	assert.equal(space.count("diagnostics/document"), 0);
+	assert.equal(space.count("diagnostics/workspace"), 0);
 });
 
 test("routing: lintai/<id> shows its violations and analysis shows everything else", (t) => {
