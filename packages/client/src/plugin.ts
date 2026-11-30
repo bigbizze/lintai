@@ -263,21 +263,16 @@ function registryOf(
 	return { rules: [...rules.values()].sort(byId), collisions, problems: messages };
 }
 
-// A rule that failed to load keeps its host rule, so that a configuration
-// naming it still loads. lintai/analysis reports the failure.
+// Only listing.rules gets host rules. An ID that appears only in listing.errors
+// has no listed severity, so it gets none. If that rule loads later, its
+// findings are orphans. lintai/analysis reports every listing error.
 function registryOfListing(listing: RuleListing, reserved: ReadonlySet<string>): Registry {
-	const loaded = new Set(listing.rules.map((item) => item.id));
-	const failed = listing.errors.flatMap((item) =>
-		item.id && !loaded.has(item.id)
-			? [{ id: item.id, severity: "error" as const, path: item.path }]
-			: [],
-	);
 	const messages = listing.errors.map((item) =>
 		item.path
 			? `[lintai] rule file ${item.path} could not be loaded: ${item.message}`
 			: `[lintai] ${item.message}`,
 	);
-	return registryOf([...listing.rules, ...failed], messages, reserved);
+	return registryOf(listing.rules, messages, reserved);
 }
 
 // The rules of one file visit share one resolved result, so a visit makes one
