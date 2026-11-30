@@ -416,20 +416,30 @@ func TestLockedModeNeverRebuilds(t *testing.T) {
 	}
 }
 
-// The lock must not approve a pack that no longer matches its rules.
+// The lock must not approve a pack that no longer matches its rules or the
+// entries that it was built for.
 func TestLockRefusesAStalePack(t *testing.T) {
 	root := rebuildWorkspace(t)
 	if code, _, stderr := execute(t, "build-rules", "--workspace-root", root); code != exitClean {
 		t.Fatalf("build-rules: %s", stderr)
 	}
+	refused := func(reason string) {
+		t.Helper()
+		code, _, stderr := execute(t, "lock", "--workspace-root", root)
+		if code != exitUsage || !strings.Contains(stderr, "lintai build-rules") || !strings.Contains(stderr, reason) {
+			t.Fatalf("exit %d: %s", code, stderr)
+		}
+		if _, err := os.Stat(filepath.Join(root, engine.DefaultRulesLockFile)); err == nil {
+			t.Fatal("a stale pack was approved")
+		}
+	}
+	// A configuration without [rules].entries does not hide the inputs record.
+	config := read(t, root, "lintai.toml")
+	writeFiles(t, root, map[string]string{"lintai.toml": "[rules]\n"})
+	refused("[rules].entries")
+	writeFiles(t, root, map[string]string{"lintai.toml": string(config)})
 	writeFiles(t, root, map[string]string{"lintai-rules/rule.ts": ruleSource("sample", ":edited")})
-	code, _, stderr := execute(t, "lock", "--workspace-root", root)
-	if code != exitUsage || !strings.Contains(stderr, "lintai build-rules") || !strings.Contains(stderr, "lintai-rules/rule.ts") {
-		t.Fatalf("exit %d: %s", code, stderr)
-	}
-	if _, err := os.Stat(filepath.Join(root, engine.DefaultRulesLockFile)); err == nil {
-		t.Fatal("a stale pack was approved")
-	}
+	refused("lintai-rules/rule.ts")
 	// Without an inputs record there is nothing to judge by: the pack on disk is
 	// approved, as before.
 	if err := os.Remove(filepath.Join(root, rulepack.InputsPath)); err != nil {

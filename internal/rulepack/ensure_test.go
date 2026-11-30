@@ -355,14 +355,16 @@ func TestStaleJudgesOnlyByAnExistingInputsRecord(t *testing.T) {
 	if err != nil || !strings.Contains(reason, "lintai-rules/data.json") {
 		t.Fatalf("edited input: %q %v", reason, err)
 	}
-	if reason, err := Stale(t.Context(), root, nil); err != nil || reason != "" {
+	if reason, err := Stale(t.Context(), root, nil); err != nil || !strings.Contains(reason, "[rules].entries") {
 		t.Fatalf("no configured entries: %q %v", reason, err)
 	}
 	if err := os.Remove(filepath.Join(root, InputsPath)); err != nil {
 		t.Fatal(err)
 	}
-	if reason, err := Stale(t.Context(), root, entries); err != nil || reason != "" {
-		t.Fatalf("no inputs record: %q %v", reason, err)
+	for _, configured := range [][]string{entries, nil} {
+		if reason, err := Stale(t.Context(), root, configured); err != nil || reason != "" {
+			t.Fatalf("no inputs record, entries %v: %q %v", configured, reason, err)
+		}
 	}
 }
 
