@@ -15,6 +15,9 @@ import (
 	"github.com/bigbizze/lintai/backend/typescript"
 	"github.com/bigbizze/lintai/diagnostics"
 	"github.com/bigbizze/lintai/engine"
+	"github.com/bigbizze/lintai/internal/rulepack"
+	"github.com/bigbizze/lintai/server"
+	"github.com/bigbizze/lintai/suppressions"
 )
 
 func writeFiles(t *testing.T, root string, files map[string]string) {
@@ -91,6 +94,135 @@ export default {id:"portable", versionValue:1, reportPredicates:["v"],
 	check(exitClean, "", "new")
 	writeFiles(t, root, map[string]string{"lintai.toml": "[rule.portable]\nseverity='off'\n"})
 	check(exitRuleError, "integrity", "policy changed")
+}
+
+func TestLockedListingVerifiesSelectedPackBeforeInspection(t *testing.T) {
+	root := rebuildWorkspace(t)
+	lockName := "approvals/reviewed.lock.json"
+	for _, args := range [][]string{
+		{"build-rules", "--workspace-root", root},
+		{"lock", "--workspace-root", root, "--lock-file", lockName},
+	} {
+		if code, _, stderr := execute(t, args...); code != exitClean {
+			t.Fatalf("%v: exit %d: %s", args, code, stderr)
+		}
+	}
+	packBytes := read(t, root, rulepack.Path)
+	approvedBytes := read(t, root, lockName)
+	approved, err := engine.ReadRulesLock(filepath.Join(root, lockName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := func(path string) (int, string, string) {
+		t.Helper()
+		return execute(t, "rules", "--workspace-root", root, "--rules-lock", path, "--json")
+	}
+	assertListed := func(path, severity string) {
+		t.Helper()
+		code, stdout, stderr := list(path)
+		var result ruleListing
+		if err := json.Unmarshal([]byte(stdout), &result); code != exitClean || err != nil || len(result.Rules) != 1 || result.Rules[0].ID != "sample" || result.Rules[0].Severity != severity || len(result.Errors) != 0 {
+			t.Fatalf("listing with %s: exit %d, stdout %q, stderr %q, decode %v", path, code, stdout, stderr, err)
+		}
+	}
+	assertRejected := func(path, message string) {
+		t.Helper()
+		code, stdout, stderr := list(path)
+		if code != exitRuleError || stdout != "" || !strings.Contains(stderr, message) {
+			t.Fatalf("listing with %s: exit %d, stdout %q, stderr %q; want %q", path, code, stdout, stderr, message)
+		}
+	}
+
+	// Only the selected lock matters, and both relative and absolute paths work.
+	writeFiles(t, root, map[string]string{engine.DefaultRulesLockFile: "invalid default lock"})
+	assertListed(lockName, "error")
+	assertListed(filepath.Join(root, lockName), "error")
+
+	var pack rulepack.Pack
+	if err := json.Unmarshal(packBytes, &pack); err != nil {
+		t.Fatal(err)
+	}
+	pack.Entries[0].Code = `throw new Error("unapproved rule initialized");`
+	poisoned, err := json.Marshal(pack)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"initialization throws", poisoned},
+		{"invalid pack", []byte("not a pack")},
+		{"only bytes changed", append(bytes.Clone(packBytes), ' ')},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeFiles(t, root, map[string]string{rulepack.Path: string(tc.data)})
+			code, stdout, stderr := list(lockName)
+			if code != exitRuleError || stdout != "" || !strings.Contains(stderr, "rule pack digest changed") || !strings.Contains(stderr, approved.PackDigest) || !strings.Contains(stderr, lockName) || strings.Contains(stderr, "unapproved rule initialized") {
+				t.Fatalf("mismatch: exit %d, stdout %q, stderr %q", code, stdout, stderr)
+			}
+		})
+	}
+	writeFiles(t, root, map[string]string{
+		rulepack.Path:               string(packBytes),
+		engine.DefaultRulesLockFile: string(approvedBytes),
+	})
+	wrongDigest := "sha256:" + strings.Repeat("0", 64)
+	if approved.PackDigest == wrongDigest {
+		t.Fatal("fixture unexpectedly has the zero digest")
+	}
+	wrongLock := strings.Replace(string(approvedBytes), approved.PackDigest, wrongDigest, 1)
+	writeFiles(t, root, map[string]string{"approvals/other.lock.json": wrongLock, "approvals/invalid.lock.json": "invalid"})
+	assertRejected("approvals/other.lock.json", "rule pack digest changed")
+	assertRejected("approvals/invalid.lock.json", "rules lock")
+	assertRejected("approvals/missing.lock.json", "does not exist")
+
+	// Listing checks the pack identity; analysis additionally rejects changes to
+	// the effective policy and to the approved suppression ceiling.
+	session, err := bindServeSession(server.InitializeParams{WorkspaceRoot: root, RuleWorkers: 1, RulesLock: lockName})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	if result, err := session.RefreshAll(context.Background()); err != nil || len(result.Rules) != 1 || len(result.WorkspaceProblems) != 0 {
+		t.Fatalf("approved serve: %+v, %v", result, err)
+	}
+	assertServeRejected := func(message string) {
+		t.Helper()
+		result, err := session.RefreshAll(context.Background())
+		if err != nil || len(result.Rules) != 0 || len(result.WorkspaceProblems) != 1 || result.WorkspaceProblems[0].Phase != "integrity" || !strings.Contains(result.WorkspaceProblems[0].Message, message) {
+			t.Fatalf("serve after change: %+v, %v; want %q", result, err, message)
+		}
+	}
+	config := read(t, root, "lintai.toml")
+	writeFiles(t, root, map[string]string{"lintai.toml": string(config) + "\n[rule.sample]\nseverity = 'off'\n"})
+	assertListed(lockName, "off")
+	check := []string{"check", "--workspace-root", root, "--rules-lock", lockName, "--json"}
+	if code, items := runCode(t, check); code != exitRuleError || len(items) != 1 || items[0].Phase != "integrity" || !strings.Contains(items[0].Message, "policy changed") {
+		t.Fatalf("changed policy: exit %d, %+v", code, items)
+	}
+	assertServeRejected("policy changed")
+	writeFiles(t, root, map[string]string{"lintai.toml": string(config)})
+	allowances, err := suppressions.Encode(suppressions.File{{
+		File: "src/a.ts", Rule: "sample", Assertion: suppressions.Assertion{Name: "v", Arity: 1},
+		Groups: []suppressions.Group{{Namespace: "ts", Count: 1, Description: "existing", Reasons: []suppressions.Reason{}}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFiles(t, root, map[string]string{suppressions.DefaultFile: string(allowances)})
+	assertListed(lockName, "error")
+	if code, items := runCode(t, check); code != exitRuleError || len(items) != 1 || items[0].Phase != "integrity" || !strings.Contains(items[0].Message, "review and run lintai lock") {
+		t.Fatalf("broadened suppression: exit %d, %+v", code, items)
+	}
+	assertServeRejected("review and run lintai lock")
+	if err := os.Remove(filepath.Join(root, rulepack.Path)); err != nil {
+		t.Fatal(err)
+	}
+	assertRejected(lockName, "run lintai build-rules")
+	if _, err := os.Stat(filepath.Join(root, rulepack.Path)); !os.IsNotExist(err) {
+		t.Fatalf("locked listing rebuilt the missing pack: %v", err)
+	}
 }
 
 // A CLI approval made with absolute project paths can be carried to a different

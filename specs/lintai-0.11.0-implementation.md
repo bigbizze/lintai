@@ -251,13 +251,13 @@ Changes to `lintai rules`:
 - It loads the workspace configuration the way `check` and `serve` do: `workspace.ResolveConfigPath(physical, cwd, "")` and `LoadWorkspaceConfig` with the returned `optional` flag, which is true for the default path. A missing `lintai.toml` is not an error. Do not copy `runBuildRules`, which requires the file.
 - It adds `"severity": "error" | "warning" | "off"` to each rule in the JSON output: the value of `[rule."<id>"].severity`, default `error`, also when there is no `lintai.toml`. `engine.ListRules` stays free of policy; add the field in the command.
 - Without `--rules-lock` it uses the automatic rebuild of section 7 before listing.
-- With `--rules-lock` it never rebuilds and lists the pack on disk. It does not verify the lock; verification happens in `check` and `serve` and surfaces through `lintai/analysis`.
+- With `--rules-lock` it never rebuilds. It reads the selected lock and compares its pack digest with the exact bytes read for listing before inspecting any entry. A missing, invalid or mismatched lock fails the listing. `check` and `serve` enforce the full lock, including policy and suppression allowances, before analysis.
 
 Plugin behaviour:
 
 - `configs.all` sets `lintai/analysis` to `"error"` and each `lintai/<id>` to `"error"`, `"warn"` or `"off"` according to the listed severity. Rules set to `off` are still registered, so a configuration that names them does not fail.
 - Fresh checkout, unlocked: the listing builds the pack, so every `lintai/<id>` exists when the configuration is evaluated.
-- Locked with no pack on disk: `createLintaiPlugin` throws an error that says to run `lintai build-rules`. A configuration that names `lintai/<id>` would otherwise fail with the host's unknown-rule error, which says nothing useful.
+- Locked with no pack on disk: `createLintaiPlugin` throws an error that says to run `lintai build-rules`, then retry with the existing lock. A configuration that names `lintai/<id>` would otherwise fail with the host's unknown-rule error, which says nothing useful.
 - Any other failure of the listing command: register only `lintai/analysis` and the authoring rules, and report the failure as a problem on every file.
 - `enabled: false`: the plugin does not run the binary and registers only `lintai/analysis` (inert) and the authoring rules. Document that a configuration naming `lintai/<id>` must be applied only when the plugin is enabled.
 - The listing is read once. A severity changed in `lintai.toml` reaches `configs.all` after the linter restarts. `serve` itself re-reads `lintai.toml` on each request, so a rule set to `off` stops being evaluated immediately.
@@ -375,7 +375,7 @@ Known limit, to document in `docs/trust.md`: a change that alters module resolut
 
 ### 7.5 Locked mode and `lintai lock`
 
-- With a rules lock, `check`, `serve` and `rules` never call `Ensure` and never read the sidecar. Verification of the pack digest, policy digest and suppression allowances is unchanged and still happens before any rule code runs.
+- With a rules lock, `check`, `serve` and `rules` never call `Ensure` and never read the sidecar. All three verify the pack digest before running rule code. `check` and `serve` also verify the policy digest and suppression allowances before analysis.
 - `lintai lock` does not rebuild. If a sidecar exists and section 7.3 says the pack is stale, `lintai lock` fails and says to run `lintai build-rules` first, so that a stale pack cannot be approved by accident. With no sidecar it approves the pack on disk, as today.
 - `lintai build-rules` remains the explicit command for CI.
 
@@ -442,6 +442,7 @@ In both `pnpm smoke:npm` and `pnpm smoke:oxlint`:
 - The `BuilderVersion` test of section 7.2.
 - Read-only workspace with a current pack succeeds; with a stale pack it fails with the path in the message.
 - Locked `check`, `serve` and `rules`: a stale sidecar and an edited rule cause no write, and a pack that does not match the lock is rejected before any rule code runs (behaviour 6).
+- Locked listing accepts matching bytes and rejects a missing or invalid selected lock, byte-only changes, malformed packs and unapproved entries that throw on initialization. A pack mismatch takes precedence over inspection errors. A matching listing can succeed with a changed policy or widened suppression allowance, which locked analysis rejects.
 - `lintai lock` refuses when the sidecar shows a stale pack.
 - Behaviour 7: `scripts/smoke-npm-install.mjs` already checks an approved pack with no Node on `PATH`. Add the unlocked case beside it: with no Node on `PATH`, edit a rule file and run `lintai check`; the pack is rebuilt and the findings change.
 

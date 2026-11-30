@@ -25,7 +25,9 @@ lintai build-rules && lintai check --rules-lock lintai-rules.lock.json
 
 Allowance filenames are compared by reporting document, so equivalent absolute and workspace-relative spellings cannot create extra approval. The lock records workspace-relative names, including `..` for external documents, or a clean absolute name when no relative path exists. This remains true when the suppression file or lock is stored outside the workspace. Duplicate entries for the same document, rule and assertion are invalid and are never combined.
 
-The engine verifies the published bytes, lint policy and saved allowances before initializing any rule in a locked check. A missing, invalid or mismatched approval produces an integrity diagnostic and exit code 3. To replace an outdated lock, explicitly run `lintai lock` after review. It prints the new digests and replaces the file atomically.
+`lintai rules --rules-lock <path>` reads the selected lock and compares its digest with the exact pack bytes before inspecting any rule. Inspection initializes rule modules to read metadata, so an unapproved pack is rejected before that code runs. The listing does not check the effective policy or saved allowances. Locked checks and server analysis verify all three before initializing any rule. A missing, invalid or mismatched approval produces an integrity failure and exit code 3. To replace an outdated lock, explicitly run `lintai lock` after review. It prints the new digests and replaces the file atomically.
+
+If a locked host cannot find the pack, run `lintai build-rules`, then retry with the existing lock. If the rebuilt bytes differ from that lock, review the changes before creating a new approval.
 
 `lintai lock` does not rebuild the pack. If `.lintai/rules.inputs.json` exists and shows that the pack is stale, `lintai lock` fails and asks you to run `lintai build-rules` first, so that you cannot approve a stale pack by accident. Without that file, it approves the pack that is on disk.
 

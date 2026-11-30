@@ -772,13 +772,13 @@ type ruleListing struct {
 }
 
 // runRules prints the metadata of the published pack. Unlocked, it first makes
-// the pack current, as check does. With --rules-lock it lists the pack on disk
-// and neither rebuilds nor verifies it.
+// the pack current, as check does. With --rules-lock it verifies the pack
+// digest before inspecting the pack on disk and never rebuilds it.
 func runRules(ctx context.Context, args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("lintai rules", flag.ContinueOnError)
 	root := flags.String("workspace-root", ".", "workspace containing lintai.toml and the rule pack")
 	jsonOutput := flags.Bool("json", false, "print rules and errors as JSON")
-	rulesLock := flags.String("rules-lock", "", "rules lock file in use: list the pack on disk, never rebuild it and do not verify the lock")
+	rulesLock := flags.String("rules-lock", "", "rules lock file in use: verify the pack digest before listing, never rebuild")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -801,14 +801,29 @@ func runRules(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	var digest, lockPath string
 	if *rulesLock == "" {
-		digest, err := ensureRulePack(ctx, physical, config.Entries, observe.Full)
+		digest, err = ensureRulePack(ctx, physical, config.Entries, observe.Full)
 		if err != nil {
 			return err
 		}
-		ctx = rulepack.WithExpectedDigest(ctx, digest)
+	} else {
+		lockPath = engine.ResolveRulesLockPath(physical, engine.RebasePath(*root, physical, *rulesLock))
+		lock, lockErr := engine.ReadRulesLock(lockPath)
+		if lockErr != nil {
+			return &exitError{code: exitRuleError, message: "lintai: " + lockErr.Error()}
+		}
+		digest = lock.PackDigest
 	}
-	list, err := engine.ListRules(ctx, physical)
+	list, err := engine.ListRules(rulepack.WithExpectedDigest(ctx, digest), physical)
+	if *rulesLock != "" {
+		if errors.Is(err, rulepack.ErrPackChanged) {
+			return &exitError{code: exitRuleError, message: fmt.Sprintf("lintai: rule pack digest changed (approved %s in rules lock %s); review and run lintai lock", digest, lockPath)}
+		}
+		if err != nil && ctx.Err() == nil {
+			return &exitError{code: exitRuleError, message: "lintai: " + err.Error()}
+		}
+	}
 	if err != nil {
 		return packConsumptionError(err)
 	}

@@ -185,7 +185,7 @@ Reinstall `@lintai/cli` on a supported platform and architecture. The launcher r
 
 In unlocked mode, `lintai check` builds the pack itself. The error "configure [rules].entries in lintai.toml" means that there is no pack on disk and `lintai.toml` has no `[rules].entries`. Add the entries to the `lintai.toml` at the workspace root. Each path in `[rules].entries` must name a rule entry. Install the SDK and any packages the rule imports. A build error names the failing entry. The command stops and does not use the previous pack. When the workspace is read-only and the pack is stale, the error names the path that lintai could not write.
 
-With a rules lock, lintai never rebuilds. Run `pnpm exec lintai build-rules` from the workspace root, and approve the pack with `lintai lock` after review. With a lock and no pack on disk, `createLintaiPlugin` throws an error that tells you to run `lintai build-rules`.
+With a rules lock, lintai never rebuilds. If the pack is missing, run `pnpm exec lintai build-rules` from the workspace root, then retry with the existing lock. With a lock and no pack on disk, `createLintaiPlugin` gives this guidance. If the rebuilt pack differs from the lock, review the changes and approve the new pack with `lintai lock`.
 
 ### The editor does not show a rule change
 

@@ -67,6 +67,8 @@ Allowance and approved entry names are interpreted relative to the session works
 
 Set `Config.RulesLock` to enforce the approved pack bytes, effective policy and suppression ceiling before any rule is initialized. Go callers approve deliberately with `session.ApproveRules(ctx, target)`. It binds the destination once, refuses a target that names the rule pack or the suppressions file, including through a linked directory before the target exists, refuses to overwrite a file that is not a rules lock, writes the lock in one guarded replacement that fails when the target or the suppressions file changed, and returns the pack and policy digests after the write. The native build, approval, inspection and analysis paths run without Node. See the [trust model](trust.md).
 
+`engine.ListRules` inspects the published pack without enforcing a lock. For a lock-verified listing, use `lintai rules --rules-lock <path>`; it compares the selected lock digest with the exact pack bytes before inspection. Analysis enforces the full lock.
+
 ## Serve protocol
 
 `lintai serve` processes Content-Length framed JSON-RPC requests sequentially. Initialize with `{"protocolVersion":7,"workspaceRoot":"/project"}`. Both peers require version 7; an older version is rejected before analysis. A successful initialize resolves and binds an existing physical directory without analyzing it. A second initialize on the same connection is rejected, and a failed first initialize leaves the connection unbound. Each analysis request validates the saved configuration and publication in the bound directory. Malformed configuration is a recoverable analysis error; repair it and request again on the same connection. To select a different workspace, close the connection and initialize a new one.

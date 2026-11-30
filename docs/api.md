@@ -609,7 +609,7 @@ lintai serve
 
 `version`, `report` and `expectNonEmpty` come from the loaded rule. The arrays are always present, including an empty `expectNonEmpty`, and preserve the declaration order from the rule. `severity` is `error`, `warning` or `off`: the value of `[rule."<id>"].severity` in `lintai.toml`, `error` by default. It is `error` for every rule when there is no `lintai.toml`. `rules` is sorted by id, then by path. Paths are relative to the workspace root.
 
-`lintai rules` reads `lintai.toml` as an optional file, as `check` and `serve` do. A missing file is not an error when a pack is already on disk. With no `lintai.toml` and no pack, the command fails with the "configure [rules].entries" error. Without `--rules-lock`, the command makes sure that the pack is current before it lists the rules; see [Automatic rebuild](#automatic-rebuild). With `--rules-lock <path>`, it never rebuilds and lists the pack that is on disk. It does not verify the lock. `check` and `serve` verify the lock.
+`lintai rules` reads `lintai.toml` as an optional file, as `check` and `serve` do. A missing file is not an error when a pack is already on disk. Without `--rules-lock`, the command makes sure that the pack is current before it lists the rules; with no `lintai.toml` and no pack, it fails with the "configure [rules].entries" error. See [Automatic rebuild](#automatic-rebuild). With `--rules-lock <path>`, it never rebuilds and verifies that the selected lock approves the exact pack bytes before inspecting any rule. Listing does not check the effective policy or suppression ceiling; `check` and `serve` enforce the full lock before analysis.
 
 An entry that fails to initialize, has an invalid shape, or shares an ID with another entry appears in `errors`. An error includes the ID when available. A planted violation in a test workspace can verify that the rule detects the intended behavior.
 
@@ -718,7 +718,7 @@ In unlocked mode, lintai makes sure that `.lintai/rules.json` is current before 
 - `lintai serve` does it on every request, before the request goes to the analysis session. An edit to a rule file takes effect on the next editor request. When a rebuild gives the same pack bytes, the session reuses its cached result.
 - `lintai build-rules` always rebuilds.
 
-With a rules lock, `check`, `serve` and `rules` never rebuild the pack and never read the sidecar file. Verification of the pack, the policy and the suppression allowances still happens before any rule code runs.
+With a rules lock, `check`, `serve` and `rules` never rebuild the pack and never read the sidecar file. All three verify the pack digest before running rule code. `check` and `serve` also verify the effective policy and suppression allowances before analysis.
 
 Every build writes `.lintai/rules.inputs.json` after the pack. The file records the lintai version that built the pack, the rule ABI, the sorted entries, the SHA-256 digest of the pack and the SHA-256 digest of every file that the build read. The file is local. It is not part of the pack digest or the lock. Add it to `.gitignore`.
 
@@ -745,7 +745,7 @@ The `engine` package does not rebuild. See the [Go API](go-api.md).
 
 ### Rules lock
 
-Build the pack with `lintai build-rules`, review the rule and policy changes, and run `lintai lock` to approve them. The command writes `lintai-rules.lock.json`. In CI, run `lintai build-rules && lintai check --rules-lock lintai-rules.lock.json`. With a lock, `check`, `serve` and `rules` never rebuild the pack. A missing or outdated approval, a pack mismatch or an unapproved policy fails integrity verification before any rule code runs. The [trust model](trust.md) describes which changes require renewed approval.
+Build the pack with `lintai build-rules`, review the rule and policy changes, and run `lintai lock` to approve them. The command writes `lintai-rules.lock.json`. In CI, run `lintai build-rules && lintai check --rules-lock lintai-rules.lock.json`. With a lock, `check`, `serve` and `rules` never rebuild the pack. Listing rejects a missing, invalid or mismatched lock before inspecting rules. Analysis also rejects an unapproved policy or suppression ceiling before initializing rules. The [trust model](trust.md) describes which changes require renewed approval.
 
 ### Rule severity
 
@@ -802,7 +802,7 @@ A configuration or an inline disable for `lintai/<id>` affects that rule only. I
 A host must know the rule names when it reads the configuration, which is before it lints any file. When `createLintaiPlugin` runs and `enabled` is not `false`, the plugin runs `lintai rules --json --workspace-root <root>` once and waits for it. It adds `--rules-lock <path>` when you set the `rulesLock` option.
 
 - **Unlocked.** The listing rebuilds a missing or stale pack first, so a fresh checkout needs no build step.
-- **Locked.** The listing reads the pack on disk and never rebuilds. It does not verify the lock. `check` and `serve` verify it, and a failure appears through `lintai/analysis`. When there is no pack on disk, `createLintaiPlugin` throws an error that tells you to run `lintai build-rules`.
+- **Locked.** The listing never rebuilds and checks the selected lock against the exact pack bytes before inspecting rules. Analysis checks the full lock, including policy and suppression allowances. When there is no pack on disk, `createLintaiPlugin` throws an error that tells you to run `lintai build-rules`, then retry with the existing lock.
 - **Another failure of the listing.** The plugin registers only `lintai/analysis` and the authoring rules, and reports the failure as a problem on every file.
 - **`enabled: false`.** The plugin does not run the binary. It registers an inert `lintai/analysis` and the authoring rules, and `configs.all` sets `lintai/analysis` to `"off"`. Apply a configuration that names `lintai/<id>` only when the plugin is enabled. Otherwise the host fails with an unknown-rule error.
 

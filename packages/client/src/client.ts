@@ -137,7 +137,7 @@ export class LintAIClient {
 	/**
 	 * Lists the rules of the pack with `lintai rules --json`, which starts no
 	 * server. Without a rules lock the command rebuilds a stale pack first. With
-	 * one it never builds, and it does not verify the lock.
+	 * one it never builds and verifies the pack digest before listing.
 	 */
 	listRules(): RuleListing {
 		if (this.disposed) throw new Error("lintai client is disposed");
@@ -157,7 +157,7 @@ export class LintAIClient {
 		if (result.status !== 0) {
 			if (rulesLock && !existsSync(path.join(workspaceRoot, rulePackPath))) {
 				throw new MissingRulePackError(
-					`rulesLock is set, so lintai never builds the rule pack, and ${path.join(workspaceRoot, rulePackPath)} does not exist. Run lintai build-rules, then lintai lock`,
+					`rulesLock is set, so lintai never builds the rule pack, and ${path.join(workspaceRoot, rulePackPath)} does not exist. Run lintai build-rules, then retry with the existing lock.`,
 				);
 			}
 			const stderr = result.stderr.trim();

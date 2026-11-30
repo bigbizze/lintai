@@ -234,20 +234,32 @@ test("a listing that fails registers only analysis and reports why on every file
 	);
 });
 
-test("with a rules lock and no pack on disk, creating the rules throws and names build-rules", (t) => {
+test("with a rules lock and no pack on disk, creating the rules explains how to retry", (t) => {
 	const space = workspace(t, { listingFailure: { status: 1, stderr: "rule pack is missing" } });
 	const locked = { rulesLock: path.join(space.root, "lintai-rules.lock.json") };
 	assert.throws(
 		() => createLintaiRules({ ...space.options, ...locked }),
 		(error: Error) =>
 			error instanceof MissingRulePackError &&
-			/lintai build-rules/.test(error.message) &&
+			error.message.includes("Run lintai build-rules, then retry with the existing lock.") &&
+			!/then lintai lock/.test(error.message) &&
 			error.message.includes(path.join(space.root, ".lintai", "rules.json")),
 	);
 	// With the pack present, the same failure is an ordinary listing failure.
 	mkdirSync(path.join(space.root, ".lintai"));
 	writeFileSync(path.join(space.root, ".lintai", "rules.json"), "{}");
 	assert.deepEqual(Object.keys(live(t, space, locked).rules), ["analysis"]);
+});
+
+test("a locked pack mismatch is reported through analysis", (t) => {
+	const space = workspace(t, {
+		listingFailure: { status: 3, stderr: "rule pack digest changed; review and run lintai lock\n" },
+	});
+	mkdirSync(path.join(space.root, ".lintai"));
+	writeFileSync(path.join(space.root, ".lintai", "rules.json"), "{}");
+	const rules = live(t, space, { rulesLock: "approved.lock" });
+	assert.deepEqual(Object.keys(rules.rules), ["analysis"]);
+	assert.match(visit(rules, space.source("a.js")).analysis.join(), /rule pack digest changed/);
 });
 
 test("routing: lintai/<id> shows its violations and analysis shows everything else", (t) => {

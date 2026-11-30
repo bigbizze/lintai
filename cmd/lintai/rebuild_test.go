@@ -526,9 +526,9 @@ func TestLockedModeNeverRebuilds(t *testing.T) {
 	if code != exitRuleError || len(items) != 1 || items[0].Phase != "integrity" || !strings.Contains(items[0].Message, "pack digest") {
 		t.Fatalf("mismatched pack: exit %d, %+v", code, items)
 	}
-	// rules lists the pack on disk and does not verify the lock.
-	if code, stdout, _ := execute(t, append([]string{"rules", "--workspace-root", root, "--json"}, lock...)...); code != exitClean || !strings.Contains(stdout, `"id": "sample"`) {
-		t.Fatalf("rules with a lock that no longer matches: exit %d, %s", code, stdout)
+	// Listing also rejects the changed pack before inspecting its entries.
+	if code, stdout, stderr := execute(t, append([]string{"rules", "--workspace-root", root, "--json"}, lock...)...); code != exitRuleError || stdout != "" || !strings.Contains(stderr, "pack digest") {
+		t.Fatalf("rules with a lock that no longer matches: exit %d, stdout %q, stderr %s", code, stdout, stderr)
 	}
 	// A deleted pack is reported, not rebuilt.
 	if err := os.Remove(filepath.Join(root, rulepack.Path)); err != nil {
