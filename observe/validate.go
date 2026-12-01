@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"syscall"
 	"time"
@@ -32,6 +33,40 @@ func sameInfo(a, b os.FileInfo) bool {
 	return a != nil && b != nil && a.Mode().IsRegular() && b.Mode().IsRegular() && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 }
 
+type resolvedEntry struct {
+	path string
+	err  error
+}
+
+// resolve reuses directory resolutions only within one Changed call. A leaf
+// symlink or an unsuccessful lookup must follow the original full path.
+func resolve(path string, memo map[string]resolvedEntry) (string, error) {
+	if runtime.GOOS == "windows" {
+		// EvalSymlinks also normalizes the on-disk spelling on Windows.
+		return filepath.EvalSymlinks(path)
+	}
+	if entry, ok := memo[path]; ok {
+		return entry.path, entry.err
+	}
+	dir, base := filepath.Split(filepath.Clean(path))
+	dir = filepath.Clean(dir)
+	entry, ok := memo[dir]
+	if !ok {
+		entry.path, entry.err = filepath.EvalSymlinks(dir)
+		memo[dir] = entry
+	}
+	if entry.err == nil {
+		resolved := filepath.Join(entry.path, base)
+		if info, err := os.Lstat(resolved); err == nil && info.Mode()&os.ModeSymlink == 0 {
+			memo[path] = resolvedEntry{path: resolved}
+			return resolved, nil
+		}
+	}
+	value, err := filepath.EvalSymlinks(path)
+	memo[path] = resolvedEntry{path: value, err: err}
+	return value, err
+}
+
 // Changed checks each captured result. Full always hashes content; Quick may
 // use a previously certified hint outside the two-second racy window.
 func (s Set) Changed(ctx context.Context, mode Mode) (*Record, error) {
@@ -44,13 +79,14 @@ func (s Set) Changed(ctx context.Context, mode Mode) (*Record, error) {
 	if s.data == nil {
 		return nil, nil
 	}
+	resolvedMemo := make(map[string]resolvedEntry)
 	if s.data.hasConflict {
 		// Check one result against the live input once. Whichever answer was
 		// captured by this check, at least one conflicting expectation is
 		// wrong; Quick hints must not make both expectations appear valid.
 		index := s.data.conflicting[0]
 		r := s.data.records[index]
-		matches, err := s.matches(index, r, Full)
+		matches, err := s.matches(index, r, Full, resolvedMemo)
 		if canceled := ctx.Err(); canceled != nil {
 			return nil, canceled
 		}
@@ -67,7 +103,7 @@ func (s Set) Changed(ctx context.Context, mode Mode) (*Record, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		matches, err := s.matches(i, r, mode)
+		matches, err := s.matches(i, r, mode, resolvedMemo)
 		if canceled := ctx.Err(); canceled != nil {
 			return nil, canceled
 		}
@@ -84,7 +120,7 @@ func (s Set) Changed(ctx context.Context, mode Mode) (*Record, error) {
 	}
 	return nil, nil
 }
-func (s Set) matches(index int, r Record, mode Mode) (bool, error) {
+func (s Set) matches(index int, r Record, mode Mode, resolvedMemo map[string]resolvedEntry) (bool, error) {
 	switch r.Kind {
 	case Env:
 		v, present := os.LookupEnv(r.Path)
@@ -237,7 +273,7 @@ func (s Set) matches(index int, r Record, mode Mode) (bool, error) {
 		}
 		return value == string(r.Value), nil
 	case Resolved:
-		value, err := filepath.EvalSymlinks(r.Path)
+		value, err := resolve(r.Path, resolvedMemo)
 		if err != nil {
 			if missing(err) {
 				return r.Value == Missing, nil
