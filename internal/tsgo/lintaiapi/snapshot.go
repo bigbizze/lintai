@@ -2,6 +2,7 @@ package lintaiapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -494,6 +495,7 @@ type extractor struct {
 // demand; they are not user-facing configuration.
 type semanticOperations struct {
 	sourceDigests    map[string]string
+	extraction       *snapshotExtraction
 	signatures       bool
 	declarationTypes bool
 	typeStructure    bool
@@ -503,6 +505,25 @@ type semanticOperations struct {
 	moduleFiles      map[string]bool
 	plan             *ordinaryPlan
 	owner            *ordinaryProgram
+}
+
+// snapshotExtraction belongs to one BuildSnapshot call, so concurrent
+// extractions cannot overwrite each other's panic context.
+type snapshotExtraction struct {
+	file string
+}
+
+func (s *snapshotExtraction) withFile(file string, extract func()) {
+	if s == nil {
+		extract()
+		return
+	}
+	previous := s.file
+	s.file = file
+	extract()
+	// Leave the current file in place when extract panics, for the recovery
+	// boundary to report. Restore it on a normal return, including nesting.
+	s.file = previous
 }
 
 type observationOrigin struct {
@@ -607,10 +628,15 @@ type extractTiming struct {
 	types time.Duration
 }
 
+// ErrExtractionPanic identifies an unexpected panic during snapshot extraction.
+var ErrExtractionPanic = errors.New("TypeScript extraction panic")
+
 // BuildSnapshot performs one compiler extraction and returns detached evidence
 // for the inputs it observed. The producer validates that evidence before reuse.
 func BuildSnapshot(ctx context.Context, req BuildSnapshotRequest) (*Snapshot, error) {
-	snapshot, err := buildSnapshotAttempt(ctx, req)
+	snapshot, err := runSnapshotAttempt(func(extraction *snapshotExtraction) (*Snapshot, error) {
+		return buildSnapshotAttempt(ctx, req, extraction)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -638,7 +664,22 @@ func BuildSnapshot(ctx context.Context, req BuildSnapshotRequest) (*Snapshot, er
 	return snapshot, nil
 }
 
-func buildSnapshotAttempt(ctx context.Context, req BuildSnapshotRequest) (*Snapshot, error) {
+func runSnapshotAttempt(attempt func(*snapshotExtraction) (*Snapshot, error)) (snapshot *Snapshot, err error) {
+	extraction := &snapshotExtraction{}
+	defer func() {
+		if value := recover(); value != nil {
+			snapshot = nil
+			if extraction.file != "" {
+				err = fmt.Errorf("%w in %q: %v", ErrExtractionPanic, extraction.file, value)
+			} else {
+				err = fmt.Errorf("%w: %v", ErrExtractionPanic, value)
+			}
+		}
+	}()
+	return attempt(extraction)
+}
+
+func buildSnapshotAttempt(ctx context.Context, req BuildSnapshotRequest, extraction *snapshotExtraction) (*Snapshot, error) {
 	started := time.Now()
 	timing := &extractTiming{}
 	workspaceRoot, err := normalizeAbsPath(req.WorkspaceRoot)
@@ -696,6 +737,7 @@ func buildSnapshotAttempt(ctx context.Context, req BuildSnapshotRequest) (*Snaps
 		host.FS().FileExists(tspath.RootedFilePathFromAbsolute(entry.SourcePath))
 	}
 	operations := operationsForRelations(req.RequestedRelations)
+	operations.extraction = extraction
 	merged.SourceDigests = make(map[string]string)
 	operations.sourceDigests = merged.SourceDigests
 	operations.trackingCache = req.trackingCache
@@ -1006,21 +1048,23 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 			missingPrimary = append(missingPrimary, file)
 			continue
 		}
-		if !ex.validateOrigin(observationOrigin{rootFile: file, context: ex.owner}, "module", sourceFile.AsNode()) {
-			continue
-		}
-		relative := ex.relativePath(file)
-		ex.trackModule(moduleID(relative), relative)
-		modules = append(modules, Module{
-			EntityID:    moduleID(relative),
-			SemanticKey: moduleID(relative),
-			Path:        relative,
-			Range:       ex.moduleRange(sourceFile),
+		ex.operations.extraction.withFile(file, func() {
+			if !ex.validateOrigin(observationOrigin{rootFile: file, context: ex.owner}, "module", sourceFile.AsNode()) {
+				return
+			}
+			relative := ex.relativePath(file)
+			ex.trackModule(moduleID(relative), relative)
+			modules = append(modules, Module{
+				EntityID:    moduleID(relative),
+				SemanticKey: moduleID(relative),
+				Path:        relative,
+				Range:       ex.moduleRange(sourceFile),
+			})
+			directives = append(directives, ex.moduleDirectives(sourceFile, relative)...)
+			if parseError, ok := ex.moduleParseError(sourceFile, relative); ok {
+				parseErrors = append(parseErrors, parseError)
+			}
 		})
-		directives = append(directives, ex.moduleDirectives(sourceFile, relative)...)
-		if parseError, ok := ex.moduleParseError(sourceFile, relative); ok {
-			parseErrors = append(parseErrors, parseError)
-		}
 	}
 
 	for _, file := range requestedFiles {
@@ -1029,13 +1073,17 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 			continue
 		}
 		if ex.operations.moduleFiles[file] {
-			ex.indexFunctions(sourceFile.AsNode())
+			ex.operations.extraction.withFile(file, func() {
+				ex.indexFunctions(sourceFile.AsNode())
+			})
 		}
 	}
 
 	for _, file := range group.PrimaryFiles {
 		if sourceFile := ex.filesByPath[file]; sourceFile != nil {
-			ex.walkFunctions(sourceFile.AsNode(), observationOrigin{rootFile: file, context: ex.owner})
+			ex.operations.extraction.withFile(file, func() {
+				ex.walkFunctions(sourceFile.AsNode(), observationOrigin{rootFile: file, context: ex.owner})
+			})
 		}
 	}
 
@@ -1044,13 +1092,17 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 		if sourceFile == nil {
 			continue
 		}
-		ex.beginAmbientFile(sourceFile)
-		ex.walkFacts(sourceFile.AsNode(), nil, observationOrigin{rootFile: file, context: ex.owner})
+		ex.operations.extraction.withFile(file, func() {
+			ex.beginAmbientFile(sourceFile)
+			ex.walkFacts(sourceFile.AsNode(), nil, observationOrigin{rootFile: file, context: ex.owner})
+		})
 	}
 	ex.ambientFile = nil
 	for _, file := range group.PrimaryFiles {
 		if sourceFile := ex.filesByPath[file]; sourceFile != nil {
-			ex.collectSemanticExports(sourceFile, observationOrigin{rootFile: file, context: ex.owner})
+			ex.operations.extraction.withFile(file, func() {
+				ex.collectSemanticExports(sourceFile, observationOrigin{rootFile: file, context: ex.owner})
+			})
 		}
 	}
 	if ex.originError != nil {
@@ -3141,7 +3193,7 @@ func expressionFunctionBinding(node, expression *ast.Node, kind string) *functio
 	if parent == nil {
 		return nil
 	}
-	if ast.IsVariableDeclaration(parent) && parent.Initializer() == expression && parent.Name() != nil && (expression == node || ast.IsIdentifier(parent.Name())) {
+	if ast.IsVariableDeclaration(parent) && parent.Initializer() == expression && parent.Name() != nil && ast.IsIdentifier(parent.Name()) {
 		nameNode := parent.Name().AsNode()
 		return &functionMeta{
 			localName:    parent.Name().Text(),
@@ -3206,7 +3258,7 @@ func containerNameForNode(node *ast.Node, namingSource *ast.Node) string {
 		case ast.IsConstructorDeclaration(parent):
 			parts = append([]string{"constructor"}, parts...)
 		case ast.IsVariableDeclaration(parent):
-			if parent.Name() != nil && parent.Initializer() == child && (ast.IsObjectLiteralExpression(child) || child.Kind == ast.KindClassExpression) {
+			if parent.Name() != nil && ast.IsIdentifier(parent.Name()) && parent.Initializer() == child && (ast.IsObjectLiteralExpression(child) || child.Kind == ast.KindClassExpression) {
 				parts = append([]string{parent.Name().Text()}, parts...)
 			}
 		case ast.IsPropertyAssignment(parent):

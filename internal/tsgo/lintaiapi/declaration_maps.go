@@ -105,7 +105,14 @@ func (e *extractor) recoverRetainedDeclarationMaps() {
 	// Ordinary roots can initiate map recovery, but their metadata is copied
 	// into the correspondence store before the map graph is traversed.
 	for id, node := range e.declarationNodes {
-		e.addDeclarationEndpoint(node, node.Symbol(), e.declarations[id].Name)
+		file := ast.GetSourceFileOfNode(node)
+		if file == nil {
+			e.addDeclarationEndpoint(node, node.Symbol(), e.declarations[id].Name)
+			continue
+		}
+		e.operations.extraction.withFile(file.FileName().AsString(), func() {
+			e.addDeclarationEndpoint(node, node.Symbol(), e.declarations[id].Name)
+		})
 	}
 	visited := make(map[string]bool)
 	for {
@@ -205,6 +212,12 @@ func (e *extractor) recoverDeclarationMap(checked *ast.Node, requested bool, pub
 	if checkedFile == nil || !checkedFile.IsDeclarationFile {
 		return
 	}
+	e.operations.extraction.withFile(checkedFile.FileName().AsString(), func() {
+		e.recoverDeclarationMapInFile(checked, checkedFile, requested, publicName)
+	})
+}
+
+func (e *extractor) recoverDeclarationMapInFile(checked *ast.Node, checkedFile *ast.SourceFile, requested bool, publicName string) {
 	checkedID := e.declarationID(checked)
 	if checkedID == "" {
 		return
@@ -470,7 +483,14 @@ func declarationTextName(node *ast.Node) string {
 	if node == nil || node.Name() == nil {
 		return ""
 	}
-	return node.Name().Text()
+	name := node.Name().AsNode()
+	if ast.IsPropertyName(name) {
+		return propertyNameText(name)
+	}
+	if name.Kind == ast.KindBigIntLiteral || name.Kind == ast.KindNoSubstitutionTemplateLiteral {
+		return name.Text()
+	}
+	return ""
 }
 
 func declarationOwnerContext(node *ast.Node) []string {
