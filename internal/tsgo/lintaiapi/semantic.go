@@ -308,6 +308,9 @@ func commonJSInventoryUnsupported(file *ast.SourceFile) bool {
 }
 
 func (e *extractor) collectSemanticExports(file *ast.SourceFile, origin observationOrigin) {
+	if e.operations.visits != nil {
+		e.operations.visits.semanticExports++
+	}
 	if file == nil {
 		return
 	}

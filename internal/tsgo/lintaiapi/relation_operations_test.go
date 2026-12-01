@@ -1,0 +1,114 @@
+package lintaiapi
+
+import (
+	"context"
+	"maps"
+	"reflect"
+	"slices"
+	"testing"
+)
+
+// Only the external catalog test sees this test-build accessor.
+func MappedRelationsForTest() []string { return slices.Sorted(maps.Keys(relationOperations)) }
+
+func TestUnknownRelationEnablesAllOperations(t *testing.T) {
+	for _, names := range [][]string{nil, {"unknown"}, {"fn", "unknown"}, {"unknown", "module"}} {
+		ops := operationsForRelations(names)
+		if !(ops.functions && ops.imports && ops.calls && ops.callDeclarations && ops.functionRefs &&
+			ops.typeRefs && ops.accesses && ops.ambient && ops.suspensions && ops.exports &&
+			ops.signatures && ops.declarationTypes && ops.typeStructure && ops.sourceRecovery) {
+			t.Fatalf("%v did not enable all operations: %+v", names, ops)
+		}
+	}
+}
+
+func TestDemandSkipsCollectors(t *testing.T) {
+	root := t.TempDir()
+	files := writeWorkspace(t, root, map[string]string{"main.ts": `
+import "side-effect";
+export function local() { return 1; }
+export function invoke() {
+  Date.now();
+  const ref = local;
+  local();
+  [1].map(local);
+  [1].map(() => 1);
+  return ref;
+}`})
+	build := func(relations []string) (*Snapshot, semanticOperationVisits) {
+		t.Helper()
+		var visits semanticOperationVisits
+		snapshot, err := buildSnapshotAttempt(context.Background(), BuildSnapshotRequest{
+			WorkspaceRoot: root, Files: files, RequestedRelations: relations, AmbientMatchers: testAmbientMatchers(),
+		}, &snapshotExtraction{visits: &visits})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return snapshot, visits
+	}
+	full, visits := build(nil)
+	if visits.walkFacts == 0 || visits.matchFnRef == 0 || visits.semanticExports == 0 || visits.callDeclarations == 0 ||
+		len(full.FnRefs) == 0 || len(full.FunctionEscapes) == 0 || len(full.CallEdges) == 0 || len(full.CallDeclarations) == 0 ||
+		len(full.ImportEdges) == 0 || len(full.AmbientUses) == 0 || len(full.GlobalRefs) == 0 ||
+		len(full.ExportSites) == 0 || len(full.Types) == 0 || len(full.Declarations) == 0 {
+		t.Fatalf("inadequate full-collection witness: %+v", visits)
+	}
+	// Prove the full site table contains both kinds of syntax in this fixture.
+	hasSite := func(id string) bool {
+		return slices.ContainsFunc(full.Sites, func(site SourceSite) bool { return site.ID == id && site.Owner != "" })
+	}
+	for _, site := range full.ExportSites {
+		if !hasSite(site.ID) {
+			t.Fatalf("missing owned export site %s", site.ID)
+		}
+	}
+	for _, ref := range full.FnRefs {
+		if !hasSite(ref.SemanticKey) {
+			t.Fatalf("missing owned reference site %s", ref.SemanticKey)
+		}
+	}
+	for _, name := range []string{"fn", "import_edge", "fn_ref", "fn_value_escape", "call_edge", "site", "site_owner", "location"} {
+		t.Run(name, func(t *testing.T) {
+			names := []string{name}
+			if name == "fn" {
+				names = append(names, "module")
+			}
+			snap, visits := build(names)
+			if name != "location" && visits.callDeclarations != 0 {
+				t.Fatalf("unexpected call declaration visits: %d", visits.callDeclarations)
+			}
+			switch name {
+			case "fn":
+				if visits != (semanticOperationVisits{}) || len(snap.Functions) != len(full.Functions) || len(snap.Modules) != len(full.Modules) {
+					t.Fatalf("module + fn collection: %+v", visits)
+				}
+			case "import_edge":
+				if !reflect.DeepEqual(snap.ImportEdges, full.ImportEdges) ||
+					visits.walkFacts == 0 || visits.matchFnRef != 0 || visits.semanticExports != 0 ||
+					len(snap.Functions) != 0 || len(snap.CallEdges) != 0 || len(snap.AmbientUses) != 0 || len(snap.Types) != 0 {
+					t.Fatalf("isolated imports: %+v", visits)
+				}
+			case "fn_ref":
+				if visits.matchFnRef == 0 || !reflect.DeepEqual(snap.FnRefs, full.FnRefs) || len(snap.CallEdges) != 0 || len(snap.GlobalRefs) != 0 || len(snap.AmbientUses) != 0 {
+					t.Fatalf("isolated function references: %+v", visits)
+				}
+			case "fn_value_escape":
+				if visits.matchFnRef != 0 || !reflect.DeepEqual(snap.FunctionEscapes, full.FunctionEscapes) {
+					t.Fatalf("isolated callback escapes: %+v", visits)
+				}
+			case "call_edge":
+				if !reflect.DeepEqual(snap.CallEdges, full.CallEdges) {
+					t.Fatal("runtime edges differ")
+				}
+			case "site", "site_owner":
+				if !slices.Equal(snap.Sites, full.Sites) {
+					t.Fatal("site population or ownership differs")
+				}
+			case "location":
+				if visits.callDeclarations == 0 || !reflect.DeepEqual(snap.Sites, full.Sites) || !reflect.DeepEqual(snap.Declarations, full.Declarations) || !reflect.DeepEqual(snap.Exports, full.Exports) || !reflect.DeepEqual(snap.Types, full.Types) {
+					t.Fatal("location entity populations differ")
+				}
+			}
+		})
+	}
+}

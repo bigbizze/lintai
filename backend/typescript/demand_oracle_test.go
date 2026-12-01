@@ -124,6 +124,8 @@ export function literal(value: true | "ready"): true | "ready" { return value; }
 				}
 				coverage[predicate.Name]++
 				populated++
+				// A preceding selection must not supply tracking keys to this one.
+				producer.current = nil
 				selected, err := inspectEmission(context.Background(), producer, backend.CollectionRequest{WorkspaceRoot: fixture.root, Predicates: []facts.Predicate{predicate}})
 				if err != nil {
 					t.Errorf("%s: %v", predicate, err)
