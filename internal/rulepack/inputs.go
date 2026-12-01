@@ -28,7 +28,7 @@ const InputsFormat = "lintai-rules-inputs-v1"
 // BuilderVersion is the lintai version that writes the inputs record. A record
 // from another version is stale, because the bundler or its options may differ.
 // packages/lintai/package.json carries the same version.
-const BuilderVersion = "0.11.1"
+const BuilderVersion = "0.11.2"
 
 type inputsRecord struct {
 	Format  string      `json:"format"`
