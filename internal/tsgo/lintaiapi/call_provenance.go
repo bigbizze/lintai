@@ -37,6 +37,9 @@ type callDeclarationObservation struct {
 }
 
 func (e *extractor) collectCallDeclaration(node *ast.Node, site string, origin observationOrigin) {
+	if e.operations.visits != nil {
+		e.operations.visits.callDeclarations++
+	}
 	if !e.validateOrigin(origin, "call declaration", node) {
 		return
 	}
