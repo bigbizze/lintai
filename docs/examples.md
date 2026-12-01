@@ -1115,27 +1115,33 @@ This strict policy depends on the active compiler context and can report missing
 
 ### Approved core packages
 
-Restrict physical package imports in core modules to an approved package.
+Restrict core imports to an approved physical package and an approved ambient module, and report imports whose targets cannot be classified.
 
 ```ts
 import { dl, rule } from "@lintai/sdk";
 
-// Core modules may import only approved physical packages.
+// Core modules may import only approved packages and ambient modules.
 export default rule("arch.core-approved-packages")
 	.version(1)
 	.program(dl`
 		Decl core_module(File).
 		core_module(File) :- ts.module_path(_, File), lintai.glob(File, "src/core/**").
-		Decl violation(Site, File, Pkg).
+		Decl violation(Site, File, Target).
 		violation(Site, File, Pkg) :- core_module(File), ts.import_edge(Site, File, _, _),
 			ts.import_package(Site, Pkg), Pkg != "approved-lib".
+		violation(Site, File, Module) :- core_module(File), ts.import_edge(Site, File, _, _),
+			ts.import_ambient(Site, Module), Module != "virtual:approved".
+		violation(Site, File, Specifier) :- core_module(File), ts.import_edge(Site, File, _, Specifier),
+			ts.import_unresolved(Site).
+		violation(Site, File, Specifier) :- core_module(File), ts.import_edge(Site, File, _, Specifier),
+			!ts.import_classified(Site).
 	`)
 	.report("violation")
 	.expectNonEmpty("core_module")
-	.message((row) => `Core modules must not import package ${row.Pkg}`);
+	.message((row) => `Core modules must not import ${row.Target}`);
 ```
 
-The fixture reports `forbidden-lib` at `src/core/packages.ts:2`; the physical `approved-lib` import is allowed and the ambient `virtual:env` module has no package row. Unresolved imports are outside this rule and can be checked with the previous strict policy.
+The fixture allows `approved-lib`, `virtual:approved`, and internal imports. It reports `forbidden-lib`, the ambient `virtual:env` and `node:fs` modules, a wildcard CSS ambient module, and an unresolved import. The rule also reports unclassified imports, such as paths aliases that resolve outside the workspace and `node_modules`. `import_classified` includes unresolved imports, so the explicit `import_unresolved` clause is necessary. Ambient allow-list entries match declared module names; allowing a wildcard pattern permits every import matched by that declaration. Computed imports have no `import_edge` and need a separate `import_opaque` check, as in the strict code-loading example above.
 
 ### Core type boundaries
 
