@@ -304,7 +304,9 @@ The `declaration_fn` relation is a direct link to a retained implementation. Its
 | `ts.import_form/2` | `Site:E!, Form:N` | /static, /reexport, /dynamic, /require, /import_equals or /import_type. |
 | `ts.import_internal/1` | `Site:E!` | Resolves to a workspace file outside node_modules; target need not be a primary module. |
 | `ts.import_unresolved/1` | `Site:E!` | No resolved file or declared module under an observed context; not a missing collection result. |
-| `ts.import_package/2` | `Site:E!, Package:S` | Package name supported by physical module resolution, including workspace packages when applicable; virtual ambient modules have no package row. |
+| `ts.import_package/2` | `Site:E!, Package:S` | Resolved physical package name, including workspace packages when applicable; ambient module declarations use `import_ambient`. |
+| `ts.import_ambient/2` | `Site:E!, Module:S` | Declared ambient module name when no physical file resolves the import; wildcard declarations use the declared pattern. An `/ambient_module` `external_call` uses the target declaration's module, which can differ when the imported module re-exports the target, so a name join can miss calls. |
+| `ts.import_ambient_origin/3` | `Site:E!, OriginKind:N, Origin:S` | Declaring file or package of an ambient module. OriginKind is `/lib`, `/package`, `/declaration_file` or `/source_file`; augmentation can produce multiple rows. |
 | `ts.import_type_only/1` | `Site:E!` | Reference is exclusively type-oriented under the defined syntax classification. |
 | `ts.import_retained/1` | `Site:E!` | All-type named bindings whose statement is retained as a runtime load by verbatimModuleSyntax. |
 | `ts.import_symbol/3` | `Site:E!, Name:S, Kind:N` | Introduced binding; Kind is /default, /namespace or /named. Side-effect imports have no binding rows. |
@@ -312,6 +314,8 @@ The `declaration_fn` relation is a direct link to a retained implementation. Its
 | `ts.import_opaque/1` | `Site:E!` | Dynamic import/require with a nonliteral specifier; no invented resolved edge. |
 | `ts.type_ref/2` | `Site:E!, Name:S` | Supported source type-reference syntax; not the expanded type graph. |
 | `ts.type_ref_target/2` | `Site:E!, TargetFile:P` | Known workspace file declaring the referenced type. |
+
+For imports resolved into `node_modules`, `import_package` uses the directory name from the resolved path or, for a followed symlink, the original path. This includes `tsconfig` paths aliases and preserves npm alias names. A linked workspace target can have both `import_internal` and `import_package` evidence. Package names under `@types` are normalized to the underlying package name unless the import itself starts with `@types/`. A nonexternal source outside the workspace with no `node_modules` path has no package, internal, ambient or unresolved classification, even if the resolution carries a package ID. Ambient imports, including `node:*` modules resolved through declarations, have their own module name and declaring origins rather than an `import_package` row.
 
 ### A.3 Invocation, provenance and function-value evidence
 
@@ -328,6 +332,10 @@ The `declaration_fn` relation is a direct link to a retained implementation. Its
 | `ts.fn_value_escape/2` | `Site:E!, Kind:N` | Supported direct function-valued argument to external/unresolved invocation; only /argument exists. |
 | `ts.fn_value_escape_target/2` | `Site:E!, Target:E!` | Definite collected implementation identified in a transfer observation. |
 | `ts.fn_value_escape_unknown/1` | `Site:E!` | At least one transfer observation could not establish a definite collected implementation. |
+
+Runtime call resolution does not follow interprocedural return values or perform points-to analysis. For example, given a factory `make()` that returns an object containing a closure, both `const { a } = make(); a();` and `const h = make(); h.a();` leave the calls to `a` unresolved and emit `ts.call_unresolved`. `ts.calls_or_refs_reach` can still traverse `ts.fn_ref` edges for closures created or referenced inside `make()`; reachability through a reference does not prove that a closure runs.
+
+`ts.call_declaration` joined with `ts.declaration_fn` describes declaration provenance, not sound runtime target resolution. A conditional return can cause the checker to select only one branch, and the declaration cannot account for mutation of an object's properties after it is created.
 
 ### A.4 Function-signature observations
 
@@ -436,6 +444,7 @@ These helpers derive from base facts and inherit their reporting support. They d
 | `ts.module_has_suspension(File)` | File contains a suspension site at any ownership scope. |
 | `ts.import_has_symbols(Imp)` | Import has at least one introduced binding. |
 | `ts.import_runtime(Imp)` | Non-type-only side-effect/no-binding load, a value binding, or a retained all-type statement. |
+| `ts.import_classified(Site)` | Import has `import_internal`, `import_unresolved`, `import_package` or `import_ambient` evidence. Unresolved imports are classified and must be checked separately by a fail-closed rule. |
 | `ts.module_imports(From, To)` | Runtime source/target path-or-specifier pairs from import evidence; these arguments are data, not IDs. |
 | `ts.imports_reach(From, To)` | One-or-more-step transitive closure of `module_imports`. |
 | `ts.export_from(Site, SourceModule, Name)` | Immediate source-side path and name from a binding-specific re-export. |

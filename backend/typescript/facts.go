@@ -142,6 +142,16 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 		if edge.Package != "" {
 			b.output.Add(b.relations["import_package"], id, str(edge.Package))
 		}
+		if edge.AmbientModule != "" {
+			b.output.Add(b.relations["import_ambient"], id, str(edge.AmbientModule))
+		}
+		for _, origin := range edge.AmbientOrigins {
+			kind, err := name(origin.OriginKind)
+			if err != nil {
+				return err
+			}
+			b.output.Add(b.relations["import_ambient_origin"], id, kind, str(origin.Origin))
+		}
 		if edge.IsTypeOnly {
 			b.output.Add(b.relations["import_type_only"], id)
 		}

@@ -307,11 +307,37 @@ Decl import_unresolved(Site)
 Decl import_package(Site, Pkg)
   descr [
     extensional(),
-    doc("Resolved package name, including workspace packages when applicable."),
+    doc("Resolved physical package name, including workspace packages when applicable; ambient module declarations use import_ambient."),
     arg(Site, "Site"),
     arg_role(Site, "entity"),
     arg_report_support(Site, "required"),
     arg(Pkg, "Package")
+  ].
+
+Decl import_ambient(Site, Module)
+  descr [
+    extensional(),
+    doc("Import resolved to a declared ambient module without physical file resolution. Module is the declared module name (pattern for wildcards). An /ambient_module external_call uses the target declaration's module, which can differ when the imported module re-exports the target, so a name join can miss calls."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Module, "Module")
+  ].
+
+Decl import_ambient_origin(Site, OriginKind, Origin)
+  descr [
+    extensional(),
+    doc("Declaring file or package origin of a resolved ambient module; multiple rows may appear under module augmentation."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(OriginKind, "OriginKind"),
+    arg_representation(OriginKind, "name"),
+    arg_allowed_name(OriginKind, "lib"),
+    arg_allowed_name(OriginKind, "package"),
+    arg_allowed_name(OriginKind, "declaration_file"),
+    arg_allowed_name(OriginKind, "source_file"),
+    arg(Origin, "Origin")
   ].
 
 Decl import_type_only(Site)

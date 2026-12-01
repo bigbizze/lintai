@@ -244,6 +244,7 @@ func (e *extractor) applyConfiguredSourceEntries(entries []configuredSourceEntry
 		if sourceOutcome == "" {
 			// Auxiliary declaration anchors use the same immutable source-key
 			// cache as the primary context, including on an unchanged check.
+			sourceProgram.ex.operations.extraction = e.operations.extraction
 			sourceProgram.ex.operations.sourceDigests = e.operations.sourceDigests
 			sourceProgram.ex.operations.trackingCache = e.operations.trackingCache
 			sourceProgram.ex.operations.trackingPrevious = e.operations.trackingPrevious

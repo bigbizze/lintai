@@ -1,11 +1,11 @@
 # LintAI 0.11.1 implementation specification (Rev 2)
 
-- **Status:** ready for implementation
+- **Status:** implementation record, corrected for linked packages and ambient imports
 - **Target release:** 0.11.1
 - **Baseline:** `c049d17e4f18d8c8ad2dcc37b2f7852c71399f1a` (`main` after 0.11.0)
 - **Platforms:** Linux and macOS, x64 and arm64. Windows stays out of scope.
 
-Copy this document into the repository as `specs/lintai-0.11.1-imports-and-stability.md` before writing code. Bump every package and `rulepack.BuilderVersion` (`internal/rulepack/inputs.go`) to `0.11.1`.
+Bump every package and `rulepack.BuilderVersion` (`internal/rulepack/inputs.go`) to `0.11.1`.
 
 ---
 
@@ -15,7 +15,7 @@ Copy this document into the repository as `specs/lintai-0.11.1-imports-and-stabi
 
 1. **Fix AST `Name().Text()` panics** on binding-pattern variable declarations (`containerNameForNode`, `expressionFunctionBinding`) and computed declaration names (`declarationTextName`), plus add a panic-recovery boundary in `BuildSnapshot` so an unexpected AST panic returns an error instead of killing `lintai serve`.
 2. **Classify resolved ambient and `node:*` imports** via two new base relations (`ts.import_ambient`, `ts.import_ambient_origin`) and one prelude helper (`ts.import_classified`), closing the fail-open gap in package allow-list rules.
-3. **Fix `ts.import_package` for `tsconfig` `paths` aliases** so aliases resolving into `node_modules` report the resolved package name (aligned with `ts.external_call`) and aliases resolving outside the workspace and `node_modules` stay unclassified.
+3. **Fix `ts.import_package` for `tsconfig` `paths` aliases** so aliases resolving into `node_modules`, including linked packages, report the package name, while nonexternal source outside the workspace and `node_modules` stays unclassified.
 4. **Bump the TypeScript producer contract** to `ts-vocabulary/4` and `"typescript-producer-owner-context-2"` in one batch (which changes `catalogIdentity` → `PolicyDigest`, so locked projects get a single re-approval prompt for all semantic changes above).
 5. **Align docs, examples, and goldens** for ambient imports, `import_package`, and the runtime `call_unresolved` boundary on factory-returned / destructured closures.
 
@@ -82,12 +82,12 @@ Add two fields to `ImportEdge`:
 - `AmbientModule string`
 - `AmbientOrigins []AmbientImportOrigin`
 
-In `collectImport`, when `resolveModuleSpecifier` is not resolved and `symbol := e.checker.ResolveExternalModuleName(moduleSpecifier, nil)` is non-nil:
+In `collectImport`, when `resolveModuleSpecifier` is not resolved, use the checker's symbol lookup on the actual module specifier so that import attributes select the right ambient declaration. If the lookup does not recognize a `require()` expression, use `ResolveExternalModuleName` as a fallback for that form.
 
 1. **Declared module name (`AmbientModule`):**
-   - Scan `symbol.Declarations()` for an `ast.ModuleDeclaration` whose `Name()` is a string literal (`ast.IsModuleDeclaration(decl) && decl.Name() != nil && ast.IsStringLiteral(decl.Name())`), and take `decl.Name().Text()`.
-   - **No `symbol.Name()` fallback:** If no declaration is a string-literal `ModuleDeclaration`, leave `AmbientModule = ""` and `AmbientOrigins = nil` (do not emit `import_ambient`, so a non-ambient file symbol can never leak a quoted absolute path into facts).
-   - This produces `"node:fs"`, `"node:fs/promises"`, `"fs"`, `"$app/navigation"`, `"virtual:env"`, and `"*.css"` (the declared pattern for wildcard ambient modules)—matching the `Origin` emitted by `ts.external_call` for `/ambient_module`.
+   - Use `ast.GetNonAugmentationDeclaration(symbol)` and take its string-literal module name. A wildcard module augmented by a relative declaration keeps the wildcard name.
+   - **No `symbol.Name()` fallback:** If the non-augmentation declaration is not a string-literal `ModuleDeclaration`, leave `AmbientModule = ""` and `AmbientOrigins = nil` (do not emit `import_ambient`, so a non-ambient file symbol can never leak a quoted absolute path into facts).
+   - This produces `"node:fs"`, `"node:fs/promises"`, `"fs"`, `"$app/navigation"`, `"virtual:env"`, and `"*.css"` (the declared pattern for wildcard ambient modules). A re-exported call can name the target's ambient module instead.
 2. **Declaring origins (`AmbientOrigins`):**
    - Only populated when `AmbientModule != ""`.
    - For each `decl` in `symbol.Declarations()`:
@@ -109,15 +109,13 @@ Extract a shared helper in `internal/tsgo/lintaiapi/snapshot.go`:
 func packageNameFromNodeModulesPath(fileName string, keepTypesPrefix bool) (string, bool)
 ```
 
-Use it in both `externalModule` (with `keepTypesPrefix = false`) and `collectImport`'s resolved, non-internal branch:
+Use it in both `externalModule` (with `keepTypesPrefix = false`) and `collectImport`. Determine the workspace target independently of package classification, so an import can be both internal and a package:
 
-1. **Path first (aligned with `externalModule` / `external_call`):** If `pkg, ok := packageNameFromNodeModulesPath(resolvedPath, strings.HasPrefix(specifier, "@types/")); ok`: use `pkg`.
+1. **Path first (aligned with `externalModule` / `external_call`):** Try `ResolvedFileName`, then `OriginalPath`, using `packageNameFromNodeModulesPath` and retaining `@types/` for direct `@types/` specifiers. `OriginalPath` retains the node_modules link name when resolution follows a symlink.
    - Fixes `paths` aliases like `"#pkg": ["./node_modules/realpkg/dist/index.d.ts"]` → `"realpkg"` (not `"#pkg"`).
-   - Aligns npm aliases (`"my-alias": "npm:real-pkg"`) with `ts.external_call`, because both use the last `/node_modules/` directory name.
+   - Aligns npm aliases (`"my-alias": "npm:real-pkg"`) with `ts.external_call` when the declaration is under `node_modules`, because both use the last `/node_modules/` directory name.
    - Maps `node_modules/@types/foo` → `"foo"` and `node_modules/@types/scope__pkg` → `"@scope/pkg"`, while keeping `"@types/foo"` when the specifier itself starts with `"@types/"`.
-2. **External library fallback:** Else if `resolved.IsExternalLibraryImport`:
-   - If `resolved.PackageId.Name != ""`: use `normalizeTypesPackageName(resolved.PackageId.Name, strings.HasPrefix(specifier, "@types/"))`.
-   - Else: use `packageNameFromSpecifier(specifier)`.
+2. **Package identity fallback:** If no node_modules path identifies a package, use the normalized `resolved.PackageId.Name` for a workspace-internal target or an external-library import. For an external-library import with no package ID, use `packageNameFromSpecifier(specifier)`.
 3. **External non-package path:** Otherwise (`!resolved.IsExternalLibraryImport` and not under `/node_modules/`—for example `../../shared/x.ts` or a `paths` alias `"@shared/*": ["../shared/*"]` pointing outside the workspace): leave `packageName = ""` so the import remains unclassified (caught by `!ts.import_classified(Site)`).
 
 ### 4.3 Schema, prelude, and emission (`backend/typescript/`)
@@ -132,7 +130,7 @@ Use it in both `externalModule` (with `keepTypesPrefix = false`) and `collectImp
 Decl import_ambient(Site, Module)
   descr [
     extensional(),
-    doc("Import resolved to a declared ambient module without physical file resolution. Module is the declared module name (pattern for wildcards), matching external_call for /ambient_module."),
+    doc("Import resolved to a declared ambient module without physical file resolution. Module is the declared module name (pattern for wildcards). An /ambient_module external_call uses the target declaration's module, which can differ when the imported module re-exports the target, so a name join can miss calls."),
     arg(Site, "Site"),
     arg_role(Site, "entity"),
     arg_report_support(Site, "required"),
@@ -180,7 +178,7 @@ Bump the producer stamp and contract version in `describe()`:
 - Implementation stamp: `"typescript-producer-owner-context-2"`
 - Contract version: `"ts-vocabulary/4"`
 
-Because `catalogIdentity` (`engine/catalog.go:147`) hashes the full `ProducerDescription` into `PolicyDigest` (`engine/lock.go:212`), locked repositories will be prompted once to review and re-run `lintai lock` after upgrading.
+Because `catalogIdentity` (`engine/catalog.go:147`) hashes the full `ProducerDescription` into `PolicyDigest` (`engine/lock.go:212`), locked repositories must review the upgrade. When retaining their existing inputs, they then run `lintai build-rules` followed by `lintai lock`.
 
 ---
 
@@ -197,8 +195,8 @@ Because `catalogIdentity` (`engine/catalog.go:147`) hashes the full `ProducerDes
 3. **PR description / GitHub Release notes:**
    - User docs remain present-tense (do not add `CHANGELOG.md` or migration sections to user docs, matching `1ca9107`).
    - Document in the PR description and `v0.11.1` GitHub Release notes:
-     - `ts-vocabulary/4` bump requires locked repos to re-run `lintai lock`.
-     - `ts.import_package` values change for `tsconfig` `paths` aliases pointing into `node_modules` (now the resolved package name) or outside the workspace (now unclassified).
+     - After reviewing the `ts-vocabulary/4` upgrade, locked repos retaining their inputs run `lintai build-rules` then `lintai lock`.
+     - `ts.import_package` values change for `tsconfig` `paths` aliases pointing into `node_modules` (now the package directory name); nonexternal source outside the workspace and `node_modules` is unclassified.
      - New relations `ts.import_ambient`, `ts.import_ambient_origin`, and helper `ts.import_classified`.
      - Panic fixes for binding-pattern initializers and computed declaration names.
 

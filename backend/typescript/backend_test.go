@@ -78,15 +78,22 @@ func (b *Backend) buildLintaiSnapshot(ctx context.Context, repoRoot, workspaceRo
 // support from a full collection, including metadata-only collection.
 func TestRequestedRelationsMatchFullCollection(t *testing.T) {
 	root := t.TempDir()
+	writeWorkspaceFile(t, root, "tsconfig.json", `{"compilerOptions":{"module":"preserve","moduleResolution":"bundler","types":["fwk"]},"include":["src/**/*.ts","source.ts"]}`)
 	writeWorkspaceFile(t, root, "src/main.ts", `
 import { helper } from "./other";
+import { read } from "virtual:env";
+import { inline } from "inline:mod";
 export { external } from "../dist/generated";
 export type Result = { value: string };
 export function calculate(value: Result): Result { return value; }
 export function choose(value: true | "ready"): true | "ready" { return value; }
-calculate({ value: helper("ok") });
+calculate({ value: helper(read() + inline()) });
 `)
 	writeWorkspaceFile(t, root, "src/other.ts", `export function helper(value: string): string { return value; }`)
+	writeWorkspaceFile(t, root, "src/ambient.d.ts", `declare module "virtual:env" { export const mode: string; }`)
+	writeWorkspaceFile(t, root, "src/inline.ts", `declare module "inline:mod" { export function inline(): string; }`)
+	writeWorkspaceFile(t, root, "node_modules/@types/fwk/package.json", `{"name":"@types/fwk","version":"1.0.0","types":"index.d.ts"}`)
+	writeWorkspaceFile(t, root, "node_modules/@types/fwk/index.d.ts", `declare module "virtual:env" { export function read(): string; }`)
 	writeWorkspaceFile(t, root, "dist/generated.d.ts", "export declare function external(): void;\n//# sourceMappingURL=generated.d.ts.map\n")
 	writeWorkspaceFile(t, root, "dist/generated.d.ts.map", `{"version":3,"file":"generated.d.ts","sources":["../source.ts"],"names":[],"mappings":"AAAA"}`)
 	writeWorkspaceFile(t, root, "source.ts", `export function external(): void {}`)
@@ -113,6 +120,33 @@ calculate({ value: helper("ok") });
 		return batch
 	}
 	full := collect(all)
+	ambientRows := full.Relations[byName["ts.import_ambient"].Predicate]
+	ambientSites := make(map[string]facts.Value)
+	for _, row := range ambientRows {
+		ambientSites[row[1].String] = row[0]
+	}
+	if len(ambientRows) != 2 || ambientSites["virtual:env"] == (facts.Value{}) || ambientSites["inline:mod"] == (facts.Value{}) {
+		t.Fatalf("fixture did not produce both declared ambient imports: %v", ambientRows)
+	}
+	originRows := full.Relations[byName["ts.import_ambient_origin"].Predicate]
+	wantOrigins := [][]facts.Value{
+		{ambientSites["virtual:env"], facts.Name("declaration_file"), facts.String("src/ambient.d.ts")},
+		{ambientSites["virtual:env"], facts.Name("package"), facts.String("fwk")},
+		{ambientSites["inline:mod"], facts.Name("source_file"), facts.String("src/inline.ts")},
+	}
+	if len(originRows) != len(wantOrigins) {
+		t.Fatalf("ambient origins = %v, want %v", originRows, wantOrigins)
+	}
+	for _, want := range wantOrigins {
+		if !slices.ContainsFunc(originRows, func(row []facts.Value) bool { return slices.Equal(row, want) }) {
+			t.Errorf("ambient origins = %v, missing %v", originRows, want)
+		}
+	}
+	for module, site := range ambientSites {
+		if support, ok := full.Anchors[site.String]; !ok || support.Location.File != "src/main.ts" {
+			t.Fatalf("ambient import %s missing reportable source support: %+v", module, support)
+		}
+	}
 	fnKind := byName["ts.fn_kind"].Predicate
 	if len(full.Relations[fnKind]) == 0 {
 		t.Fatal("fixture did not produce a function kind")

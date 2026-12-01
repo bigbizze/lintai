@@ -18,6 +18,7 @@ import (
 	"github.com/bigbizze/lintai/diagnostics"
 	"github.com/bigbizze/lintai/engine"
 	"github.com/bigbizze/lintai/internal/rulepack"
+	"github.com/bigbizze/lintai/internal/tsgo/lintaiapi"
 	"github.com/bigbizze/lintai/internal/workspace"
 	"github.com/bigbizze/lintai/observe"
 	"github.com/bigbizze/lintai/server"
@@ -58,6 +59,9 @@ func exitCode(err error, stderr io.Writer) int {
 	var coded *exitError
 	if errors.As(err, &coded) {
 		return coded.code
+	}
+	if errors.Is(err, lintaiapi.ErrExtractionPanic) {
+		return exitRuleError
 	}
 	return exitUsage
 }

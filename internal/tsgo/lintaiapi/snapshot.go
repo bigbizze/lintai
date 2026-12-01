@@ -2,6 +2,7 @@ package lintaiapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -222,6 +223,11 @@ type ImportedSymbol struct {
 	IsTypeOnly bool
 }
 
+type AmbientImportOrigin struct {
+	OriginKind string
+	Origin     string
+}
+
 type ImportEdge struct {
 	EntityID           string
 	SemanticKey        string
@@ -232,6 +238,8 @@ type ImportEdge struct {
 	Internal           bool
 	Unresolved         bool
 	Package            string
+	AmbientModule      string
+	AmbientOrigins     []AmbientImportOrigin
 	ImportedSymbols    []ImportedSymbol
 	HasDefaultImport   bool
 	HasNamespaceImport bool
@@ -487,6 +495,7 @@ type extractor struct {
 // demand; they are not user-facing configuration.
 type semanticOperations struct {
 	sourceDigests    map[string]string
+	extraction       *snapshotExtraction
 	signatures       bool
 	declarationTypes bool
 	typeStructure    bool
@@ -496,6 +505,25 @@ type semanticOperations struct {
 	moduleFiles      map[string]bool
 	plan             *ordinaryPlan
 	owner            *ordinaryProgram
+}
+
+// snapshotExtraction belongs to one BuildSnapshot call, so concurrent
+// extractions cannot overwrite each other's panic context.
+type snapshotExtraction struct {
+	file string
+}
+
+func (s *snapshotExtraction) withFile(file string, extract func()) {
+	if s == nil {
+		extract()
+		return
+	}
+	previous := s.file
+	s.file = file
+	extract()
+	// Leave the current file in place when extract panics, for the recovery
+	// boundary to report. Restore it on a normal return, including nesting.
+	s.file = previous
 }
 
 type observationOrigin struct {
@@ -600,10 +628,15 @@ type extractTiming struct {
 	types time.Duration
 }
 
+// ErrExtractionPanic identifies an unexpected panic during snapshot extraction.
+var ErrExtractionPanic = errors.New("TypeScript extraction panic")
+
 // BuildSnapshot performs one compiler extraction and returns detached evidence
 // for the inputs it observed. The producer validates that evidence before reuse.
 func BuildSnapshot(ctx context.Context, req BuildSnapshotRequest) (*Snapshot, error) {
-	snapshot, err := buildSnapshotAttempt(ctx, req)
+	snapshot, err := runSnapshotAttempt(func(extraction *snapshotExtraction) (*Snapshot, error) {
+		return buildSnapshotAttempt(ctx, req, extraction)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -631,7 +664,22 @@ func BuildSnapshot(ctx context.Context, req BuildSnapshotRequest) (*Snapshot, er
 	return snapshot, nil
 }
 
-func buildSnapshotAttempt(ctx context.Context, req BuildSnapshotRequest) (*Snapshot, error) {
+func runSnapshotAttempt(attempt func(*snapshotExtraction) (*Snapshot, error)) (snapshot *Snapshot, err error) {
+	extraction := &snapshotExtraction{}
+	defer func() {
+		if value := recover(); value != nil {
+			snapshot = nil
+			if extraction.file != "" {
+				err = fmt.Errorf("%w in %q: %v", ErrExtractionPanic, extraction.file, value)
+			} else {
+				err = fmt.Errorf("%w: %v", ErrExtractionPanic, value)
+			}
+		}
+	}()
+	return attempt(extraction)
+}
+
+func buildSnapshotAttempt(ctx context.Context, req BuildSnapshotRequest, extraction *snapshotExtraction) (*Snapshot, error) {
 	started := time.Now()
 	timing := &extractTiming{}
 	workspaceRoot, err := normalizeAbsPath(req.WorkspaceRoot)
@@ -689,6 +737,7 @@ func buildSnapshotAttempt(ctx context.Context, req BuildSnapshotRequest) (*Snaps
 		host.FS().FileExists(tspath.RootedFilePathFromAbsolute(entry.SourcePath))
 	}
 	operations := operationsForRelations(req.RequestedRelations)
+	operations.extraction = extraction
 	merged.SourceDigests = make(map[string]string)
 	operations.sourceDigests = merged.SourceDigests
 	operations.trackingCache = req.trackingCache
@@ -999,20 +1048,29 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 			missingPrimary = append(missingPrimary, file)
 			continue
 		}
-		if !ex.validateOrigin(observationOrigin{rootFile: file, context: ex.owner}, "module", sourceFile.AsNode()) {
-			continue
-		}
-		relative := ex.relativePath(file)
-		ex.trackModule(moduleID(relative), relative)
-		modules = append(modules, Module{
-			EntityID:    moduleID(relative),
-			SemanticKey: moduleID(relative),
-			Path:        relative,
-			Range:       ex.moduleRange(sourceFile),
+		var canceled error
+		ex.operations.extraction.withFile(file, func() {
+			if canceled = ctx.Err(); canceled != nil {
+				return
+			}
+			if !ex.validateOrigin(observationOrigin{rootFile: file, context: ex.owner}, "module", sourceFile.AsNode()) {
+				return
+			}
+			relative := ex.relativePath(file)
+			ex.trackModule(moduleID(relative), relative)
+			modules = append(modules, Module{
+				EntityID:    moduleID(relative),
+				SemanticKey: moduleID(relative),
+				Path:        relative,
+				Range:       ex.moduleRange(sourceFile),
+			})
+			directives = append(directives, ex.moduleDirectives(sourceFile, relative)...)
+			if parseError, ok := ex.moduleParseError(sourceFile, relative); ok {
+				parseErrors = append(parseErrors, parseError)
+			}
 		})
-		directives = append(directives, ex.moduleDirectives(sourceFile, relative)...)
-		if parseError, ok := ex.moduleParseError(sourceFile, relative); ok {
-			parseErrors = append(parseErrors, parseError)
+		if canceled != nil {
+			return nil, nil, canceled
 		}
 	}
 
@@ -1022,13 +1080,17 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 			continue
 		}
 		if ex.operations.moduleFiles[file] {
-			ex.indexFunctions(sourceFile.AsNode())
+			ex.operations.extraction.withFile(file, func() {
+				ex.indexFunctions(sourceFile.AsNode())
+			})
 		}
 	}
 
 	for _, file := range group.PrimaryFiles {
 		if sourceFile := ex.filesByPath[file]; sourceFile != nil {
-			ex.walkFunctions(sourceFile.AsNode(), observationOrigin{rootFile: file, context: ex.owner})
+			ex.operations.extraction.withFile(file, func() {
+				ex.walkFunctions(sourceFile.AsNode(), observationOrigin{rootFile: file, context: ex.owner})
+			})
 		}
 	}
 
@@ -1037,13 +1099,17 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 		if sourceFile == nil {
 			continue
 		}
-		ex.beginAmbientFile(sourceFile)
-		ex.walkFacts(sourceFile.AsNode(), nil, observationOrigin{rootFile: file, context: ex.owner})
+		ex.operations.extraction.withFile(file, func() {
+			ex.beginAmbientFile(sourceFile)
+			ex.walkFacts(sourceFile.AsNode(), nil, observationOrigin{rootFile: file, context: ex.owner})
+		})
 	}
 	ex.ambientFile = nil
 	for _, file := range group.PrimaryFiles {
 		if sourceFile := ex.filesByPath[file]; sourceFile != nil {
-			ex.collectSemanticExports(sourceFile, observationOrigin{rootFile: file, context: ex.owner})
+			ex.operations.extraction.withFile(file, func() {
+				ex.collectSemanticExports(sourceFile, observationOrigin{rootFile: file, context: ex.owner})
+			})
 		}
 	}
 	if ex.originError != nil {
@@ -1396,9 +1462,7 @@ func mergeSnapshot(into *Snapshot, contribution *validatedContribution) error {
 	if err != nil {
 		return err
 	}
-	into.ImportEdges = mergeByEntityID(into.ImportEdges, partial.ImportEdges, func(item ImportEdge) string {
-		return fmt.Sprintf("%s\x00%s\x00%s\x00%t\x00%t\x00%s\x00%t\x00%t\x00%v", item.EntityID, item.ToPath, item.Form, item.Internal, item.Unresolved, item.Package, item.IsTypeOnly, item.Retained, item.ImportedSymbols)
-	})
+	into.ImportEdges = append(into.ImportEdges, partial.ImportEdges...)
 	into.CallEdges = mergeByEntityID(into.CallEdges, partial.CallEdges, func(item CallEdge) string { return item.EntityID + "\x00" + item.ToSemanticKey })
 	into.ExternalCalls = mergeByEntityID(into.ExternalCalls, partial.ExternalCalls, func(item ExternalCall) string {
 		return item.EntityID + "\x00" + item.OriginKind + "\x00" + item.Module + "\x00" + item.Name
@@ -1463,6 +1527,16 @@ func sortSnapshot(snapshot *Snapshot) {
 	slices.SortFunc(snapshot.ModuleExportsIncomplete, func(a, b ModuleExportsIncompleteFact) int {
 		return strings.Compare(a.File+"\x00"+a.Reason, b.File+"\x00"+b.Reason)
 	})
+}
+
+func sortedAmbientOrigins(origins []AmbientImportOrigin) []AmbientImportOrigin {
+	slices.SortFunc(origins, func(a, b AmbientImportOrigin) int {
+		if cmp := strings.Compare(a.OriginKind, b.OriginKind); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(a.Origin, b.Origin)
+	})
+	return slices.Compact(origins)
 }
 
 func mergeFunctionSlices(existing []Function, incoming []Function) ([]Function, error) {
@@ -1817,19 +1891,27 @@ func (e *extractor) collectImport(node *ast.Node, moduleSpecifier *ast.Node, for
 	internal := false
 	unresolved := false
 	packageName := ""
+	var ambientModule string
+	var ambientOrigins []AmbientImportOrigin
 	if resolved := e.resolveModuleSpecifier(file, moduleSpecifier); resolved.IsResolved() {
 		resolvedPath := normalizeSlash(resolved.ResolvedFileName.AsString())
 		if isWithinRoot(e.workspaceRoot, resolvedPath) && !strings.Contains(resolvedPath, "/node_modules/") {
 			internal = true
 			toPath = e.relativePath(resolvedPath)
-			packageName = resolved.PackageId.Name
-		} else {
-			packageName = packageNameFromSpecifier(specifier)
 		}
-	} else if e.checker.ResolveExternalModuleName(moduleSpecifier, nil) != nil {
-		// An ambient module can resolve without corresponding to a physical package.
+		packageName = packageNameForResolvedImport(resolved, specifier, internal)
 	} else {
-		unresolved = true
+		// The checker derives import attributes from the actual specifier. Its
+		// location lookup does not recognize every require() expression.
+		symbol := e.checker.GetSymbolAtLocation(moduleSpecifier)
+		if symbol == nil && form == ImportFormRequire {
+			symbol = e.checker.ResolveExternalModuleName(moduleSpecifier, nil)
+		}
+		if symbol != nil {
+			ambientModule, ambientOrigins = e.ambientImport(symbol)
+		} else {
+			unresolved = true
+		}
 	}
 	location := e.nodeLocation(file, node)
 	semanticKey := e.registerSite(node, e.callSourceFor(node, owner))
@@ -1845,6 +1927,8 @@ func (e *extractor) collectImport(node *ast.Node, moduleSpecifier *ast.Node, for
 		Internal:           internal,
 		Unresolved:         unresolved,
 		Package:            packageName,
+		AmbientModule:      ambientModule,
+		AmbientOrigins:     ambientOrigins,
 		ImportedSymbols:    importedSymbols,
 		HasDefaultImport:   hasDefaultImport,
 		HasNamespaceImport: hasNamespaceImport,
@@ -1853,6 +1937,36 @@ func (e *extractor) collectImport(node *ast.Node, moduleSpecifier *ast.Node, for
 		Retained:           e.isRetainedTypeImport(node, typeOnly, importedSymbols),
 		Range:              location,
 	})
+}
+
+// ambientImport uses the declared name, including wildcard patterns, instead
+// of the symbol name, which can be a quoted path to a non-ambient file.
+func (e *extractor) ambientImport(symbol *ast.Symbol) (string, []AmbientImportOrigin) {
+	decl := ast.GetNonAugmentationDeclaration(symbol)
+	if decl == nil || !ast.IsModuleDeclaration(decl) || decl.Name() == nil || !ast.IsStringLiteral(decl.Name()) {
+		return "", nil
+	}
+	moduleName := decl.Name().Text()
+	if moduleName == "" {
+		return "", nil
+	}
+	var origins []AmbientImportOrigin
+	for _, decl := range symbol.Declarations() {
+		if decl == nil {
+			continue
+		}
+		kind, origin := e.externalModule(decl)
+		if kind == "" && origin == "" {
+			if file := ast.GetSourceFileOfNode(decl); file != nil {
+				kind = OriginKindSourceFile
+				origin = e.relativePath(normalizeSlash(file.FileName().AsString()))
+			}
+		}
+		if kind != "" && origin != "" && kind != OriginKindAmbientModule {
+			origins = append(origins, AmbientImportOrigin{OriginKind: kind, Origin: origin})
+		}
+	}
+	return moduleName, sortedAmbientOrigins(origins)
 }
 
 // isRetainedTypeImport reports an import or re-export declaration that tsc
@@ -1895,6 +2009,52 @@ func packageNameFromSpecifier(specifier string) string {
 		return parts[0] + "/" + parts[1]
 	}
 	return parts[0]
+}
+
+func normalizeTypesPackageName(packageName string, keepTypesPrefix bool) string {
+	if keepTypesPrefix {
+		return packageName
+	}
+	typed, ok := strings.CutPrefix(packageName, "@types/")
+	if !ok {
+		return packageName
+	}
+	if scope, name, scoped := strings.Cut(typed, "__"); scoped {
+		return "@" + scope + "/" + name
+	}
+	return typed
+}
+
+// packageNameFromNodeModulesPath extracts the npm package name from the last
+// "/node_modules/" segment of fileName, normalizing @types/scope__name -> @scope/name
+// and @types/name -> name unless keepTypesPrefix is true.
+func packageNameFromNodeModulesPath(fileName string, keepTypesPrefix bool) (string, bool) {
+	index := strings.LastIndex(fileName, "/node_modules/")
+	if index < 0 {
+		return "", false
+	}
+	packageName := packageNameFromSpecifier(fileName[index+len("/node_modules/"):])
+	if packageName == "" || strings.HasSuffix(packageName, "/") || strings.HasPrefix(packageName, "@") && !strings.Contains(packageName, "/") {
+		return "", false
+	}
+	return normalizeTypesPackageName(packageName, keepTypesPrefix), true
+}
+
+func packageNameForResolvedImport(resolved *module.ResolvedModule, specifier string, internal bool) string {
+	keepTypesPrefix := strings.HasPrefix(specifier, "@types/")
+	if pkg, ok := packageNameFromNodeModulesPath(normalizeSlash(resolved.ResolvedFileName.AsString()), keepTypesPrefix); ok {
+		return pkg
+	}
+	if pkg, ok := packageNameFromNodeModulesPath(normalizeSlash(resolved.OriginalPath.AsString()), keepTypesPrefix); ok {
+		return pkg
+	}
+	if (internal || resolved.IsExternalLibraryImport) && resolved.PackageId.Name != "" {
+		return normalizeTypesPackageName(resolved.PackageId.Name, keepTypesPrefix)
+	}
+	if resolved.IsExternalLibraryImport {
+		return packageNameFromSpecifier(specifier)
+	}
+	return ""
 }
 
 func (e *extractor) callSourceFor(node *ast.Node, currentFunction *functionState) callSource {
@@ -2459,14 +2619,7 @@ func (e *extractor) externalModule(decl *ast.Node) (string, string) {
 		return OriginKindLib, "lib"
 	}
 	fileName := normalizeSlash(file.FileName().AsString())
-	if index := strings.LastIndex(fileName, "/node_modules/"); index >= 0 {
-		packageName := packageNameFromSpecifier(fileName[index+len("/node_modules/"):])
-		if typed, ok := strings.CutPrefix(packageName, "@types/"); ok {
-			if scope, name, scoped := strings.Cut(typed, "__"); scoped {
-				return OriginKindPackage, "@" + scope + "/" + name
-			}
-			return OriginKindPackage, typed
-		}
+	if packageName, ok := packageNameFromNodeModulesPath(fileName, false); ok {
 		return OriginKindPackage, packageName
 	}
 	if !file.IsDeclarationFile && isWithinRoot(e.workspaceRoot, fileName) {
@@ -3045,7 +3198,7 @@ func expressionFunctionBinding(node, expression *ast.Node, kind string) *functio
 	if parent == nil {
 		return nil
 	}
-	if ast.IsVariableDeclaration(parent) && parent.Initializer() == expression && parent.Name() != nil && (expression == node || ast.IsIdentifier(parent.Name())) {
+	if ast.IsVariableDeclaration(parent) && parent.Initializer() == expression && parent.Name() != nil && ast.IsIdentifier(parent.Name()) {
 		nameNode := parent.Name().AsNode()
 		return &functionMeta{
 			localName:    parent.Name().Text(),
@@ -3110,7 +3263,7 @@ func containerNameForNode(node *ast.Node, namingSource *ast.Node) string {
 		case ast.IsConstructorDeclaration(parent):
 			parts = append([]string{"constructor"}, parts...)
 		case ast.IsVariableDeclaration(parent):
-			if parent.Name() != nil && parent.Initializer() == child && (ast.IsObjectLiteralExpression(child) || child.Kind == ast.KindClassExpression) {
+			if parent.Name() != nil && ast.IsIdentifier(parent.Name()) && parent.Initializer() == child && (ast.IsObjectLiteralExpression(child) || child.Kind == ast.KindClassExpression) {
 				parts = append([]string{parent.Name().Text()}, parts...)
 			}
 		case ast.IsPropertyAssignment(parent):
