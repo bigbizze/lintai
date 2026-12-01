@@ -47,6 +47,9 @@ func describeImport(edge ImportEdge) string {
 	if edge.Package != "" {
 		text += " package=" + edge.Package
 	}
+	if edge.AmbientModule != "" {
+		text += fmt.Sprintf(" ambient=%s origins=%v", edge.AmbientModule, edge.AmbientOrigins)
+	}
 	if edge.IsTypeOnly {
 		text += " type"
 	}
@@ -102,7 +105,7 @@ read();
 		"src/a.ts @/typo -> @/typo static unresolved",
 		"src/a.ts pkg -> pkg static package=pkg",
 		"src/a.ts pkg/sub -> pkg/sub static package=pkg",
-		"src/a.ts virtual:env -> virtual:env static",
+		"src/a.ts virtual:env -> virtual:env static ambient=virtual:env origins=[{declaration_file src/types.d.ts}]",
 	}
 	slices.Sort(got)
 	slices.Sort(want)

@@ -222,6 +222,11 @@ type ImportedSymbol struct {
 	IsTypeOnly bool
 }
 
+type AmbientImportOrigin struct {
+	OriginKind string
+	Origin     string
+}
+
 type ImportEdge struct {
 	EntityID           string
 	SemanticKey        string
@@ -232,6 +237,8 @@ type ImportEdge struct {
 	Internal           bool
 	Unresolved         bool
 	Package            string
+	AmbientModule      string
+	AmbientOrigins     []AmbientImportOrigin
 	ImportedSymbols    []ImportedSymbol
 	HasDefaultImport   bool
 	HasNamespaceImport bool
@@ -1396,9 +1403,9 @@ func mergeSnapshot(into *Snapshot, contribution *validatedContribution) error {
 	if err != nil {
 		return err
 	}
-	into.ImportEdges = mergeByEntityID(into.ImportEdges, partial.ImportEdges, func(item ImportEdge) string {
-		return fmt.Sprintf("%s\x00%s\x00%s\x00%t\x00%t\x00%s\x00%t\x00%t\x00%v", item.EntityID, item.ToPath, item.Form, item.Internal, item.Unresolved, item.Package, item.IsTypeOnly, item.Retained, item.ImportedSymbols)
-	})
+	normalizeImportOrigins(into.ImportEdges)
+	normalizeImportOrigins(partial.ImportEdges)
+	into.ImportEdges = mergeByEntityID(into.ImportEdges, partial.ImportEdges, importEdgeMergeKey)
 	into.CallEdges = mergeByEntityID(into.CallEdges, partial.CallEdges, func(item CallEdge) string { return item.EntityID + "\x00" + item.ToSemanticKey })
 	into.ExternalCalls = mergeByEntityID(into.ExternalCalls, partial.ExternalCalls, func(item ExternalCall) string {
 		return item.EntityID + "\x00" + item.OriginKind + "\x00" + item.Module + "\x00" + item.Name
@@ -1444,7 +1451,13 @@ func sortSnapshot(snapshot *Snapshot) {
 	slices.SortFunc(snapshot.Sites, func(a, b SourceSite) int { return strings.Compare(a.ID, b.ID) })
 	slices.SortFunc(snapshot.Modules, func(a, b Module) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
 	slices.SortFunc(snapshot.Functions, func(a, b Function) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
-	slices.SortFunc(snapshot.ImportEdges, func(a, b ImportEdge) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
+	normalizeImportOrigins(snapshot.ImportEdges)
+	slices.SortFunc(snapshot.ImportEdges, func(a, b ImportEdge) int {
+		if cmp := strings.Compare(a.SemanticKey, b.SemanticKey); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(importEdgeMergeKey(a), importEdgeMergeKey(b))
+	})
 	slices.SortFunc(snapshot.CallEdges, func(a, b CallEdge) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
 	slices.SortFunc(snapshot.ExternalCalls, func(a, b ExternalCall) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
 	slices.SortFunc(snapshot.CallsUnresolved, func(a, b CallUnresolved) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
@@ -1463,6 +1476,26 @@ func sortSnapshot(snapshot *Snapshot) {
 	slices.SortFunc(snapshot.ModuleExportsIncomplete, func(a, b ModuleExportsIncompleteFact) int {
 		return strings.Compare(a.File+"\x00"+a.Reason, b.File+"\x00"+b.Reason)
 	})
+}
+
+func normalizeImportOrigins(edges []ImportEdge) {
+	for i := range edges {
+		edges[i].AmbientOrigins = sortedAmbientOrigins(edges[i].AmbientOrigins)
+	}
+}
+
+func sortedAmbientOrigins(origins []AmbientImportOrigin) []AmbientImportOrigin {
+	slices.SortFunc(origins, func(a, b AmbientImportOrigin) int {
+		if cmp := strings.Compare(a.OriginKind, b.OriginKind); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(a.Origin, b.Origin)
+	})
+	return slices.Compact(origins)
+}
+
+func importEdgeMergeKey(item ImportEdge) string {
+	return fmt.Sprintf("%s\x00%s\x00%s\x00%t\x00%t\x00%s\x00%t\x00%t\x00%v\x00%q\x00%q", item.EntityID, item.ToPath, item.Form, item.Internal, item.Unresolved, item.Package, item.IsTypeOnly, item.Retained, item.ImportedSymbols, item.AmbientModule, item.AmbientOrigins)
 }
 
 func mergeFunctionSlices(existing []Function, incoming []Function) ([]Function, error) {
@@ -1817,6 +1850,8 @@ func (e *extractor) collectImport(node *ast.Node, moduleSpecifier *ast.Node, for
 	internal := false
 	unresolved := false
 	packageName := ""
+	var ambientModule string
+	var ambientOrigins []AmbientImportOrigin
 	if resolved := e.resolveModuleSpecifier(file, moduleSpecifier); resolved.IsResolved() {
 		resolvedPath := normalizeSlash(resolved.ResolvedFileName.AsString())
 		if isWithinRoot(e.workspaceRoot, resolvedPath) && !strings.Contains(resolvedPath, "/node_modules/") {
@@ -1824,10 +1859,10 @@ func (e *extractor) collectImport(node *ast.Node, moduleSpecifier *ast.Node, for
 			toPath = e.relativePath(resolvedPath)
 			packageName = resolved.PackageId.Name
 		} else {
-			packageName = packageNameFromSpecifier(specifier)
+			packageName = packageNameForResolvedImport(resolved, specifier)
 		}
-	} else if e.checker.ResolveExternalModuleName(moduleSpecifier, nil) != nil {
-		// An ambient module can resolve without corresponding to a physical package.
+	} else if symbol := e.checker.ResolveExternalModuleName(moduleSpecifier, nil); symbol != nil {
+		ambientModule, ambientOrigins = e.ambientImport(symbol)
 	} else {
 		unresolved = true
 	}
@@ -1845,6 +1880,8 @@ func (e *extractor) collectImport(node *ast.Node, moduleSpecifier *ast.Node, for
 		Internal:           internal,
 		Unresolved:         unresolved,
 		Package:            packageName,
+		AmbientModule:      ambientModule,
+		AmbientOrigins:     ambientOrigins,
 		ImportedSymbols:    importedSymbols,
 		HasDefaultImport:   hasDefaultImport,
 		HasNamespaceImport: hasNamespaceImport,
@@ -1853,6 +1890,38 @@ func (e *extractor) collectImport(node *ast.Node, moduleSpecifier *ast.Node, for
 		Retained:           e.isRetainedTypeImport(node, typeOnly, importedSymbols),
 		Range:              location,
 	})
+}
+
+// ambientImport uses the declared name, including wildcard patterns, instead
+// of the symbol name, which can be a quoted path to a non-ambient file.
+func (e *extractor) ambientImport(symbol *ast.Symbol) (string, []AmbientImportOrigin) {
+	var moduleName string
+	for _, decl := range symbol.Declarations() {
+		if decl != nil && ast.IsModuleDeclaration(decl) && decl.Name() != nil && ast.IsStringLiteral(decl.Name()) {
+			moduleName = decl.Name().Text()
+			break
+		}
+	}
+	if moduleName == "" {
+		return "", nil
+	}
+	var origins []AmbientImportOrigin
+	for _, decl := range symbol.Declarations() {
+		if decl == nil {
+			continue
+		}
+		kind, origin := e.externalModule(decl)
+		if kind == "" && origin == "" {
+			if file := ast.GetSourceFileOfNode(decl); file != nil {
+				kind = OriginKindSourceFile
+				origin = e.relativePath(normalizeSlash(file.FileName().AsString()))
+			}
+		}
+		if kind != "" && origin != "" && kind != OriginKindAmbientModule {
+			origins = append(origins, AmbientImportOrigin{OriginKind: kind, Origin: origin})
+		}
+	}
+	return moduleName, sortedAmbientOrigins(origins)
 }
 
 // isRetainedTypeImport reports an import or re-export declaration that tsc
@@ -1895,6 +1964,49 @@ func packageNameFromSpecifier(specifier string) string {
 		return parts[0] + "/" + parts[1]
 	}
 	return parts[0]
+}
+
+func normalizeTypesPackageName(packageName string, keepTypesPrefix bool) string {
+	if keepTypesPrefix {
+		return packageName
+	}
+	typed, ok := strings.CutPrefix(packageName, "@types/")
+	if !ok {
+		return packageName
+	}
+	if scope, name, scoped := strings.Cut(typed, "__"); scoped {
+		return "@" + scope + "/" + name
+	}
+	return typed
+}
+
+// packageNameFromNodeModulesPath extracts the npm package name from the last
+// "/node_modules/" segment of fileName, normalizing @types/scope__name -> @scope/name
+// and @types/name -> name unless keepTypesPrefix is true.
+func packageNameFromNodeModulesPath(fileName string, keepTypesPrefix bool) (string, bool) {
+	index := strings.LastIndex(fileName, "/node_modules/")
+	if index < 0 {
+		return "", false
+	}
+	packageName := packageNameFromSpecifier(fileName[index+len("/node_modules/"):])
+	if packageName == "" || strings.HasSuffix(packageName, "/") || strings.HasPrefix(packageName, "@") && !strings.Contains(packageName, "/") {
+		return "", false
+	}
+	return normalizeTypesPackageName(packageName, keepTypesPrefix), true
+}
+
+func packageNameForResolvedImport(resolved *module.ResolvedModule, specifier string) string {
+	keepTypesPrefix := strings.HasPrefix(specifier, "@types/")
+	if pkg, ok := packageNameFromNodeModulesPath(normalizeSlash(resolved.ResolvedFileName.AsString()), keepTypesPrefix); ok {
+		return pkg
+	}
+	if resolved.IsExternalLibraryImport {
+		if resolved.PackageId.Name != "" {
+			return normalizeTypesPackageName(resolved.PackageId.Name, keepTypesPrefix)
+		}
+		return packageNameFromSpecifier(specifier)
+	}
+	return ""
 }
 
 func (e *extractor) callSourceFor(node *ast.Node, currentFunction *functionState) callSource {
@@ -2459,14 +2571,7 @@ func (e *extractor) externalModule(decl *ast.Node) (string, string) {
 		return OriginKindLib, "lib"
 	}
 	fileName := normalizeSlash(file.FileName().AsString())
-	if index := strings.LastIndex(fileName, "/node_modules/"); index >= 0 {
-		packageName := packageNameFromSpecifier(fileName[index+len("/node_modules/"):])
-		if typed, ok := strings.CutPrefix(packageName, "@types/"); ok {
-			if scope, name, scoped := strings.Cut(typed, "__"); scoped {
-				return OriginKindPackage, "@" + scope + "/" + name
-			}
-			return OriginKindPackage, typed
-		}
+	if packageName, ok := packageNameFromNodeModulesPath(fileName, false); ok {
 		return OriginKindPackage, packageName
 	}
 	if !file.IsDeclarationFile && isWithinRoot(e.workspaceRoot, fileName) {
