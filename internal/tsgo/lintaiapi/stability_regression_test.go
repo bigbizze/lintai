@@ -142,13 +142,12 @@ func TestSnapshotRecoveryReportsCurrentFile(t *testing.T) {
 
 type panicDuringFileContext struct {
 	context.Context
-	checks int
+	extraction *snapshotExtraction
+	file       string
 }
 
 func (c *panicDuringFileContext) Err() error {
-	c.checks++
-	// Planning checks once, followed by one check for each real source file.
-	if c.checks == 3 {
+	if c.extraction.file == c.file {
 		panic("simulated file processing panic")
 	}
 	return nil
@@ -161,8 +160,11 @@ func TestBuildSnapshotRecoveryReportsActiveFile(t *testing.T) {
 		"src/first.ts":  `export const first = 1;`,
 		"src/second.ts": `export const second = 2;`,
 	})
-	ctx := &panicDuringFileContext{Context: context.Background()}
-	snapshot, err := BuildSnapshot(ctx, BuildSnapshotRequest{WorkspaceRoot: root, Files: files})
+	ctx := &panicDuringFileContext{Context: context.Background(), file: files[1]}
+	snapshot, err := runSnapshotAttempt(func(extraction *snapshotExtraction) (*Snapshot, error) {
+		ctx.extraction = extraction
+		return buildSnapshotAttempt(ctx, BuildSnapshotRequest{WorkspaceRoot: root, Files: files}, extraction)
+	})
 	if snapshot != nil || !errors.Is(err, ErrExtractionPanic) || !strings.Contains(err.Error(), "simulated file processing panic") || !strings.Contains(err.Error(), files[1]) || strings.Contains(err.Error(), files[0]) {
 		t.Fatalf("panic returned snapshot=%+v error=%v, want current file %q", snapshot, err, files[1])
 	}
