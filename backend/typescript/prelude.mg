@@ -13,6 +13,11 @@ Decl module_has_suspension(File).
 module_has_suspension(File) :- site(Site, File), suspension_site(Site, _).
 Decl import_has_symbols(Imp).
 import_has_symbols(Imp) :- import_symbol(Imp, _, _).
+Decl import_classified(Site).
+import_classified(Site) :- import_internal(Site).
+import_classified(Site) :- import_unresolved(Site).
+import_classified(Site) :- import_package(Site, _).
+import_classified(Site) :- import_ambient(Site, _).
 Decl import_runtime(Imp).
 import_runtime(Imp) :- import_edge(Imp, _, _, _), !import_type_only(Imp), !import_has_symbols(Imp).
 import_runtime(Imp) :- import_retained(Imp).

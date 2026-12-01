@@ -87,7 +87,7 @@ func (b *Backend) describe() (facts.ProducerDescription, error) {
 		"files":            string(b.settings.Files),
 		"sourceLinks":      b.settings.SourceLinks,
 	}
-	description, err := facts.DescribeSchema(b.namespace, "lintai.typescript", "typescript-producer-owner-context-1", "ts-vocabulary/3", configuration, Schema())
+	description, err := facts.DescribeSchema(b.namespace, "lintai.typescript", "typescript-producer-owner-context-2", "ts-vocabulary/4", configuration, Schema())
 	if err != nil {
 		return facts.ProducerDescription{}, err
 	}
