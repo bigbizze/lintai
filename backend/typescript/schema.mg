@@ -317,7 +317,7 @@ Decl import_package(Site, Pkg)
 Decl import_ambient(Site, Module)
   descr [
     extensional(),
-    doc("Import resolved to a declared ambient module without physical file resolution. Module is the declared module name (pattern for wildcards), matching external_call for /ambient_module."),
+    doc("Import resolved to a declared ambient module without physical file resolution. Module is the declared module name (pattern for wildcards). An /ambient_module external_call uses the target declaration's module, which can differ when the imported module re-exports the target, so a name join can miss calls."),
     arg(Site, "Site"),
     arg_role(Site, "entity"),
     arg_report_support(Site, "required"),

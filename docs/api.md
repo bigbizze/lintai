@@ -305,7 +305,7 @@ The `declaration_fn` relation is a direct link to a retained implementation. Its
 | `ts.import_internal/1` | `Site:E!` | Resolves to a workspace file outside node_modules; target need not be a primary module. |
 | `ts.import_unresolved/1` | `Site:E!` | No resolved file or declared module under an observed context; not a missing collection result. |
 | `ts.import_package/2` | `Site:E!, Package:S` | Resolved physical package name, including workspace packages when applicable; ambient module declarations use `import_ambient`. |
-| `ts.import_ambient/2` | `Site:E!, Module:S` | Declared ambient module name when no physical file resolves the import; wildcard declarations use the declared pattern. The name matches the `/ambient_module` origin of `external_call`. |
+| `ts.import_ambient/2` | `Site:E!, Module:S` | Declared ambient module name when no physical file resolves the import; wildcard declarations use the declared pattern. An `/ambient_module` `external_call` uses the target declaration's module, which can differ when the imported module re-exports the target, so a name join can miss calls. |
 | `ts.import_ambient_origin/3` | `Site:E!, OriginKind:N, Origin:S` | Declaring file or package of an ambient module. OriginKind is `/lib`, `/package`, `/declaration_file` or `/source_file`; augmentation can produce multiple rows. |
 | `ts.import_type_only/1` | `Site:E!` | Reference is exclusively type-oriented under the defined syntax classification. |
 | `ts.import_retained/1` | `Site:E!` | All-type named bindings whose statement is retained as a runtime load by verbatimModuleSyntax. |

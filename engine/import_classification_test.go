@@ -16,8 +16,8 @@ import (
 )
 
 // Real TypeScript imports and calls flow through demand planning, collection,
-// and Mangle evaluation. The join must use the ambient declaration name, and
-// a physical alias outside the workspace must remain visible to strict rules.
+// and Mangle evaluation. A name join can match direct ambient calls but miss
+// re-exports; a physical alias outside the workspace remains unclassified.
 func TestAmbientCallJoinAndUnclassifiedImportPolicy(t *testing.T) {
 	root := t.TempDir()
 	workspace := filepath.Join(root, "app")
@@ -33,7 +33,8 @@ func TestAmbientCallJoinAndUnclassifiedImportPolicy(t *testing.T) {
 	writeTestFile(t, workspace, "node_modules/pkg/index.d.ts", `export function packageValue(): string;`)
 	writeTestFile(t, workspace, "node_modules/@types/node/package.json", `{"name":"@types/node","version":"1.0.0","types":"index.d.ts"}`)
 	writeTestFile(t, workspace, "node_modules/@types/node/index.d.ts", `
-declare module "node:fs" { export function readFileSync(path: string): string; }
+declare module "fs" { export function readFileSync(path: string): string; }
+declare module "node:fs" { export { readFileSync } from "fs"; }
 declare module "node:fs" { export function existsSync(path: string): boolean; }
 `)
 	writeTestFile(t, workspace, "src/local.ts", `export const local = "local";`)
@@ -44,13 +45,13 @@ declare module "*.css" { const styles: string; export default styles; }
 `)
 	writeTestFile(t, workspace, "src/main.ts", `import { read } from "virtual:alpha";
 import { load } from "virtual:beta";
-import { readFileSync } from "node:fs";
+import { readFileSync, existsSync } from "node:fs";
 import styles from "./button.css";
 import { shared } from "@shared/value";
 import { local } from "./local";
 import { packageValue } from "pkg";
 import "./missing";
-export const values = [read(), load(), readFileSync("file"), styles, shared(), local, packageValue()];
+export const values = [read(), load(), readFileSync("file"), existsSync("file"), styles, shared(), local, packageValue()];
 `)
 
 	producer := typescript.New()
@@ -66,9 +67,11 @@ export const values = [read(), load(), readFileSync("file"), styles, shared(), l
 		{text: `
 Decl ambient_call(Imp, Module, Name).
 ambient_call(Imp, Module, Name) :- ts.import_ambient(Imp, Module), ts.external_call(_, /ambient_module, Module, Name).
+Decl reexported_call(Call, Module).
+reexported_call(Call, Module) :- ts.external_call(Call, /ambient_module, Module, "readFileSync").
 Decl stylesheet(Imp, Module).
 stylesheet(Imp, Module) :- ts.import_edge(Imp, _, _, "./button.css"), ts.import_ambient(Imp, Module).
-`, report: []string{"ambient_call", "stylesheet"}},
+`, report: []string{"ambient_call", "reexported_call", "stylesheet"}},
 		// This policy depends on classification only through the helper, so
 		// its plan must request all four transitive base dependencies.
 		{text: `
@@ -111,6 +114,8 @@ classified(Imp, Specifier, "ambient") :- ts.import_edge(Imp, _, _, Specifier), t
 		switch item.predicate {
 		case "ambient_call":
 			got = append(got, fmt.Sprintf("ambient:%s:%s:%d", item.row["Module"], item.row["Name"], item.location.StartLine))
+		case "reexported_call":
+			got = append(got, fmt.Sprintf("reexported_call:%s:%d", item.row["Module"], item.location.StartLine))
 		case "unclassified":
 			got = append(got, fmt.Sprintf("unclassified:%s:%d", item.row["Specifier"], item.location.StartLine))
 		case "stylesheet":
@@ -123,7 +128,7 @@ classified(Imp, Specifier, "ambient") :- ts.import_edge(Imp, _, _, Specifier), t
 	}
 	slices.Sort(got)
 	want := []string{
-		"ambient:node:fs:readFileSync:3",
+		"ambient:node:fs:existsSync:3",
 		"ambient:virtual:alpha:read:1",
 		"ambient:virtual:beta:load:2",
 		"classified:ambient:./button.css:4",
@@ -133,6 +138,7 @@ classified(Imp, Specifier, "ambient") :- ts.import_edge(Imp, _, _, Specifier), t
 		"classified:internal:./local:6",
 		"classified:package:pkg:7",
 		"classified:unresolved:./missing:8",
+		"reexported_call:fs:9",
 		"stylesheet:*.css:4",
 		"unclassified:@shared/value:5",
 	}

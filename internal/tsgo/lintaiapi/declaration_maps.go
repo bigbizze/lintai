@@ -484,11 +484,8 @@ func declarationTextName(node *ast.Node) string {
 		return ""
 	}
 	name := node.Name().AsNode()
-	if ast.IsPropertyName(name) {
+	if ast.IsPropertyName(name) || name.Kind == ast.KindBigIntLiteral || name.Kind == ast.KindNoSubstitutionTemplateLiteral {
 		return propertyNameText(name)
-	}
-	if name.Kind == ast.KindBigIntLiteral || name.Kind == ast.KindNoSubstitutionTemplateLiteral {
-		return name.Text()
 	}
 	return ""
 }
