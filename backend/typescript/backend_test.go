@@ -246,6 +246,7 @@ calculate({ value: helper(read() + inline()) });
 	if producer.current != generation || !reflect.DeepEqual(after, baseline) {
 		t.Fatal("caller mutation changed the retained producer generation")
 	}
+	t.Run("fixture_matrix", testDemandOracleFixtures)
 }
 
 func TestBuildSnapshotExposesStableFunctionKeysAndCalls(t *testing.T) {
