@@ -229,7 +229,12 @@ func TestResolvedPackageEvidence(t *testing.T) {
 }
 
 func TestLinkedPackagePathsAliases(t *testing.T) {
-	parent := t.TempDir()
+	// The native producer passes a physical workspace root. On macOS the
+	// standard temporary directory may be under /var, a link to /private/var.
+	parent, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	root := filepath.Join(parent, "workspace")
 	writeWorkspace(t, parent, map[string]string{
 		"outside/index.ts":     `export const outside = 1;`,
