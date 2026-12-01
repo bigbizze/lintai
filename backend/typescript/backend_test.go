@@ -199,9 +199,6 @@ calculate({ value: helper(read() + inline()) });
 		{"ts.fn_signature", "ts.signature_param", "ts.signature_returns", "ts.declaration_type"},
 		{"ts.type_kind", "ts.type_display"},
 	}
-	for _, relation := range description.BaseRelations {
-		selections = append(selections, []string{relation.Predicate.Name})
-	}
 	for _, names := range selections {
 		predicates := make([]facts.Predicate, len(names))
 		for i, name := range names {
