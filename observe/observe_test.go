@@ -323,3 +323,94 @@ func TestMissingRealpathObservation(t *testing.T) {
 		t.Fatalf("successful resolution did not invalidate prior failure: %v %v", changed, err)
 	}
 }
+
+func TestResolvedChangesAcrossPasses(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "watched")
+	first, second := filepath.Join(dir, "a"), filepath.Join(dir, "b")
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(os.Mkdir(dir, 0o700))
+	write(t, first, "")
+	write(t, second, "")
+
+	check := func(set Set, want string) {
+		t.Helper()
+		for _, mode := range []Mode{Quick, Full} {
+			record, err := set.Changed(t.Context(), mode)
+			if err != nil || (record == nil) != (want == "") || record != nil && record.Path != want {
+				t.Fatalf("mode %d: Changed = %v, %v; want changed path %q", mode, record, err, want)
+			}
+		}
+	}
+	capture := func() Set {
+		t.Helper()
+		var records []Record
+		for _, path := range []string{first, second} {
+			value, err := filepath.EvalSymlinks(path)
+			must(err)
+			records = append(records, Record{Kind: Resolved, Path: path, Value: Value(value)})
+		}
+		set := mustSet(t, records...)
+		check(set, "")
+		return set
+	}
+
+	set := capture()
+	must(os.Remove(second))
+	must(os.Symlink("a", second))
+	check(set, second)
+
+	set = capture()
+	write(t, filepath.Join(dir, "c"), "")
+	must(os.Remove(second))
+	must(os.Symlink("c", second))
+	check(set, second)
+
+	set = capture()
+	moved := filepath.Join(root, "moved")
+	must(os.Rename(dir, moved))
+	must(os.Symlink(moved, dir))
+	check(set, first)
+
+	set = capture()
+	other := t.TempDir()
+	write(t, filepath.Join(other, "a"), "")
+	write(t, filepath.Join(other, "b"), "")
+	must(os.Remove(dir))
+	must(os.Symlink(other, dir))
+	check(set, first)
+}
+
+func TestResolvedFailures(t *testing.T) {
+	dir := t.TempDir()
+	for link, target := range map[string]string{"broken": "absent", "loop": "loop"} {
+		if err := os.Symlink(target, filepath.Join(dir, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"missing/child", "broken", "loop"} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(dir, name)
+			_, wantErr := filepath.EvalSymlinks(path)
+			if wantErr == nil {
+				t.Fatal("fixture unexpectedly resolves")
+			}
+			set := mustSet(t, Record{Kind: Resolved, Path: path, Value: Missing})
+			for _, mode := range []Mode{Quick, Full} {
+				record, err := set.Changed(t.Context(), mode)
+				if errors.Is(wantErr, os.ErrNotExist) {
+					if record != nil || err != nil {
+						t.Fatalf("mode %d: missing path returned %v, %v", mode, record, err)
+					}
+				} else if cause := errors.Unwrap(err); record != nil || cause == nil || cause.Error() != wantErr.Error() {
+					t.Fatalf("mode %d: got %v, %v; want resolution error %v", mode, record, err, wantErr)
+				}
+			}
+		})
+	}
+}

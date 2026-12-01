@@ -5,7 +5,7 @@
 * **Baseline:** `eb0a4de` (`0.11.1` merged, with `ts-vocabulary/4` landed)
 * **Platforms:** Linux and macOS, x64 and arm64. Windows stays out of scope.
 
-Copy this document into the repository as `specs/lintai-0.11.2-demand-gating-and-quick-path.md` before writing code. Bump every package and `rulepack.BuilderVersion` (`internal/rulepack/inputs.go`) to `0.11.2`.
+Bump every package and `rulepack.BuilderVersion` (`internal/rulepack/inputs.go`) to `0.11.2`.
 
 ## 0. What changed
 

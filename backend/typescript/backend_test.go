@@ -199,9 +199,6 @@ calculate({ value: helper(read() + inline()) });
 		{"ts.fn_signature", "ts.signature_param", "ts.signature_returns", "ts.declaration_type"},
 		{"ts.type_kind", "ts.type_display"},
 	}
-	for _, relation := range description.BaseRelations {
-		selections = append(selections, []string{relation.Predicate.Name})
-	}
 	for _, names := range selections {
 		predicates := make([]facts.Predicate, len(names))
 		for i, name := range names {
@@ -246,6 +243,7 @@ calculate({ value: helper(read() + inline()) });
 	if producer.current != generation || !reflect.DeepEqual(after, baseline) {
 		t.Fatal("caller mutation changed the retained producer generation")
 	}
+	t.Run("fixture_matrix", testDemandOracleFixtures)
 }
 
 func TestBuildSnapshotExposesStableFunctionKeysAndCalls(t *testing.T) {
