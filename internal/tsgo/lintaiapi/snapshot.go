@@ -1669,20 +1669,18 @@ func (e *extractor) walkFacts(node *ast.Node, currentFunction *functionState, or
 		e.collectTypeRef(expression.AsNode(), expression.AsNode(), currentFunction, origin)
 	case e.operations.calls && (ast.IsCallExpression(node) || ast.IsNewExpression(node) || ast.IsTaggedTemplateExpression(node)) && !ast.IsImportCall(node) && !ast.IsRequireCall(node, false):
 		e.collectCall(e.callSourceFor(node, currentFunction), node, origin)
-	case ast.IsIdentifier(node):
-		if e.operations.ambient {
+	}
+	if e.ambientFile != nil {
+		switch node.Kind {
+		case ast.KindIdentifier:
 			e.matchAmbient(node, currentFunction, origin)
 			e.matchGlobalRef(node, currentFunction, origin)
-		}
-		if e.operations.functionRefs {
-			e.matchFnRef(node, currentFunction, origin)
-		}
-	}
-	if e.operations.ambient {
-		switch node.Kind {
 		case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression, ast.KindBindingElement, ast.KindShorthandPropertyAssignment, ast.KindPropertyAssignment:
 			e.matchAmbientMember(node, currentFunction, origin)
 		}
+	}
+	if e.operations.functionRefs && ast.IsIdentifier(node) {
+		e.matchFnRef(node, currentFunction, origin)
 	}
 
 	var functionOwner *functionState
