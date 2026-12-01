@@ -140,34 +140,32 @@ func TestSnapshotRecoveryReportsCurrentFile(t *testing.T) {
 	}
 }
 
-func TestSnapshotRecoveryKeepsConcurrentFilesSeparate(t *testing.T) {
-	type result struct {
-		file string
-		err  error
+type panicDuringFileContext struct {
+	context.Context
+	extraction *snapshotExtraction
+	file       string
+}
+
+func (c *panicDuringFileContext) Err() error {
+	if c.extraction.file == c.file {
+		panic("simulated file processing panic")
 	}
-	ready := make(chan struct{}, 2)
-	proceed := make(chan struct{})
-	results := make(chan result, 2)
-	for _, file := range []string{"source/first.ts", "source/second.ts"} {
-		go func() {
-			_, err := runSnapshotAttempt(func(extraction *snapshotExtraction) (*Snapshot, error) {
-				extraction.withFile(file, func() {
-					ready <- struct{}{}
-					<-proceed
-					panic("simulated panic")
-				})
-				return nil, nil
-			})
-			results <- result{file: file, err: err}
-		}()
-	}
-	<-ready
-	<-ready
-	close(proceed)
-	for range 2 {
-		result := <-results
-		if result.err == nil || !strings.Contains(result.err.Error(), result.file) {
-			t.Errorf("panic for %q returned %v", result.file, result.err)
-		}
+	return nil
+}
+
+func TestBuildSnapshotRecoveryReportsActiveFile(t *testing.T) {
+	root := t.TempDir()
+	files := writeWorkspace(t, root, map[string]string{
+		"tsconfig.json": `{"include":["src"]}`,
+		"src/first.ts":  `export const first = 1;`,
+		"src/second.ts": `export const second = 2;`,
+	})
+	ctx := &panicDuringFileContext{Context: context.Background(), file: files[1]}
+	snapshot, err := runSnapshotAttempt(func(extraction *snapshotExtraction) (*Snapshot, error) {
+		ctx.extraction = extraction
+		return buildSnapshotAttempt(ctx, BuildSnapshotRequest{WorkspaceRoot: root, Files: files}, extraction)
+	})
+	if snapshot != nil || !errors.Is(err, ErrExtractionPanic) || !strings.Contains(err.Error(), "simulated file processing panic") || !strings.Contains(err.Error(), files[1]) || strings.Contains(err.Error(), files[0]) {
+		t.Fatalf("panic returned snapshot=%+v error=%v, want current file %q", snapshot, err, files[1])
 	}
 }

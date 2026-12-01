@@ -315,7 +315,7 @@ The `declaration_fn` relation is a direct link to a retained implementation. Its
 | `ts.type_ref/2` | `Site:E!, Name:S` | Supported source type-reference syntax; not the expanded type graph. |
 | `ts.type_ref_target/2` | `Site:E!, TargetFile:P` | Known workspace file declaring the referenced type. |
 
-For imports resolved into `node_modules`, `import_package` uses the package name from the resolved path, including when a `tsconfig` paths alias names the file. Package names under `@types` are normalized to the underlying package name unless the import itself starts with `@types/`. A resolved path outside both the workspace and `node_modules` can have no package, internal, ambient or unresolved classification. Ambient imports, including `node:*` modules resolved through declarations, have their own module name and declaring origins rather than an `import_package` row.
+For imports resolved into `node_modules`, `import_package` uses the directory name from the resolved path or, for a followed symlink, the original path. This includes `tsconfig` paths aliases and preserves npm alias names. A linked workspace target can have both `import_internal` and `import_package` evidence. Package names under `@types` are normalized to the underlying package name unless the import itself starts with `@types/`. A nonexternal source outside the workspace with no `node_modules` path has no package, internal, ambient or unresolved classification, even if the resolution carries a package ID. Ambient imports, including `node:*` modules resolved through declarations, have their own module name and declaring origins rather than an `import_package` row.
 
 ### A.3 Invocation, provenance and function-value evidence
 

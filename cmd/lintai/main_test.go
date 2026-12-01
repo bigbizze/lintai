@@ -112,6 +112,7 @@ func TestRelationExamples(t *testing.T) {
 				"arch.core-approved-packages violation src/core/packages.ts:3",
 				"arch.core-approved-packages violation src/core/packages.ts:4",
 				"arch.core-approved-packages violation src/core/packages.ts:6",
+				"arch.core-approved-packages violation src/core/packages.ts:7",
 				"arch.core-approved-packages violation src/core/violation.ts:1",
 				"arch.core-no-internal-types violation src/core/dependencies.ts:3",
 				"arch.core-resolved-imports-strict violation src/core/violation.ts:1",
@@ -213,9 +214,18 @@ func TestRelationExamples(t *testing.T) {
 					t.Errorf("%s: expected one exact rule source block in docs/examples.md, got %d", path, count)
 				}
 			}
+			workspace := filepath.Join(base, "workspace")
+			if family.name == "a2-imports" {
+				// Keep the fixture's sibling source outside the copied workspace.
+				stage := t.TempDir()
+				if err := os.CopyFS(stage, os.DirFS(base)); err != nil {
+					t.Fatal(err)
+				}
+				workspace = filepath.Join(stage, "workspace")
+			}
 			args := []string{
 				"--json", "--explain",
-				"--workspace-root", testpack.Build(t, repoRoot, filepath.Join(base, "workspace"), ruleGlob),
+				"--workspace-root", testpack.Build(t, repoRoot, workspace, ruleGlob),
 			}
 			if family.sourceLinks != "" {
 				args = append(args, "--source-links", family.sourceLinks)
