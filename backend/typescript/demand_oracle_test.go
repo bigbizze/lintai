@@ -80,9 +80,11 @@ export function literal(value: true | "ready"): true | "ready" { return value; }
 		"ts.signature_incomplete": "no known source-level witness for a missing checker signature or type slot",
 	}
 	coverage := map[string]int{}
+	fixturesRun := 0
 	var description facts.ProducerDescription
 	for _, fixture := range fixtures {
 		t.Run(fixture.name, func(t *testing.T) {
+			fixturesRun++
 			producer := New(fixture.options)
 			var err error
 			description, err = producer.Describe()
@@ -152,6 +154,9 @@ export function literal(value: true | "ready"): true | "ready" { return value; }
 			}
 			t.Logf("%d/%d relations populated", populated, len(description.BaseRelations))
 		})
+	}
+	if fixturesRun != len(fixtures) {
+		return
 	}
 	for _, relation := range description.BaseRelations {
 		name := relation.Predicate.Name

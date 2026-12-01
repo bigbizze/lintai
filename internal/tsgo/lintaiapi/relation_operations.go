@@ -14,6 +14,7 @@ func allSemanticOperations() semanticOperations {
 // structure and locations do not depend on which root first exposed a type.
 var (
 	functionOperations        = semanticOperations{functions: true}
+	signatureOperations       = semanticOperations{functions: true, signatures: true}
 	importOperations          = semanticOperations{imports: true}
 	callOperations            = semanticOperations{functions: true, calls: true}
 	callDeclarationOperations = semanticOperations{
@@ -96,14 +97,14 @@ var relationOperations = map[string]semanticOperations{
 	"fn_value_escape":                 callOperations,
 	"fn_value_escape_target":          callOperations,
 	"fn_value_escape_unknown":         callOperations,
-	"fn_signature":                    typeOperations,
-	"signature_arity":                 typeOperations,
+	"fn_signature":                    signatureOperations,
+	"signature_arity":                 signatureOperations,
 	"signature_param":                 typeOperations,
-	"signature_param_optional":        typeOperations,
-	"signature_param_rest":            typeOperations,
+	"signature_param_optional":        signatureOperations,
+	"signature_param_rest":            signatureOperations,
 	"signature_returns":               typeOperations,
-	"signature_complete":              typeOperations,
-	"signature_incomplete":            typeOperations,
+	"signature_complete":              signatureOperations,
+	"signature_incomplete":            signatureOperations,
 	"fn_signature_omitted":            functionOperations,
 	"type_kind":                       typeOperations,
 	"type_named":                      typeOperations,
