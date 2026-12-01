@@ -3,6 +3,7 @@ package lintaiapi
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -63,6 +64,8 @@ import type { FsInfo } from "node:fs";
 export { readFile as exportedReadFile } from "node:fs";
 import eqFs = require("node:fs");
 const requiredFs = require("node:fs");
+consume(require("node:fs"));
+require("node:fs");
 export const lazyFs = () => import("node:fs");
 type ImportedFs = typeof import("node:fs");
 import { legacyRead } from "fs";
@@ -107,7 +110,7 @@ inline(); one(); two(); aliasPackage(); leaf(); aliasCall(); typedFoo(); scopedT
 		forms                []string
 	}
 	expected := map[string]expectedImport{
-		"node:fs":            {ambient: "node:fs", origins: node, forms: []string{"static:false", "static:true", "reexport:false", "import_equals:false", "require:false", "dynamic:false", "import_type:true"}},
+		"node:fs":            {ambient: "node:fs", origins: node, forms: []string{"static:false", "static:true", "reexport:false", "import_equals:false", "require:false", "require:false", "require:false", "dynamic:false", "import_type:true"}},
 		"node:fs/promises":   {ambient: "node:fs/promises", origins: node},
 		"fs":                 {ambient: "fs", origins: node},
 		"fs/promises":        {ambient: "fs/promises", origins: node},
@@ -196,73 +199,143 @@ func TestAmbientImportRequiresStringLiteralModuleDeclaration(t *testing.T) {
 	}
 }
 
-func TestResolvedExternalLibraryPackageFallback(t *testing.T) {
+func TestResolvedPackageEvidence(t *testing.T) {
 	for _, test := range []struct {
-		name, specifier, packageID, want string
-		external                         bool
+		name, specifier, file, original, packageID, want string
+		external, internal                               bool
 	}{
-		{name: "package identity", specifier: "alias/sub", packageID: "real-pkg", external: true, want: "real-pkg"},
+		{name: "workspace package identity", specifier: "alias/sub", packageID: "real-pkg", internal: true, want: "real-pkg"},
 		{name: "types package identity", specifier: "@scope/pkg", packageID: "@types/scope__pkg", external: true, want: "@scope/pkg"},
 		{name: "direct types identity", specifier: "@types/foo", packageID: "@types/foo", external: true, want: "@types/foo"},
+		{name: "original symlink path", specifier: "#alias", original: "/workspace/node_modules/linked/index.d.ts", packageID: "package-name", want: "linked"},
+		{name: "resolved path first", specifier: "#alias", file: "/workspace/node_modules/actual/index.d.ts", original: "/workspace/node_modules/linked/index.d.ts", packageID: "package-name", want: "actual"},
 		{name: "specifier fallback", specifier: "@scope/pkg/sub", external: true, want: "@scope/pkg"},
 		{name: "outside source", specifier: "@shared/thing", packageID: "some-package", want: ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			resolved := &module.ResolvedModule{ResolvedFileName: tspath.RootedFilePathFromAbsolute("/outside/index.d.ts"), IsExternalLibraryImport: test.external, PackageId: module.PackageId{Name: test.packageID}}
-			if got := packageNameForResolvedImport(resolved, test.specifier); got != test.want {
+			file := test.file
+			if file == "" {
+				file = "/outside/index.d.ts"
+			}
+			resolved := &module.ResolvedModule{ResolvedFileName: tspath.RootedFilePathFromAbsolute(file), IsExternalLibraryImport: test.external, PackageId: module.PackageId{Name: test.packageID}}
+			if test.original != "" {
+				resolved.OriginalPath = tspath.RootedFilePathFromAbsolute(test.original)
+			}
+			if got := packageNameForResolvedImport(resolved, test.specifier, test.internal); got != test.want {
 				t.Errorf("package = %q, want %q", got, test.want)
 			}
 		})
 	}
 }
 
-func TestMergeImportEdgesPreservesAmbientObservations(t *testing.T) {
-	makeContribution := func(module string, origins ...AmbientImportOrigin) *validatedContribution {
-		return &validatedContribution{Snapshot: &Snapshot{ImportEdges: []ImportEdge{{
-			EntityID: "site", SemanticKey: "site", AmbientModule: module, AmbientOrigins: origins,
-		}}}}
+func TestLinkedPackagePathsAliases(t *testing.T) {
+	parent := t.TempDir()
+	root := filepath.Join(parent, "workspace")
+	writeWorkspace(t, parent, map[string]string{
+		"outside/index.ts":     `export const outside = 1;`,
+		"outside/package.json": `{"name":"real-outside","version":"1.0.0","types":"index.ts"}`,
+	})
+	writeWorkspace(t, root, map[string]string{
+		"tsconfig.json":                `{"compilerOptions":{"module":"preserve","moduleResolution":"bundler","baseUrl":".","paths":{"#inside":["node_modules/inside-link"],"#outside":["node_modules/outside-link"],"#no-id":["node_modules/no-id/index.ts"]}},"include":["src"]}`,
+		"packages/inside/index.ts":     `export const inside = 1;`,
+		"packages/inside/package.json": `{"name":"real-inside","version":"1.0.0","types":"index.ts"}`,
+		"packages/no-id/index.ts":      `export const value = 1;`,
+		"src/main.ts":                  "import { inside } from '#inside';\nimport { outside } from '#outside';\nimport { value } from '#no-id';\n",
+	})
+	if err := os.MkdirAll(filepath.Join(root, "node_modules"), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	local := AmbientImportOrigin{OriginKind: OriginKindDeclarationFile, Origin: "src/ambient.d.ts"}
-	pkg := AmbientImportOrigin{OriginKind: OriginKindPackage, Origin: "fwk"}
-	merge := func(reverse bool) *Snapshot {
-		t.Helper()
-		contributions := []*validatedContribution{
-			makeContribution("augmented:fwk", local, pkg),
-			makeContribution("augmented:fwk", local, pkg),
-			makeContribution("augmented:fwk", local),
-			makeContribution("other:module", pkg),
+	for link, target := range map[string]string{
+		"inside-link":  filepath.Join(root, "packages/inside"),
+		"outside-link": filepath.Join(parent, "outside"),
+		"no-id":        filepath.Join(root, "packages/no-id"),
+	} {
+		if err := os.Symlink(target, filepath.Join(root, "node_modules", link)); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
 		}
-		if reverse {
-			slices.Reverse(contributions)
-		}
-		result := &Snapshot{}
-		for _, contribution := range contributions {
-			if err := mergeSnapshot(result, contribution); err != nil {
-				t.Fatal(err)
-			}
-		}
-		sortSnapshot(result)
-		return result
 	}
-	first, second := merge(false), merge(true)
-	if !reflect.DeepEqual(first.ImportEdges, second.ImportEdges) {
-		t.Fatalf("merge order changed ambient observations:\nfirst: %+v\nsecond: %+v", first.ImportEdges, second.ImportEdges)
-	}
-	if len(first.ImportEdges) != 3 {
-		t.Fatalf("merge lost or duplicated ambient observations: %+v", first.ImportEdges)
+	snapshot, err := BuildSnapshot(context.Background(), BuildSnapshotRequest{WorkspaceRoot: root, Files: []string{filepath.Join(root, "src/main.ts")}})
+	if err != nil {
+		t.Fatal(err)
 	}
 	for _, want := range []struct {
-		module  string
-		origins []AmbientImportOrigin
+		specifier, pkg, target string
+		internal               bool
 	}{
-		{"augmented:fwk", []AmbientImportOrigin{local, pkg}},
-		{"augmented:fwk", []AmbientImportOrigin{local}},
-		{"other:module", []AmbientImportOrigin{pkg}},
+		{"#inside", "inside-link", "packages/inside/index.ts", true},
+		{"#outside", "outside-link", "#outside", false},
+		{"#no-id", "no-id", "packages/no-id/index.ts", true},
 	} {
-		if !slices.ContainsFunc(first.ImportEdges, func(edge ImportEdge) bool {
-			return edge.AmbientModule == want.module && slices.Equal(edge.AmbientOrigins, want.origins)
+		if !slices.ContainsFunc(snapshot.ImportEdges, func(edge ImportEdge) bool {
+			return edge.Specifier == want.specifier && edge.Package == want.pkg && edge.ToPath == want.target && edge.Internal == want.internal && !edge.Unresolved
 		}) {
-			t.Errorf("missing merged observation %+v: %+v", want, first.ImportEdges)
+			t.Errorf("missing linked package %+v: %+v", want, snapshot.ImportEdges)
+		}
+	}
+}
+
+func TestAmbientImportAttributesAndWildcardAugmentation(t *testing.T) {
+	root := t.TempDir()
+	writeWorkspace(t, root, map[string]string{
+		"tsconfig.json": `{"compilerOptions":{"module":"preserve","moduleResolution":"bundler"},"include":["src"]}`,
+		"src/ambient.d.ts": `
+declare module "*.css" { export const original: string; }
+declare module "*.css" { export const alsoOriginal: string; }
+declare module "*.asset" with { type: "text" } { const text: string; export default text; }
+`,
+		"src/more.d.ts": `
+declare module "*.css" { export const extra: string; }
+declare module "*.asset" with { type: "json" } { const json: object; export default json; }
+`,
+		"src/augment.ts": `export {};
+declare module "./button.css" { export const augmented: string; }
+`,
+		"src/main.ts": `import { original, augmented } from "./button.css";
+import text from "./data.asset" with { type: "text" };
+import json from "./data.asset" with { type: "json" };
+export { default as text } from "./other.asset" with { type: "text" };
+type Json = typeof import("./type.asset", { with: { type: "json" } });
+const lazy = import("./lazy.asset", { with: { type: "text" } });
+const required = require("./button.css");
+import noAttributes from "./plain.asset";
+import wrongAttributes from "./bad.asset" with { type: "binary" };
+export const values = [original, augmented, text, json, lazy, required];
+`,
+	})
+	snapshot, err := BuildSnapshot(context.Background(), BuildSnapshotRequest{WorkspaceRoot: root, Files: []string{filepath.Join(root, "src/main.ts")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cssOrigins := []AmbientImportOrigin{
+		{OriginKindDeclarationFile, "src/ambient.d.ts"},
+		{OriginKindDeclarationFile, "src/more.d.ts"},
+		{OriginKindSourceFile, "src/augment.ts"},
+	}
+	want := map[int]struct {
+		module, form string
+		origins      []AmbientImportOrigin
+	}{
+		1: {"*.css", ImportFormStatic, cssOrigins},
+		2: {"*.asset", ImportFormStatic, []AmbientImportOrigin{{OriginKindDeclarationFile, "src/ambient.d.ts"}}},
+		3: {"*.asset", ImportFormStatic, []AmbientImportOrigin{{OriginKindDeclarationFile, "src/more.d.ts"}}},
+		4: {"*.asset", ImportFormReexport, []AmbientImportOrigin{{OriginKindDeclarationFile, "src/ambient.d.ts"}}},
+		5: {"*.asset", ImportFormImportType, []AmbientImportOrigin{{OriginKindDeclarationFile, "src/more.d.ts"}}},
+		6: {"*.asset", ImportFormDynamic, []AmbientImportOrigin{{OriginKindDeclarationFile, "src/ambient.d.ts"}}},
+		7: {"*.css", ImportFormRequire, cssOrigins},
+	}
+	if len(snapshot.ImportEdges) != len(want)+2 {
+		t.Fatalf("import edges = %+v", snapshot.ImportEdges)
+	}
+	for _, edge := range snapshot.ImportEdges {
+		if edge.Range.StartLine == 8 || edge.Range.StartLine == 9 {
+			if !edge.Unresolved || edge.AmbientModule != "" || len(edge.AmbientOrigins) != 0 || edge.Package != "" || edge.Internal {
+				t.Errorf("unmatched attributes: %+v", edge)
+			}
+			continue
+		}
+		expected, ok := want[edge.Range.StartLine]
+		if !ok || edge.AmbientModule != expected.module || edge.Form != expected.form || !slices.Equal(edge.AmbientOrigins, expected.origins) || edge.Internal || edge.Unresolved || edge.Package != "" {
+			t.Errorf("line %d: edge = %+v, want %+v", edge.Range.StartLine, edge, expected)
 		}
 	}
 }

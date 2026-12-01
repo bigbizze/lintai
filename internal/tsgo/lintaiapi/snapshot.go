@@ -1048,7 +1048,11 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 			missingPrimary = append(missingPrimary, file)
 			continue
 		}
+		var canceled error
 		ex.operations.extraction.withFile(file, func() {
+			if canceled = ctx.Err(); canceled != nil {
+				return
+			}
 			if !ex.validateOrigin(observationOrigin{rootFile: file, context: ex.owner}, "module", sourceFile.AsNode()) {
 				return
 			}
@@ -1065,6 +1069,9 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 				parseErrors = append(parseErrors, parseError)
 			}
 		})
+		if canceled != nil {
+			return nil, nil, canceled
+		}
 	}
 
 	for _, file := range requestedFiles {
@@ -1455,7 +1462,7 @@ func mergeSnapshot(into *Snapshot, contribution *validatedContribution) error {
 	if err != nil {
 		return err
 	}
-	into.ImportEdges = mergeByEntityID(into.ImportEdges, partial.ImportEdges, importEdgeMergeKey)
+	into.ImportEdges = append(into.ImportEdges, partial.ImportEdges...)
 	into.CallEdges = mergeByEntityID(into.CallEdges, partial.CallEdges, func(item CallEdge) string { return item.EntityID + "\x00" + item.ToSemanticKey })
 	into.ExternalCalls = mergeByEntityID(into.ExternalCalls, partial.ExternalCalls, func(item ExternalCall) string {
 		return item.EntityID + "\x00" + item.OriginKind + "\x00" + item.Module + "\x00" + item.Name
@@ -1501,12 +1508,7 @@ func sortSnapshot(snapshot *Snapshot) {
 	slices.SortFunc(snapshot.Sites, func(a, b SourceSite) int { return strings.Compare(a.ID, b.ID) })
 	slices.SortFunc(snapshot.Modules, func(a, b Module) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
 	slices.SortFunc(snapshot.Functions, func(a, b Function) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
-	slices.SortFunc(snapshot.ImportEdges, func(a, b ImportEdge) int {
-		if cmp := strings.Compare(a.SemanticKey, b.SemanticKey); cmp != 0 {
-			return cmp
-		}
-		return strings.Compare(importEdgeMergeKey(a), importEdgeMergeKey(b))
-	})
+	slices.SortFunc(snapshot.ImportEdges, func(a, b ImportEdge) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
 	slices.SortFunc(snapshot.CallEdges, func(a, b CallEdge) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
 	slices.SortFunc(snapshot.ExternalCalls, func(a, b ExternalCall) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
 	slices.SortFunc(snapshot.CallsUnresolved, func(a, b CallUnresolved) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
@@ -1535,10 +1537,6 @@ func sortedAmbientOrigins(origins []AmbientImportOrigin) []AmbientImportOrigin {
 		return strings.Compare(a.Origin, b.Origin)
 	})
 	return slices.Compact(origins)
-}
-
-func importEdgeMergeKey(item ImportEdge) string {
-	return fmt.Sprintf("%s\x00%s\x00%s\x00%t\x00%t\x00%s\x00%t\x00%t\x00%v\x00%q\x00%q", item.EntityID, item.ToPath, item.Form, item.Internal, item.Unresolved, item.Package, item.IsTypeOnly, item.Retained, item.ImportedSymbols, item.AmbientModule, item.AmbientOrigins)
 }
 
 func mergeFunctionSlices(existing []Function, incoming []Function) ([]Function, error) {
@@ -1900,14 +1898,20 @@ func (e *extractor) collectImport(node *ast.Node, moduleSpecifier *ast.Node, for
 		if isWithinRoot(e.workspaceRoot, resolvedPath) && !strings.Contains(resolvedPath, "/node_modules/") {
 			internal = true
 			toPath = e.relativePath(resolvedPath)
-			packageName = resolved.PackageId.Name
-		} else {
-			packageName = packageNameForResolvedImport(resolved, specifier)
 		}
-	} else if symbol := e.checker.ResolveExternalModuleName(moduleSpecifier, nil); symbol != nil {
-		ambientModule, ambientOrigins = e.ambientImport(symbol)
+		packageName = packageNameForResolvedImport(resolved, specifier, internal)
 	} else {
-		unresolved = true
+		// The checker derives import attributes from the actual specifier. Its
+		// location lookup does not recognize every require() expression.
+		symbol := e.checker.GetSymbolAtLocation(moduleSpecifier)
+		if symbol == nil && form == ImportFormRequire {
+			symbol = e.checker.ResolveExternalModuleName(moduleSpecifier, nil)
+		}
+		if symbol != nil {
+			ambientModule, ambientOrigins = e.ambientImport(symbol)
+		} else {
+			unresolved = true
+		}
 	}
 	location := e.nodeLocation(file, node)
 	semanticKey := e.registerSite(node, e.callSourceFor(node, owner))
@@ -1938,13 +1942,11 @@ func (e *extractor) collectImport(node *ast.Node, moduleSpecifier *ast.Node, for
 // ambientImport uses the declared name, including wildcard patterns, instead
 // of the symbol name, which can be a quoted path to a non-ambient file.
 func (e *extractor) ambientImport(symbol *ast.Symbol) (string, []AmbientImportOrigin) {
-	var moduleName string
-	for _, decl := range symbol.Declarations() {
-		if decl != nil && ast.IsModuleDeclaration(decl) && decl.Name() != nil && ast.IsStringLiteral(decl.Name()) {
-			moduleName = decl.Name().Text()
-			break
-		}
+	decl := ast.GetNonAugmentationDeclaration(symbol)
+	if decl == nil || !ast.IsModuleDeclaration(decl) || decl.Name() == nil || !ast.IsStringLiteral(decl.Name()) {
+		return "", nil
 	}
+	moduleName := decl.Name().Text()
 	if moduleName == "" {
 		return "", nil
 	}
@@ -2038,15 +2040,18 @@ func packageNameFromNodeModulesPath(fileName string, keepTypesPrefix bool) (stri
 	return normalizeTypesPackageName(packageName, keepTypesPrefix), true
 }
 
-func packageNameForResolvedImport(resolved *module.ResolvedModule, specifier string) string {
+func packageNameForResolvedImport(resolved *module.ResolvedModule, specifier string, internal bool) string {
 	keepTypesPrefix := strings.HasPrefix(specifier, "@types/")
 	if pkg, ok := packageNameFromNodeModulesPath(normalizeSlash(resolved.ResolvedFileName.AsString()), keepTypesPrefix); ok {
 		return pkg
 	}
+	if pkg, ok := packageNameFromNodeModulesPath(normalizeSlash(resolved.OriginalPath.AsString()), keepTypesPrefix); ok {
+		return pkg
+	}
+	if (internal || resolved.IsExternalLibraryImport) && resolved.PackageId.Name != "" {
+		return normalizeTypesPackageName(resolved.PackageId.Name, keepTypesPrefix)
+	}
 	if resolved.IsExternalLibraryImport {
-		if resolved.PackageId.Name != "" {
-			return normalizeTypesPackageName(resolved.PackageId.Name, keepTypesPrefix)
-		}
 		return packageNameFromSpecifier(specifier)
 	}
 	return ""

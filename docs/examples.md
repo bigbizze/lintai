@@ -1141,7 +1141,7 @@ export default rule("arch.core-approved-packages")
 	.message((row) => `Core modules must not import ${row.Target}`);
 ```
 
-The fixture allows `approved-lib`, `virtual:approved`, and internal imports. It reports `forbidden-lib`, the ambient `virtual:env` and `node:fs` modules, a wildcard CSS ambient module, and an unresolved import. The rule also reports unclassified imports, such as paths aliases that resolve outside the workspace and `node_modules`. `import_classified` includes unresolved imports, so the explicit `import_unresolved` clause is necessary. Ambient allow-list entries match declared module names; allowing a wildcard pattern permits every import matched by that declaration. Computed imports have no `import_edge` and need a separate `import_opaque` check, as in the strict code-loading example above.
+The fixture allows `approved-lib`, `virtual:approved`, and internal imports. It reports `forbidden-lib`, the ambient `virtual:env` and `node:fs` modules, a wildcard CSS ambient module, an unresolved import, and `@outside/value`, a paths alias to a TypeScript file outside the workspace with no package identity. `import_classified` includes unresolved imports, so the explicit `import_unresolved` clause is necessary. Ambient allow-list entries match declared module names; allowing a wildcard pattern permits every import matched by that declaration. Computed imports have no `import_edge` and need a separate `import_opaque` check, as in the strict code-loading example above.
 
 ### Core type boundaries
 

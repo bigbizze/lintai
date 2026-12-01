@@ -31,6 +31,8 @@ If a locked host cannot find the pack, run `lintai build-rules`, then retry with
 
 `lintai lock` does not rebuild the pack. If `.lintai/rules.inputs.json` exists and shows that the pack is stale, `lintai lock` fails and asks you to run `lintai build-rules` first, so that you cannot approve a stale pack by accident. Without that file, it approves the pack that is on disk.
 
+When a lintai upgrade changes the approved producer or policy, review the changes. If you retain the existing rule sources and configuration, run `lintai build-rules` and then `lintai lock` to approve the rebuilt pack and policy.
+
 ## What the automatic rebuild does not detect
 
 In unlocked mode, every build writes `.lintai/rules.inputs.json`. The file records the lintai version, the rule ABI, the entries, the digest of the pack and the digest of every file that the build read. lintai rebuilds when any of these changed. The file is local. It is not part of the pack digest or the lock, and locked mode never reads it. Do not treat it as approval: the lock approves the exact bytes of the pack.
