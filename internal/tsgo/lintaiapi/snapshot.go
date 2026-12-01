@@ -1403,8 +1403,6 @@ func mergeSnapshot(into *Snapshot, contribution *validatedContribution) error {
 	if err != nil {
 		return err
 	}
-	normalizeImportOrigins(into.ImportEdges)
-	normalizeImportOrigins(partial.ImportEdges)
 	into.ImportEdges = mergeByEntityID(into.ImportEdges, partial.ImportEdges, importEdgeMergeKey)
 	into.CallEdges = mergeByEntityID(into.CallEdges, partial.CallEdges, func(item CallEdge) string { return item.EntityID + "\x00" + item.ToSemanticKey })
 	into.ExternalCalls = mergeByEntityID(into.ExternalCalls, partial.ExternalCalls, func(item ExternalCall) string {
@@ -1451,7 +1449,6 @@ func sortSnapshot(snapshot *Snapshot) {
 	slices.SortFunc(snapshot.Sites, func(a, b SourceSite) int { return strings.Compare(a.ID, b.ID) })
 	slices.SortFunc(snapshot.Modules, func(a, b Module) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
 	slices.SortFunc(snapshot.Functions, func(a, b Function) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
-	normalizeImportOrigins(snapshot.ImportEdges)
 	slices.SortFunc(snapshot.ImportEdges, func(a, b ImportEdge) int {
 		if cmp := strings.Compare(a.SemanticKey, b.SemanticKey); cmp != 0 {
 			return cmp
@@ -1476,12 +1473,6 @@ func sortSnapshot(snapshot *Snapshot) {
 	slices.SortFunc(snapshot.ModuleExportsIncomplete, func(a, b ModuleExportsIncompleteFact) int {
 		return strings.Compare(a.File+"\x00"+a.Reason, b.File+"\x00"+b.Reason)
 	})
-}
-
-func normalizeImportOrigins(edges []ImportEdge) {
-	for i := range edges {
-		edges[i].AmbientOrigins = sortedAmbientOrigins(edges[i].AmbientOrigins)
-	}
 }
 
 func sortedAmbientOrigins(origins []AmbientImportOrigin) []AmbientImportOrigin {

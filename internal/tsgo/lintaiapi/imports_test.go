@@ -227,7 +227,7 @@ func TestMergeImportEdgesPreservesAmbientObservations(t *testing.T) {
 	merge := func(reverse bool) *Snapshot {
 		t.Helper()
 		contributions := []*validatedContribution{
-			makeContribution("augmented:fwk", pkg, local, pkg),
+			makeContribution("augmented:fwk", local, pkg),
 			makeContribution("augmented:fwk", local, pkg),
 			makeContribution("augmented:fwk", local),
 			makeContribution("other:module", pkg),
