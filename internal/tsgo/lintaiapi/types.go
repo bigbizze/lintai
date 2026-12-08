@@ -922,7 +922,7 @@ func (e *extractor) sortedTypeFacts() []TypeFact {
 }
 
 // keepReachableTypes removes type facts unreachable from retained function
-// signatures and declaration types.
+// signatures, declaration types and type assertions.
 func keepReachableTypes(snap *Snapshot) {
 	index := make(map[string]*TypeFact, len(snap.Types))
 	for i := range snap.Types {
@@ -958,6 +958,10 @@ func keepReachableTypes(snap *Snapshot) {
 		for _, value := range declaration.Types {
 			visit(value.Type)
 		}
+	}
+	for _, assertion := range snap.TypeAssertions {
+		visit(assertion.Target)
+		visit(assertion.Source)
 	}
 	snap.Types = slices.DeleteFunc(snap.Types, func(item TypeFact) bool {
 		_, ok := reached[item.ID]

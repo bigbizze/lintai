@@ -55,4 +55,6 @@ The parser must return synchronous JSON data with finite numbers. LintAI detache
 
 For typed Datalog interpolation, generated facts, expectations, and suppression declarations, see the [rule authoring reference](https://github.com/bigbizze/lintai/blob/main/docs/api.md#rule-module-shape-and-caveats). The entry point `@lintai/sdk/ts` has [fail-closed helpers](https://github.com/bigbizze/lintai/blob/main/docs/api.md#fail-closed-helpers) that resolve exported declarations and collect call sites, and report missing evidence instead of passing.
 
+To test a rule on a clean example and a planted violation, run `pnpm exec lintai test-rules --suite <suite.json>`. See [rule fixture tests](https://github.com/bigbizze/lintai/blob/main/docs/api.md#rule-fixture-tests) for the suite format, the fixture layout, exit codes and a runnable example.
+
 Report a problem in the rule's own options with `.reportConfig()`; see the [rule authoring reference](https://github.com/bigbizze/lintai/blob/main/docs/api.md#configuration-findings).

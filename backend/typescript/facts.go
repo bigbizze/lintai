@@ -195,6 +195,24 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 			b.output.Add(b.relations["fn_value_escape_unknown"], str(escape.Site))
 		}
 	}
+	for _, item := range snapshot.FunctionEnclosures {
+		b.output.Add(b.relations["fn_encloses"], str(item.Outer), str(item.Inner))
+	}
+	for _, item := range snapshot.ParameterCalls {
+		b.output.Add(b.relations["param_call"], str(item.Site), str(item.Function), facts.Number(int64(item.Index)))
+	}
+	for _, item := range snapshot.ParameterEscapes {
+		b.output.Add(b.relations["param_escape"], str(item.Site), str(item.Function), facts.Number(int64(item.Index)))
+	}
+	for _, item := range snapshot.ArgumentFunctions {
+		b.output.Add(b.relations["call_arg_fn"], str(item.Site), facts.Number(int64(item.Index)), str(item.Ref))
+	}
+	for _, item := range snapshot.ArgumentParameters {
+		b.output.Add(b.relations["call_arg_param"], str(item.Site), facts.Number(int64(item.Index)), str(item.Function), facts.Number(int64(item.ParamIndex)))
+	}
+	for _, item := range snapshot.ArgumentNone {
+		b.output.Add(b.relations["call_arg_none"], str(item.Site), facts.Number(int64(item.Index)))
+	}
 	for _, item := range snapshot.CallDeclarations {
 		b.output.Add(b.relations["call_declaration"], str(item.Site), str(item.Declaration))
 	}
@@ -239,6 +257,37 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 		b.output.Add(b.relations["type_ref"], id, str(ref.Name))
 		if ref.TargetPath != "" {
 			b.output.Add(b.relations["type_ref_target"], id, str(ref.TargetPath))
+		}
+	}
+	for _, item := range snapshot.TypeAssertions {
+		id := str(item.SemanticKey)
+		form, err := name(item.Form)
+		if err != nil {
+			return err
+		}
+		b.output.Add(b.relations["type_assertion"], id, form)
+		if item.Const {
+			b.output.Add(b.relations["type_assertion_const"], id)
+		}
+		if item.Target != "" {
+			b.output.Add(b.relations["type_assertion_target"], id, str(item.Target))
+		}
+		if item.Source != "" {
+			b.output.Add(b.relations["type_assertion_source"], id, str(item.Source))
+		}
+		for _, uncertainty := range item.Incomplete {
+			part, err := name(uncertainty.Part)
+			if err != nil {
+				return err
+			}
+			reason, err := name(uncertainty.Reason)
+			if err != nil {
+				return err
+			}
+			b.output.Add(b.relations["type_assertion_incomplete"], id, part, reason)
+		}
+		if item.Operand != "" {
+			b.output.Add(b.relations["type_assertion_operand"], id, str(item.Operand))
 		}
 	}
 	for _, item := range snapshot.Types {

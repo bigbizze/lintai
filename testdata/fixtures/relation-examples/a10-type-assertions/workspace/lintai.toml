@@ -1,0 +1,2 @@
+[rule."semantic.no-brand-casts"]
+options = { definitionGlobs = ["src/semantic/**"] }
