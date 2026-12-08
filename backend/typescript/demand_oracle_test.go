@@ -47,6 +47,13 @@ export class Container { field = missing(); method() { return helper; } }
 export const anonymous = [1].map(value => value + 1);
 export function unknown(value: MissingType): MissingType { return value; }
 export function literal(value: true | "ready"): true | "ready" { return value; }
+type LocalOnly = { local: boolean };
+const localCast = {} as LocalOnly;
+const doubleCast = "a" as unknown as Widget;
+const constCast = [1] as const;
+const nonNull = (localCast as LocalOnly | undefined)!;
+const satisfied = { id: "x" } satisfies Widget;
+const missingCast = localCast as MissingType;
 `)
 	writeWorkspaceFile(t, root, "src/other.ts", `export interface Widget { id: string }; export function helper(): number { return 1; }`)
 	writeWorkspaceFile(t, root, "src/globals.d.ts", `declare var process: { env: Record<string, string> }; declare function require(value: string): any; declare module "node:fs" { export function readFileSync(path: string): string; }`)
