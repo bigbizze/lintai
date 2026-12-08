@@ -2,6 +2,7 @@ package lintaiapi
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/bigbizze/lintai/internal/tsgo/internal/ast"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/checker"
@@ -9,10 +10,7 @@ import (
 
 // collectCallArguments publishes the arguments before the first spread. Each
 // argument site uses the raw argument node and the source of its call.
-func (e *extractor) collectCallArguments(source callSource, call string, node *ast.Node, origin observationOrigin) {
-	if !e.validateOrigin(origin, "call arguments", node) {
-		return
-	}
+func (e *extractor) collectCallArguments(source callSource, call string, node *ast.Node) {
 	if ast.IsTaggedTemplateExpression(node) {
 		e.callArgumentsIncomplete = append(e.callArgumentsIncomplete, CallArgumentsIncomplete{Call: call, Reason: "unsupported"})
 		return
@@ -38,17 +36,14 @@ func (e *extractor) collectCallArguments(source callSource, call string, node *a
 			e.trackImport(site, argument, ImportFormRequire, argument.Arguments()[0].Text())
 		}
 		if e.operations.parameterBindings {
-			e.bindArgument(site, argument, origin)
+			e.bindArgument(site, argument)
 		}
 	}
 }
 
 // bindArgument links a plain identifier argument to the parameter it names,
 // or marks it unsupported when it can hold a parameter value lintai does not follow.
-func (e *extractor) bindArgument(site string, argument *ast.Node, origin observationOrigin) {
-	if !e.validateOrigin(origin, "argument binding", argument) {
-		return
-	}
+func (e *extractor) bindArgument(site string, argument *ast.Node) {
 	value := ast.SkipOuterExpressions(argument, ast.OEKAll)
 	if value == nil || !ast.IsIdentifier(value) {
 		return
@@ -77,13 +72,23 @@ func (e *extractor) bindArgument(site string, argument *ast.Node, origin observa
 		}
 	case ast.IsBindingElement(declaration) && ast.IsParameterDeclaration(ast.GetRootDeclaration(declaration)):
 		unsupported("destructured")
-	case ast.IsVariableDeclaration(declaration) || ast.IsBindingElement(declaration) && ast.IsVariableDeclaration(ast.GetRootDeclaration(declaration)):
-		root := ast.GetRootDeclaration(declaration)
-		if ast.FindAncestor(root.Parent, ast.IsFunctionLike) != nil ||
-			root.Flags&ast.NodeFlagsAmbient == 0 && !ast.IsVarConstLike(root) {
+	case isVariableBinding(declaration):
+		// An ambient declaration can merge with a mutable var declaration.
+		if slices.ContainsFunc(symbol.Declarations(), func(candidate *ast.Node) bool {
+			if !isVariableBinding(candidate) {
+				return false
+			}
+			root := ast.GetRootDeclaration(candidate)
+			return ast.FindAncestor(root.Parent, ast.IsFunctionLike) != nil ||
+				root.Flags&ast.NodeFlagsAmbient == 0 && !ast.IsVarConstLike(root)
+		}) {
 			unsupported("alias")
 		}
 	}
+}
+
+func isVariableBinding(node *ast.Node) bool {
+	return ast.IsVariableDeclaration(node) || ast.IsBindingElement(node) && ast.IsVariableDeclaration(ast.GetRootDeclaration(node))
 }
 
 // parameterOf returns the collected function of a parameter and its position
@@ -111,11 +116,9 @@ func (e *extractor) parameterOf(parameter *ast.Node) (string, int, bool) {
 }
 
 // collectParameterAssignment records a write to a parameter binding: an
-// assignment target, or a var redeclaration of the parameter that has a value.
-func (e *extractor) collectParameterAssignment(node *ast.Node, origin observationOrigin) {
-	if !e.validateOrigin(origin, "parameter assignment", node) {
-		return
-	}
+// assignment target, a var redeclaration of the parameter that has a value, or
+// a function declaration of the same name in the function body.
+func (e *extractor) collectParameterAssignment(node *ast.Node) {
 	parent := node.Parent
 	if parent == nil {
 		return
@@ -132,6 +135,22 @@ func (e *extractor) collectParameterAssignment(node *ast.Node, origin observatio
 			return
 		}
 		lookup = func() *ast.Symbol { return e.checker.GetSymbolAtLocation(node) }
+	} else if ast.IsFunctionDeclaration(parent) && parent.Name() == node {
+		// Only a declaration directly in the function body replaces the
+		// parameter. A block declaration does not, also in sloppy mode. The
+		// binder gives the declaration its own symbol, so match the name.
+		body := parent.Parent
+		if parent.Body() == nil || body == nil || !ast.IsBlock(body) || body.Parent == nil || !ast.IsFunctionLike(body.Parent) || body.Parent.Body() != body {
+			return
+		}
+		lookup = func() *ast.Symbol {
+			for _, parameter := range body.Parent.Parameters() {
+				if name := parameter.Name(); ast.IsIdentifier(name) && name.Text() == node.Text() {
+					return parameter.Symbol()
+				}
+			}
+			return nil
+		}
 	} else {
 		target := node
 		for target.Parent != nil && ast.IsOuterExpression(target.Parent, ast.OEKAll) && target.Parent.Expression() == target {
@@ -164,10 +183,7 @@ func (e *extractor) collectParameterAssignment(node *ast.Node, origin observatio
 
 // collectFunctionOwner uses the source that site ownership would compute for
 // a site at the function node.
-func (e *extractor) collectFunctionOwner(record *functionDescriptor, source callSource, node *ast.Node, origin observationOrigin) {
-	if !e.validateOrigin(origin, "function owner", node) {
-		return
-	}
+func (e *extractor) collectFunctionOwner(record *functionDescriptor, source callSource) {
 	if e.operations.visits != nil {
 		e.operations.visits.functionOwners++
 	}
@@ -185,11 +201,7 @@ func (e *extractor) collectFunctionOwner(record *functionDescriptor, source call
 
 // classifyDeclarationInitializer applies the closed variable initializer
 // population to a variable declaration in a primary file.
-func (e *extractor) classifyDeclarationInitializer(origin observationOrigin, fact *DeclarationFact, node *ast.Node) {
-	// A re-exported declaration can be in another file than the root.
-	if !e.validateOrigin(origin, "declaration initializer", nil) {
-		return
-	}
+func (e *extractor) classifyDeclarationInitializer(fact *DeclarationFact, node *ast.Node) {
 	if !ast.IsVariableDeclaration(node) && !ast.IsBindingElement(node) {
 		return
 	}
@@ -258,7 +270,7 @@ func (e *extractor) variableCallable(node *ast.Node) bool {
 		if len(e.checker.GetSignaturesOfType(member, checker.SignatureKindCall)) > 0 {
 			return true
 		}
-		if member.Flags()&checker.TypeFlagsNever != 0 || len(e.checker.GetSignaturesOfType(member, checker.SignatureKindConstruct)) > 0 {
+		if member.Flags()&(checker.TypeFlagsNever|checker.TypeFlagsNullable) != 0 || len(e.checker.GetSignaturesOfType(member, checker.SignatureKindConstruct)) > 0 {
 			continue
 		}
 		if function == nil {

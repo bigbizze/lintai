@@ -34,10 +34,12 @@ var argumentAssignments = []struct {
 	{"var [a] = xs;", true},
 	{"var { a } = o;", true},
 	{"for (var a of xs) {}", true},
+	{"function a() {}", true},
 	{"g(a);", false},
 	{"a.k = 1;", false},
 	{"var a;", false},
 	{"{ let a = 1; a = 2; }", false},
+	{"{ function a() {} }", false},
 }
 
 func argumentFixture() map[string]string {

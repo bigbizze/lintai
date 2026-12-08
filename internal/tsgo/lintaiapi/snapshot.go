@@ -1562,18 +1562,14 @@ func mergeSnapshot(into *Snapshot, contribution *validatedContribution) error {
 	into.FunctionEscapes = mergeByEntityID(into.FunctionEscapes, partial.FunctionEscapes, func(item FunctionEscape) string {
 		return fmt.Sprintf("%s\x00%s\x00%t", item.Site, item.Target, item.Unknown)
 	})
-	into.CallArguments = mergeByEntityID(into.CallArguments, partial.CallArguments, func(item CallArgument) string {
-		return item.Call + "\x00" + strconv.Itoa(item.Position)
-	})
-	into.CallArgumentsIncomplete = mergeByEntityID(into.CallArgumentsIncomplete, partial.CallArgumentsIncomplete, func(item CallArgumentsIncomplete) string {
-		return item.Call + "\x00" + item.Reason
-	})
-	into.ParameterReferences = mergeByEntityID(into.ParameterReferences, partial.ParameterReferences, func(item ParameterReference) string { return item.Site })
-	into.ParameterReferencesUnsupported = mergeByEntityID(into.ParameterReferencesUnsupported, partial.ParameterReferencesUnsupported, func(item ParameterReferenceUnsupported) string { return item.Site })
+	into.CallArguments = append(into.CallArguments, partial.CallArguments...)
+	into.CallArgumentsIncomplete = append(into.CallArgumentsIncomplete, partial.CallArgumentsIncomplete...)
+	into.ParameterReferences = append(into.ParameterReferences, partial.ParameterReferences...)
+	into.ParameterReferencesUnsupported = append(into.ParameterReferencesUnsupported, partial.ParameterReferencesUnsupported...)
 	into.ParameterAssignments = mergeByEntityID(into.ParameterAssignments, partial.ParameterAssignments, func(item ParameterAssignment) string {
 		return item.Function + "\x00" + strconv.Itoa(item.Position)
 	})
-	into.FunctionOwners = mergeByEntityID(into.FunctionOwners, partial.FunctionOwners, func(item FunctionOwner) string { return item.Function })
+	into.FunctionOwners = append(into.FunctionOwners, partial.FunctionOwners...)
 	into.SuspensionSites = mergeByEntityID(into.SuspensionSites, partial.SuspensionSites, func(item SuspensionSite) string { return item.EntityID })
 	into.Accesses = mergeByEntityID(into.Accesses, partial.Accesses, func(item Access) string { return item.EntityID })
 	into.TypeRefs = mergeByEntityID(into.TypeRefs, partial.TypeRefs, func(item TypeRef) string { return item.EntityID })
@@ -1799,14 +1795,14 @@ func (e *extractor) walkFacts(node *ast.Node, currentFunction *functionState, or
 		e.matchFnRef(node, currentFunction, origin)
 	}
 	if e.operations.parameterBindings && ast.IsIdentifier(node) {
-		e.collectParameterAssignment(node, origin)
+		e.collectParameterAssignment(node)
 	}
 
 	var functionOwner *functionState
 	if ast.IsFunctionLike(node) {
 		record := e.functionNodes[node]
 		if e.operations.functionOwners && record != nil && node.Body() != nil {
-			e.collectFunctionOwner(record, e.callSourceFor(node, currentFunction), node, origin)
+			e.collectFunctionOwner(record, e.callSourceFor(node, currentFunction))
 		}
 		functionOwner = &functionState{record: record, decoratorOwner: currentFunction}
 		if record == nil || node.Body() == nil {
@@ -2241,7 +2237,7 @@ func (e *extractor) collectCall(source callSource, node *ast.Node, origin observ
 	}
 	site := e.recordRuntimeCall(source, node)
 	if e.operations.arguments && site != "" {
-		e.collectCallArguments(source, site, node, origin)
+		e.collectCallArguments(source, site, node)
 	}
 	if e.operations.callDeclarations && site != "" {
 		e.collectCallDeclaration(node, site, origin)

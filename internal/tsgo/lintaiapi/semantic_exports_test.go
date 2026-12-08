@@ -826,7 +826,7 @@ export const coalesced = other ?? impl;
 		"src/reexport.ts": `export { arrow as reexported } from "./store";
 `,
 	})
-	check := func(file, name, initializer, reason string) {
+	check := func(snapshot *Snapshot, file, name, initializer, reason string) {
 		t.Helper()
 		item := semanticExport(t, snapshot, file, name, SpaceValue)
 		if len(item.Targets) != 1 {
@@ -839,10 +839,10 @@ export const coalesced = other ?? impl;
 		}
 	}
 	for _, name := range []string{"LIMIT", "Repo", "varTen"} {
-		check("src/store.ts", name, "", "")
+		check(snapshot, "src/store.ts", name, "", "")
 	}
 	for _, name := range []string{"arrow", "expression", "parenthesized", "satisfied", "annotated"} {
-		check("src/store.ts", name, "link", "")
+		check(snapshot, "src/store.ts", name, "link", "")
 	}
 	for name, reason := range map[string]string{
 		"mutableArrow": "mutable", "mutableCall": "mutable", "destructured": "reference", "declared": "unsupported",
@@ -850,10 +850,21 @@ export const coalesced = other ?? impl;
 		"functionCall": "call", "callableCall": "call", "referenced": "reference", "property": "reference",
 		"conditional": "unsupported", "coalesced": "unsupported",
 	} {
-		check("src/store.ts", name, "", reason)
+		check(snapshot, "src/store.ts", name, "", reason)
 	}
-	check("src/cast.js", "jsCast", "", "assertion")
-	check("src/reexport.ts", "reexported", "link", "")
+	check(snapshot, "src/cast.js", "jsCast", "", "assertion")
+	check(snapshot, "src/reexport.ts", "reexported", "link", "")
+
+	// Without strictNullChecks, null and undefined are assignable to Function.
+	loose := buildTestSnapshot(t, map[string]string{
+		"tsconfig.json": `{"compilerOptions":{"module":"preserve","moduleResolution":"bundler","strictNullChecks":false},"include":["src/**/*.ts"]}`,
+		"src/nullable.ts": `export const nullTyped: null = null;
+export const undefinedTyped: undefined = undefined;
+`,
+	})
+	for _, name := range []string{"nullTyped", "undefinedTyped"} {
+		check(loose, "src/nullable.ts", name, "", "")
+	}
 }
 
 // Run with -run '^$' -bench '^BenchmarkStarDiamonds$' -benchtime=1x.

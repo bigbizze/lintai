@@ -721,7 +721,7 @@ func (e *extractor) addDeclaration(origin observationOrigin, node *ast.Node, sym
 		e.linkDeclarationFunction(fact, function.SemanticKey)
 	}
 	if e.operations.declarationInitializers {
-		e.classifyDeclarationInitializer(origin, fact, node)
+		e.classifyDeclarationInitializer(fact, node)
 	}
 	if !e.operations.declarationTypes {
 		return id, true

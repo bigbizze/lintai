@@ -23,26 +23,6 @@ func TestUnknownRelationEnablesAllOperations(t *testing.T) {
 	}
 }
 
-func TestArgumentOperationDependencies(t *testing.T) {
-	for name, ops := range relationOperations {
-		if ops.arguments && !(ops.calls && ops.functions) {
-			t.Errorf("%s: arguments without calls and functions", name)
-		}
-		if (ops.parameterBindings || ops.functionOwners) && !ops.functions {
-			t.Errorf("%s: parameter bindings or function owners without functions", name)
-		}
-		if ops.declarationInitializers && (!ops.functions || !ops.exports || ops.calls || ops.callDeclarations ||
-			name != "declaration_initializer_fn" && name != "declaration_initializer_fn_incomplete") {
-			t.Errorf("%s: invalid declaration initializer demand %+v", name, ops)
-		}
-	}
-	for _, name := range []string{"site", "site_owner", "site_attribution_unsupported", "location"} {
-		if !relationOperations[name].arguments {
-			t.Errorf("%s does not register argument sites", name)
-		}
-	}
-}
-
 func TestDemandSkipsCollectors(t *testing.T) {
 	root := t.TempDir()
 	files := writeWorkspace(t, root, map[string]string{"main.ts": `

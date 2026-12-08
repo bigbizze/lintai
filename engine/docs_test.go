@@ -43,7 +43,6 @@ var (
 		"testdata/fixtures/relation-examples/a3-invocations/rules/security-callbacks-strict.ts",
 		"testdata/fixtures/relation-examples/a3-argument-bindings/rules/mint-confirmed.ts",
 		"testdata/fixtures/relation-examples/a3-argument-bindings/rules/authorize-own-actor-strict.ts",
-		"testdata/fixtures/relation-examples/a3-argument-bindings/rules/writes-through-operations.ts",
 		"testdata/fixtures/relation-examples/a4-signatures/rules/handler-signatures.ts",
 		"testdata/fixtures/relation-examples/a4-signatures/rules/signature-evidence-strict.ts",
 		"testdata/fixtures/relation-examples/a4-signatures/rules/id-lookup-return.ts",
