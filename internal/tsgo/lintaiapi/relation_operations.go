@@ -5,7 +5,8 @@ func allSemanticOperations() semanticOperations {
 		functions: true, imports: true, calls: true, callDeclarations: true,
 		functionRefs: true, typeRefs: true, accesses: true, ambient: true,
 		suspensions: true, exports: true, signatures: true, declarationTypes: true,
-		typeStructure: true, sourceRecovery: true, assertions: true, assertionTypes: true,
+		typeStructure: true, sourceRecovery: true, arguments: true, parameterBindings: true,
+		functionOwners: true, declarationInitializers: true, assertions: true, assertionTypes: true,
 		enclosures: true, parameterUses: true, argumentBindings: true, argumentFunctions: true,
 	}
 }
@@ -37,16 +38,21 @@ var (
 	}
 	siteOperations = semanticOperations{
 		functions: true, imports: true, calls: true, functionRefs: true, typeRefs: true,
-		accesses: true, ambient: true, suspensions: true, exports: true, assertions: true,
+		accesses: true, ambient: true, suspensions: true, exports: true, arguments: true,
+		assertions: true,
 	}
 	locationOperations = semanticOperations{
 		functions: true, imports: true, calls: true, callDeclarations: true, functionRefs: true,
 		typeRefs: true, accesses: true, ambient: true, suspensions: true, exports: true,
-		signatures: true, declarationTypes: true, typeStructure: true,
+		signatures: true, declarationTypes: true, typeStructure: true, arguments: true,
 		assertions: true, assertionTypes: true,
 	}
-	assertionOperations     = semanticOperations{functions: true, assertions: true}
-	assertionTypeOperations = semanticOperations{functions: true, assertions: true, assertionTypes: true}
+	argumentOperations               = semanticOperations{functions: true, calls: true, arguments: true}
+	parameterReferenceOperations     = semanticOperations{functions: true, calls: true, arguments: true, parameterBindings: true}
+	functionOwnerOperations          = semanticOperations{functions: true, functionOwners: true}
+	declarationInitializerOperations = semanticOperations{functions: true, exports: true, declarationInitializers: true}
+	assertionOperations              = semanticOperations{functions: true, assertions: true}
+	assertionTypeOperations          = semanticOperations{functions: true, assertions: true, assertionTypes: true}
 	// Each callback binding family has its own flag, so existing relations
 	// never start it. Function arguments are validated against their fn_ref.
 	enclosureOperations        = semanticOperations{functions: true, enclosures: true}
@@ -71,6 +77,8 @@ var relationOperations = map[string]semanticOperations{
 	"fn_container":                    functionOperations,
 	"fn_exported":                     functionOperations,
 	"fn_async":                        functionOperations,
+	"fn_owner":                        functionOwnerOperations,
+	"fn_attribution_unsupported":      functionOwnerOperations,
 	"site":                            siteOperations,
 	"site_owner":                      siteOperations,
 	"site_attribution_unsupported":    siteOperations,
@@ -111,6 +119,11 @@ var relationOperations = map[string]semanticOperations{
 	"call_unresolved":                 callOperations,
 	"call_declaration":                callDeclarationOperations,
 	"call_declaration_incomplete":     callDeclarationOperations,
+	"call_arg":                        argumentOperations,
+	"call_args_incomplete":            argumentOperations,
+	"param_ref":                       parameterReferenceOperations,
+	"param_ref_unsupported":           parameterReferenceOperations,
+	"param_assigned":                  {functions: true, parameterBindings: true},
 	"declaration_member":              declarationOperations,
 	"fn_ref":                          {functions: true, functionRefs: true},
 	"fn_value_escape":                 callOperations,
@@ -181,6 +194,10 @@ var relationOperations = map[string]semanticOperations{
 	"source_binding_source_decl":   correspondenceOperations,
 	"source_binding_incomplete":    correspondenceOperations,
 	"location":                     locationOperations,
+
+	// Initializers classify export-target variables without walkFacts.
+	"declaration_initializer_fn":            declarationInitializerOperations,
+	"declaration_initializer_fn_incomplete": declarationInitializerOperations,
 }
 
 func operationsForRelations(relations []string) semanticOperations {
@@ -207,6 +224,10 @@ func operationsForRelations(relations []string) semanticOperations {
 		operations.declarationTypes = operations.declarationTypes || demand.declarationTypes
 		operations.typeStructure = operations.typeStructure || demand.typeStructure
 		operations.sourceRecovery = operations.sourceRecovery || demand.sourceRecovery
+		operations.arguments = operations.arguments || demand.arguments
+		operations.parameterBindings = operations.parameterBindings || demand.parameterBindings
+		operations.functionOwners = operations.functionOwners || demand.functionOwners
+		operations.declarationInitializers = operations.declarationInitializers || demand.declarationInitializers
 		operations.assertions = operations.assertions || demand.assertions
 		operations.assertionTypes = operations.assertionTypes || demand.assertionTypes
 		operations.enclosures = operations.enclosures || demand.enclosures
@@ -219,5 +240,6 @@ func operationsForRelations(relations []string) semanticOperations {
 
 func (operations semanticOperations) needsWalkFacts() bool {
 	return operations.imports || operations.calls || operations.functionRefs || operations.typeRefs ||
-		operations.accesses || operations.ambient || operations.suspensions || operations.assertions
+		operations.accesses || operations.ambient || operations.suspensions || operations.assertions ||
+		operations.arguments || operations.parameterBindings || operations.functionOwners
 }

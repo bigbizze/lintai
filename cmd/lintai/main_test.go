@@ -136,6 +136,27 @@ func TestRelationExamples(t *testing.T) {
 			},
 		},
 		{
+			name: "a3-argument-bindings",
+			want: []string{
+				"arch.authorize-own-actor-strict indeterminate src/operations/indeterminate.ts:6",
+				"arch.authorize-own-actor-strict indeterminate src/operations/indeterminate.ts:10",
+				"arch.authorize-own-actor-strict indeterminate src/operations/indeterminate.ts:13",
+				"arch.authorize-own-actor-strict violation src/operations/violation.ts:7",
+				"arch.authorize-own-actor-strict violation src/operations/violation.ts:10",
+				"arch.authorize-own-actor-strict violation src/operations/violation.ts:13",
+				"semantic.mint-confirmed indeterminate src/mints/indeterminate.ts:6",
+				"semantic.mint-confirmed indeterminate src/mints/indeterminate.ts:10",
+				"semantic.mint-confirmed indeterminate src/mints/indeterminate.ts:14",
+				"semantic.mint-confirmed violation src/mints/violation.ts:6",
+				"semantic.mint-confirmed violation src/mints/violation.ts:9",
+				"semantic.writes-through-operations unresolved src/store.ts:1",
+				"semantic.writes-through-operations violation src/routes/save.ts:4",
+				"semantic.writes-through-operations violation src/routes/save.ts:5",
+				"semantic.writes-through-operations violation src/routes/save.ts:6",
+				"semantic.writes-through-operations violation src/routes/save.ts:7",
+			},
+		},
+		{
 			name: "a4-signatures",
 			want: []string{
 				"arch.handler-signatures wrong_arity src/handlers/violation.ts:1",

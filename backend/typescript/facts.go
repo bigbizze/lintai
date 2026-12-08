@@ -112,6 +112,17 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 		}
 		b.location(fn.SemanticKey, fn.Range)
 	}
+	for _, item := range snapshot.FunctionOwners {
+		if item.UnsupportedReason != "" {
+			reason, err := name(item.UnsupportedReason)
+			if err != nil {
+				return err
+			}
+			b.output.Add(b.relations["fn_attribution_unsupported"], str(item.Function), reason)
+		} else {
+			b.output.Add(b.relations["fn_owner"], str(item.Function), str(item.Owner))
+		}
+	}
 	for _, site := range snapshot.Sites {
 		id := str(site.ID)
 		b.output.Add(b.relations["site"], id, str(site.File))
@@ -194,6 +205,29 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 		if escape.Unknown {
 			b.output.Add(b.relations["fn_value_escape_unknown"], str(escape.Site))
 		}
+	}
+	for _, item := range snapshot.CallArguments {
+		b.output.Add(b.relations["call_arg"], str(item.Call), facts.Number(int64(item.Position)), str(item.Site))
+	}
+	for _, item := range snapshot.CallArgumentsIncomplete {
+		reason, err := name(item.Reason)
+		if err != nil {
+			return err
+		}
+		b.output.Add(b.relations["call_args_incomplete"], str(item.Call), reason)
+	}
+	for _, item := range snapshot.ParameterReferences {
+		b.output.Add(b.relations["param_ref"], str(item.Site), str(item.Function), facts.Number(int64(item.Position)))
+	}
+	for _, item := range snapshot.ParameterReferencesUnsupported {
+		reason, err := name(item.Reason)
+		if err != nil {
+			return err
+		}
+		b.output.Add(b.relations["param_ref_unsupported"], str(item.Site), reason)
+	}
+	for _, item := range snapshot.ParameterAssignments {
+		b.output.Add(b.relations["param_assigned"], str(item.Function), facts.Number(int64(item.Position)))
 	}
 	for _, item := range snapshot.FunctionEnclosures {
 		b.output.Add(b.relations["fn_encloses"], str(item.Outer), str(item.Inner))
@@ -321,6 +355,16 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 		}
 		if item.Function != "" {
 			b.output.Add(b.relations["declaration_fn"], id, str(item.Function))
+		}
+		if item.Initializer != "" {
+			b.output.Add(b.relations["declaration_initializer_fn"], id, str(item.Initializer))
+		}
+		if item.InitializerIncomplete != "" {
+			reason, err := name(item.InitializerIncomplete)
+			if err != nil {
+				return err
+			}
+			b.output.Add(b.relations["declaration_initializer_fn_incomplete"], id, reason)
 		}
 		for _, value := range item.TypeIncomplete {
 			b.output.Add(b.relations["declaration_type_incomplete"], id, facts.Name(value.Space), facts.Name(value.Reason))

@@ -101,6 +101,31 @@ Decl fn_async(Fn)
     arg_report_support(Fn, "required")
   ].
 
+Decl fn_owner(Fn, Owner)
+  descr [
+    extensional(),
+    doc("Unique representable lexical/execution owner of the function's creation: collected function or primary module."),
+    arg(Fn, "Fn"),
+    arg_role(Fn, "entity"),
+    arg_report_support(Fn, "required"),
+    arg(Owner, "Owner"),
+    arg_role(Owner, "entity"),
+    arg_report_support(Owner, "required")
+  ].
+
+Decl fn_attribution_unsupported(Fn, Reason)
+  descr [
+    extensional(),
+    doc("No representable owner for the function's creation; /instance_construction or /unsupported_context."),
+    arg(Fn, "Fn"),
+    arg_role(Fn, "entity"),
+    arg_report_support(Fn, "required"),
+    arg(Reason, "Reason"),
+    arg_representation(Reason, "name"),
+    arg_allowed_name(Reason, "instance_construction"),
+    arg_allowed_name(Reason, "unsupported_context")
+  ].
+
 Decl site(Site, File)
   descr [
     extensional(),
@@ -564,6 +589,73 @@ Decl call_declaration_incomplete(Site, Reason)
     arg_allowed_name(Reason, "unresolved"),
     arg_allowed_name(Reason, "synthetic"),
     arg_allowed_name(Reason, "unsupported")
+  ].
+
+Decl call_arg(Site, Position, Arg)
+  descr [
+    extensional(),
+    doc("Argument at a known 0-based position of a call site; positions at and after a spread are not published."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Position, "Position"),
+    arg_representation(Position, "integer"),
+    arg(Arg, "Arg"),
+    arg_role(Arg, "entity"),
+    arg_report_support(Arg, "required")
+  ].
+
+Decl call_args_incomplete(Site, Reason)
+  descr [
+    extensional(),
+    doc("Argument list is not fully represented: /spread or /unsupported."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Reason, "Reason"),
+    arg_representation(Reason, "name"),
+    arg_allowed_name(Reason, "spread"),
+    arg_allowed_name(Reason, "unsupported")
+  ].
+
+Decl param_ref(Site, Fn, Position)
+  descr [
+    extensional(),
+    doc("Argument is a plain identifier bound to the parameter at Position of Fn; a binding, not a value claim."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Fn, "Fn"),
+    arg_role(Fn, "entity"),
+    arg_report_support(Fn, "required"),
+    arg(Position, "Position"),
+    arg_representation(Position, "integer")
+  ].
+
+Decl param_ref_unsupported(Site, Reason)
+  descr [
+    extensional(),
+    doc("Argument identifier can hold a parameter value that is not tracked: /alias, /destructured, /unresolved or /unsupported."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Reason, "Reason"),
+    arg_representation(Reason, "name"),
+    arg_allowed_name(Reason, "alias"),
+    arg_allowed_name(Reason, "destructured"),
+    arg_allowed_name(Reason, "unresolved"),
+    arg_allowed_name(Reason, "unsupported")
+  ].
+
+Decl param_assigned(Fn, Position)
+  descr [
+    extensional(),
+    doc("The parameter at Position of Fn is an assignment target somewhere in its file."),
+    arg(Fn, "Fn"),
+    arg_role(Fn, "entity"),
+    arg_report_support(Fn, "required"),
+    arg(Position, "Position"),
+    arg_representation(Position, "integer")
   ].
 
 Decl declaration_member(Declaration, OwnerDeclaration, Name)
@@ -1172,6 +1264,34 @@ Decl declaration_fn(Declaration, Fn)
     arg(Fn, "Fn"),
     arg_role(Fn, "entity"),
     arg_report_support(Fn, "required")
+  ].
+
+Decl declaration_initializer_fn(Declaration, Fn)
+  descr [
+    extensional(),
+    doc("Const-like variable declaration whose direct initializer, without parentheses and satisfies, is the collected function."),
+    arg(Declaration, "Declaration"),
+    arg_role(Declaration, "entity"),
+    arg_report_support(Declaration, "optional"),
+    arg(Fn, "Fn"),
+    arg_role(Fn, "entity"),
+    arg_report_support(Fn, "required")
+  ].
+
+Decl declaration_initializer_fn_incomplete(Declaration, Reason)
+  descr [
+    extensional(),
+    doc("Variable declaration can hold a function value that is not linked: /call, /reference, /assertion, /mutable or /unsupported."),
+    arg(Declaration, "Declaration"),
+    arg_role(Declaration, "entity"),
+    arg_report_support(Declaration, "optional"),
+    arg(Reason, "Reason"),
+    arg_representation(Reason, "name"),
+    arg_allowed_name(Reason, "call"),
+    arg_allowed_name(Reason, "reference"),
+    arg_allowed_name(Reason, "assertion"),
+    arg_allowed_name(Reason, "mutable"),
+    arg_allowed_name(Reason, "unsupported")
   ].
 
 Decl module_export(Export, Module, Name, Space)

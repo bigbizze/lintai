@@ -17,6 +17,10 @@ ts.ambient_use("ts:site:3c5347e49500f4129509f50c0d02a9bbc44b78eae5be42d09f498731
 ts.ambient_use("ts:site:708b5bf821948f265cb354c755a8d4d610649b39a8ecaf3c061797ca12e6d0c4",/clock,/now).
 ts.ambient_use("ts:site:a074c00a86cbf5c5ed553f6323156bea692f3987501d2db4105c2e71560359f9",/env,/read).
 ts.ambient_use("ts:site:f584aa5ba93d195baf499cb32291ee4e36acc30ceafff310ebe185f7dd585637",/env,/read).
+ts.call_arg("ts:site:569c0e12f9674bfe34f31b714d334746428c3067f655060de3071e196829d638",0,"ts:site:71208b442843cf966d354d4d25a42a18c27da5784afdcade7150d9cf1a336c04").
+ts.call_arg("ts:site:6375a41615a21f76e301d8f9d7df43f83adbcf490f644ce3de3b04eb97fef8d5",0,"ts:site:dbb47755078d9f5dbacaba7ffb10c89c7251acbc5720c8db3204cd31a6e85a02").
+ts.call_arg("ts:site:f67277e35589ef30e1d1535014d8d88bb86e0aed22930a29e0fe166f8d369cc4",0,"ts:site:a7474ac78e63fa899ab8377f4395499d43cc05c21749ef1fa545dc33e6559499").
+ts.call_arg("ts:site:fe5cef9a6c2cb4db0cab51b4bcf0d19ebda43d28e850fe1e9a7d3b4061a9d63e",0,"ts:site:6b29fb412ad592cbf71bf3df49b95f4747f9e52ce40082af941a027b4c9889fa").
 ts.call_arg_fn("ts:site:f67277e35589ef30e1d1535014d8d88bb86e0aed22930a29e0fe166f8d369cc4",0,"ts:site:a7474ac78e63fa899ab8377f4395499d43cc05c21749ef1fa545dc33e6559499").
 ts.call_arg_param("ts:site:6375a41615a21f76e301d8f9d7df43f83adbcf490f644ce3de3b04eb97fef8d5",0,"ts:fn:2a0440e6810928a512dc834d183e43f67f9df75b1f87bbb8a527797b6f355c60",0).
 ts.call_declaration("ts:site:15767e525fc7dda561b5259060c262d389fab69ef94a19d149e04b33c99a423f","ts:decl:3e0f10190d3259318b7da217211d103cb0aeb0d36259c823a8db72979c3ee0a4").
@@ -93,6 +97,11 @@ ts.declaration_fn("ts:decl:9c73291ce6422072018c0a194a81d48d40c7f7943bc7dab4e3094
 ts.declaration_fn("ts:decl:a75553bced3376904d1192f8036702a5beed5fc18a6e6847ca17a25d9322d55a","ts:fn:88bf7e008e6418c044b0130cdf26383d0877144c63b2b8db4e144224bea475f4").
 ts.declaration_fn("ts:decl:cd61edb56347d700a6e665c30fba011bdf9beeed7981d1721c0bf243b00ee3ab","ts:fn:3fc15e1fd1ab683aa9571fd0607d80e935cb5f2d33833023dc018077290921c8").
 ts.declaration_fn("ts:decl:e04f5af6c39fa96868f408378c65fa896e6c4a131d3237fd7b598dfe532d6414","ts:fn:17024e38e2626683588078ad03ebea6ba6cb7b37a1726dfb2e1ea24ddde5e7d1").
+ts.declaration_initializer_fn("ts:decl:50cf40d68ba30b347d959da9c7b2f72d7ae2e4243e659a5cd0baf16f1274d0ee","ts:fn:84db6c655d2998b1b1a8ea7bdafba84f77764a0cb9c0471d5ef6dae488a430ba").
+ts.declaration_initializer_fn("ts:decl:6588ff3a38e0e3a8dd24d8e834a10714633e62e4d506b1035cb3f4eb418fd038","ts:fn:a5bdce72acc36e7192c147fca642792c5eb8755617f8ceaeb8c38a139fe822cf").
+ts.declaration_initializer_fn("ts:decl:e04f5af6c39fa96868f408378c65fa896e6c4a131d3237fd7b598dfe532d6414","ts:fn:17024e38e2626683588078ad03ebea6ba6cb7b37a1726dfb2e1ea24ddde5e7d1").
+ts.declaration_initializer_fn_incomplete("ts:decl:436bdaf501f3176aeb34db373014d59eafa5f1006a1fee4b5de667f25080203e",/reference).
+ts.declaration_initializer_fn_incomplete("ts:decl:84166eea4cfcdfa5f2a9ed99818498ad01aa8bd07a29beaf930a5df35119df2f",/reference).
 ts.declaration_member("ts:decl:0c36f5776ae4fea58afc22eb417ac2fbe0f367286dc8de1e3059dd5a3a7e57b9","ts:decl:265909e53dbf5684006e2347ad5468907bed4f0b1a308cdddcac56aeaba5ba08","map").
 ts.declaration_member("ts:decl:3aaef621ae64b7bc73881e1391b81c5230ccf6b22ea6dd9d87f1addf0f6c3b9a","ts:decl:90d994acae0f0772117ab5c16baa55fb6a1aa2259e488da5c6d3fe0f37fe8514","now").
 ts.declaration_member("ts:decl:7cb0ae3596310c397d55c4ae4dcdaf729bc68a9e6c5d4b92259f3d20a59cef66","ts:decl:a79e119fc3df94f121287541efe495fdc5e150f744d212cba6579fe1bc9060ee","resolve").
@@ -243,6 +252,20 @@ ts.fn_kind("ts:fn:aa234f78c375743203aea90966a67f772997a17b3d2d0e87d0814b5697bba0
 ts.fn_kind("ts:fn:ae1506420dbd9d7fa922fab66c26fb742c45e64d5a70742464727230d47b7914",/function).
 ts.fn_kind("ts:fn:cd9817a9667535fe104b85b5e18e1a804801c9edd69db6df7e3917b140453df1",/function).
 ts.fn_kind("ts:fn:d8a4cdf2ac4c75456ffdf78b15242865e10a8f4cf8eea0909388bdec7dd27c52",/arrow_function).
+ts.fn_owner("ts:fn:0c83656b131f9059c8df214a935214c3d7aa41f4c1b6165171e109abe9c23943","ts:module:src/services/fetch-data.ts").
+ts.fn_owner("ts:fn:17024e38e2626683588078ad03ebea6ba6cb7b37a1726dfb2e1ea24ddde5e7d1","ts:module:src/core/mid.ts").
+ts.fn_owner("ts:fn:2a0440e6810928a512dc834d183e43f67f9df75b1f87bbb8a527797b6f355c60","ts:module:src/pure/wired.ts").
+ts.fn_owner("ts:fn:3fc15e1fd1ab683aa9571fd0607d80e935cb5f2d33833023dc018077290921c8","ts:module:src/server/config.ts").
+ts.fn_owner("ts:fn:51f70d9d4e73ff706e4bbb4c7bc93e6bf19fbaa974efd779e7c46d88abc05169","ts:module:src/pure/launder.ts").
+ts.fn_owner("ts:fn:5da169c91d92a56f115ea7990caf1d05eacbfe015bf073a1607eab1eaf533633","ts:module:src/core/plugin-loader.ts").
+ts.fn_owner("ts:fn:68c215719ed5a2861e9b17c6ac83126814afb01fd24e724c4a0c017e35be8cb9","ts:module:src/pure/math.ts").
+ts.fn_owner("ts:fn:84db6c655d2998b1b1a8ea7bdafba84f77764a0cb9c0471d5ef6dae488a430ba","ts:module:src/core/leaf.ts").
+ts.fn_owner("ts:fn:88bf7e008e6418c044b0130cdf26383d0877144c63b2b8db4e144224bea475f4","ts:module:src/pure/helper.ts").
+ts.fn_owner("ts:fn:a5bdce72acc36e7192c147fca642792c5eb8755617f8ceaeb8c38a139fe822cf","ts:module:src/core/entry.ts").
+ts.fn_owner("ts:fn:aa234f78c375743203aea90966a67f772997a17b3d2d0e87d0814b5697bba0ef","ts:module:src/pure/time.ts").
+ts.fn_owner("ts:fn:ae1506420dbd9d7fa922fab66c26fb742c45e64d5a70742464727230d47b7914","ts:module:src/services/clock.ts").
+ts.fn_owner("ts:fn:cd9817a9667535fe104b85b5e18e1a804801c9edd69db6df7e3917b140453df1","ts:module:src/server/handler.ts").
+ts.fn_owner("ts:fn:d8a4cdf2ac4c75456ffdf78b15242865e10a8f4cf8eea0909388bdec7dd27c52","ts:fn:aa234f78c375743203aea90966a67f772997a17b3d2d0e87d0814b5697bba0ef").
 ts.fn_ref("ts:site:00316702f147174a3ac276027f82c1ac846e46493ff36be6485912af8b38d1c3","ts:fn:a5bdce72acc36e7192c147fca642792c5eb8755617f8ceaeb8c38a139fe822cf").
 ts.fn_ref("ts:site:59cb263ceb4012643a2f04218096c4258c28b21ba64df7437b64090cd5952876","ts:fn:84db6c655d2998b1b1a8ea7bdafba84f77764a0cb9c0471d5ef6dae488a430ba").
 ts.fn_ref("ts:site:6d930f5af75425bfe3ed6c374ad309d94d96f530e06af093dde1ce27ae32956d","ts:fn:17024e38e2626683588078ad03ebea6ba6cb7b37a1726dfb2e1ea24ddde5e7d1").
@@ -423,6 +446,7 @@ ts.location("ts:site:5d5125a65aa8fbcc179c9656f105f85b365adf16d597edc27c5d45b313d
 ts.location("ts:site:600e6bf93eda1315a2f386b763abf22b9f9950a1122bbd5333816c9e3ff8c77e","src/services/clock.ts",1,1,3,2).
 ts.location("ts:site:6375a41615a21f76e301d8f9d7df43f83adbcf490f644ce3de3b04eb97fef8d5","src/pure/wired.ts",4,9,4,24).
 ts.location("ts:site:6ab1a92052cb801f2c9df109b5762f6241254ca227c8c806ab539e9db196d64b","src/services/clock.ts",2,9,2,19).
+ts.location("ts:site:6b29fb412ad592cbf71bf3df49b95f4747f9e52ce40082af941a027b4c9889fa","src/services/fetch-data.ts",2,24,2,25).
 ts.location("ts:site:6d930f5af75425bfe3ed6c374ad309d94d96f530e06af093dde1ce27ae32956d","src/core/mid.ts",3,20,3,32).
 ts.location("ts:site:6e0a492a47f4d2322b09e6072cc4d9ac163ff731f91671ec76c2f39ccf9b555b","src/services/fetch-data.ts",1,1,4,2).
 ts.location("ts:site:6e577a8963468861bfe35d7008aa3cda67c54d31573ffc187060a337927eb764","src/core/mid.ts",3,26,3,32).
@@ -447,6 +471,7 @@ ts.location("ts:site:cdc79eeb8c468a3ee0e853cd1941119fba9c684fbf61e0bed0fddff30bb
 ts.location("ts:site:d4e7f5c60b526ee4ea525060af67641d4fe0b8b2dbad381ff62b35b471ee709a","src/pure/math.ts",3,1,5,2).
 ts.location("ts:site:d8727d2ac0d1edd2c84b88716ccd1b6833fff8aaf3c629685beab022eff9ec7c","src/server/handler.ts",2,1,2,46).
 ts.location("ts:site:d9fcd112d00aa4d771d9c63a8e211204cfaeca9a13181964a4d9f8983b96b2b4","src/server/wire-clock.ts",1,1,1,22).
+ts.location("ts:site:dbb47755078d9f5dbacaba7ffb10c89c7251acbc5720c8db3204cd31a6e85a02","src/pure/wired.ts",4,17,4,23).
 ts.location("ts:site:ddf0d4356e3c757bdd3ab6c1054e634738a5952a42ecfe8f5c86cb768266c955","src/pure/time.ts",2,25,2,35).
 ts.location("ts:site:e4168a768a263bcf2f131567ba681897374b707819c66062464fbc9752e28654","src/server/handler.ts",4,46,4,52).
 ts.location("ts:site:e552b9a8a00ec311655479a0a4164ec441618082683215f496373eddeaffddeb","src/core/plugin-loader.ts",3,9,3,26).
@@ -510,6 +535,7 @@ ts.module_path("ts:module:src/services/fetch-data.ts","src/services/fetch-data.t
 ts.module_path("ts:module:src/ui/broken.ts","src/ui/broken.ts").
 ts.module_path("ts:module:src/ui/label.ts","src/ui/label.ts").
 ts.param_call("ts:site:18c90b55bf2b74a2a21e249e30150432bd70d4a20084967926b4c579462984cf","ts:fn:51f70d9d4e73ff706e4bbb4c7bc93e6bf19fbaa974efd779e7c46d88abc05169",0).
+ts.param_ref("ts:site:dbb47755078d9f5dbacaba7ffb10c89c7251acbc5720c8db3204cd31a6e85a02","ts:fn:2a0440e6810928a512dc834d183e43f67f9df75b1f87bbb8a527797b6f355c60",0).
 ts.signature_arity("ts:signature:0f3927cdbec701fec9314dd7d5acb3f58e3b71350d725b27eef002035a211e99",0).
 ts.signature_arity("ts:signature:114d635492c4760299392b4b024802ccd87226ce5fbcfa7719be58b267a6fab7",1).
 ts.signature_arity("ts:signature:320011a6dde85925e3674f4509bdd19eaefdf2bfeb9fea71b09842c6094eeda6",2).
@@ -584,6 +610,7 @@ ts.site("ts:site:5d5125a65aa8fbcc179c9656f105f85b365adf16d597edc27c5d45b313d1d2e
 ts.site("ts:site:600e6bf93eda1315a2f386b763abf22b9f9950a1122bbd5333816c9e3ff8c77e","src/services/clock.ts").
 ts.site("ts:site:6375a41615a21f76e301d8f9d7df43f83adbcf490f644ce3de3b04eb97fef8d5","src/pure/wired.ts").
 ts.site("ts:site:6ab1a92052cb801f2c9df109b5762f6241254ca227c8c806ab539e9db196d64b","src/services/clock.ts").
+ts.site("ts:site:6b29fb412ad592cbf71bf3df49b95f4747f9e52ce40082af941a027b4c9889fa","src/services/fetch-data.ts").
 ts.site("ts:site:6d930f5af75425bfe3ed6c374ad309d94d96f530e06af093dde1ce27ae32956d","src/core/mid.ts").
 ts.site("ts:site:6e0a492a47f4d2322b09e6072cc4d9ac163ff731f91671ec76c2f39ccf9b555b","src/services/fetch-data.ts").
 ts.site("ts:site:6e577a8963468861bfe35d7008aa3cda67c54d31573ffc187060a337927eb764","src/core/mid.ts").
@@ -608,6 +635,7 @@ ts.site("ts:site:cdc79eeb8c468a3ee0e853cd1941119fba9c684fbf61e0bed0fddff30bb58e1
 ts.site("ts:site:d4e7f5c60b526ee4ea525060af67641d4fe0b8b2dbad381ff62b35b471ee709a","src/pure/math.ts").
 ts.site("ts:site:d8727d2ac0d1edd2c84b88716ccd1b6833fff8aaf3c629685beab022eff9ec7c","src/server/handler.ts").
 ts.site("ts:site:d9fcd112d00aa4d771d9c63a8e211204cfaeca9a13181964a4d9f8983b96b2b4","src/server/wire-clock.ts").
+ts.site("ts:site:dbb47755078d9f5dbacaba7ffb10c89c7251acbc5720c8db3204cd31a6e85a02","src/pure/wired.ts").
 ts.site("ts:site:ddf0d4356e3c757bdd3ab6c1054e634738a5952a42ecfe8f5c86cb768266c955","src/pure/time.ts").
 ts.site("ts:site:e4168a768a263bcf2f131567ba681897374b707819c66062464fbc9752e28654","src/server/handler.ts").
 ts.site("ts:site:e552b9a8a00ec311655479a0a4164ec441618082683215f496373eddeaffddeb","src/core/plugin-loader.ts").
@@ -645,6 +673,7 @@ ts.site_owner("ts:site:5d5125a65aa8fbcc179c9656f105f85b365adf16d597edc27c5d45b31
 ts.site_owner("ts:site:600e6bf93eda1315a2f386b763abf22b9f9950a1122bbd5333816c9e3ff8c77e","ts:module:src/services/clock.ts").
 ts.site_owner("ts:site:6375a41615a21f76e301d8f9d7df43f83adbcf490f644ce3de3b04eb97fef8d5","ts:fn:2a0440e6810928a512dc834d183e43f67f9df75b1f87bbb8a527797b6f355c60").
 ts.site_owner("ts:site:6ab1a92052cb801f2c9df109b5762f6241254ca227c8c806ab539e9db196d64b","ts:fn:ae1506420dbd9d7fa922fab66c26fb742c45e64d5a70742464727230d47b7914").
+ts.site_owner("ts:site:6b29fb412ad592cbf71bf3df49b95f4747f9e52ce40082af941a027b4c9889fa","ts:fn:0c83656b131f9059c8df214a935214c3d7aa41f4c1b6165171e109abe9c23943").
 ts.site_owner("ts:site:6d930f5af75425bfe3ed6c374ad309d94d96f530e06af093dde1ce27ae32956d","ts:module:src/core/mid.ts").
 ts.site_owner("ts:site:6e0a492a47f4d2322b09e6072cc4d9ac163ff731f91671ec76c2f39ccf9b555b","ts:module:src/services/fetch-data.ts").
 ts.site_owner("ts:site:6e577a8963468861bfe35d7008aa3cda67c54d31573ffc187060a337927eb764","ts:fn:17024e38e2626683588078ad03ebea6ba6cb7b37a1726dfb2e1ea24ddde5e7d1").
@@ -669,6 +698,7 @@ ts.site_owner("ts:site:cdc79eeb8c468a3ee0e853cd1941119fba9c684fbf61e0bed0fddff30
 ts.site_owner("ts:site:d4e7f5c60b526ee4ea525060af67641d4fe0b8b2dbad381ff62b35b471ee709a","ts:module:src/pure/math.ts").
 ts.site_owner("ts:site:d8727d2ac0d1edd2c84b88716ccd1b6833fff8aaf3c629685beab022eff9ec7c","ts:module:src/server/handler.ts").
 ts.site_owner("ts:site:d9fcd112d00aa4d771d9c63a8e211204cfaeca9a13181964a4d9f8983b96b2b4","ts:module:src/server/wire-clock.ts").
+ts.site_owner("ts:site:dbb47755078d9f5dbacaba7ffb10c89c7251acbc5720c8db3204cd31a6e85a02","ts:fn:2a0440e6810928a512dc834d183e43f67f9df75b1f87bbb8a527797b6f355c60").
 ts.site_owner("ts:site:ddf0d4356e3c757bdd3ab6c1054e634738a5952a42ecfe8f5c86cb768266c955","ts:fn:d8a4cdf2ac4c75456ffdf78b15242865e10a8f4cf8eea0909388bdec7dd27c52").
 ts.site_owner("ts:site:e4168a768a263bcf2f131567ba681897374b707819c66062464fbc9752e28654","ts:fn:cd9817a9667535fe104b85b5e18e1a804801c9edd69db6df7e3917b140453df1").
 ts.site_owner("ts:site:e552b9a8a00ec311655479a0a4164ec441618082683215f496373eddeaffddeb","ts:fn:5da169c91d92a56f115ea7990caf1d05eacbfe015bf073a1607eab1eaf533633").

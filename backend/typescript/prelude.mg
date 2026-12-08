@@ -5,6 +5,12 @@ Decl site_at_module(Site, Module).
 site_at_module(Site, Module) :- site_owner(Site, Module), module(Module).
 Decl site_attribution_unknown(Site).
 site_attribution_unknown(Site) :- site_attribution_unsupported(Site, _).
+Decl fn_nested(Inner, Outer).
+fn_nested(Inner, Outer) :- fn_owner(Inner, Outer), fn(Outer, _, _).
+fn_nested(Inner, Outer) :- fn_owner(Inner, Mid), fn(Mid, _, _), fn_nested(Mid, Outer).
+Decl site_within_fn(Site, Fn).
+site_within_fn(Site, Fn) :- site_in_fn(Site, Fn).
+site_within_fn(Site, Fn) :- site_owner(Site, Inner), fn_nested(Inner, Fn).
 Decl fn_awaits(Fn).
 fn_awaits(Fn) :- suspension_site(Site, /await), site_owner(Site, Fn), fn(Fn, _, _).
 Decl fn_suspends(Fn).

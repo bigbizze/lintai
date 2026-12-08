@@ -786,6 +786,87 @@ export const callback = () => 1;`,
 	}
 }
 
+func TestDeclarationInitializerClassification(t *testing.T) {
+	snapshot := buildTestSnapshot(t, map[string]string{
+		"tsconfig.json": `{"compilerOptions":{"module":"preserve","moduleResolution":"bundler","strict":true,"allowJs":true},"include":["src/**/*.ts","src/**/*.js"]}`,
+		"src/store.ts": `type Write = (row: number) => void;
+declare function memo<T>(fn: T): T;
+declare function wrap(fn: unknown): Write;
+declare function load(): any;
+declare const flag: boolean;
+const impl: Write = (row) => {};
+const other: Write | undefined = undefined;
+const repo = { insert: impl, destructured: impl };
+export const LIMIT = 1;
+export const Repo = class {};
+export var varTen = 10;
+export let mutableArrow = (row: number) => {};
+export var mutableCall = memo(impl);
+export const { destructured } = repo;
+export declare const declared: Write;
+export const arrow = (row: number) => {};
+export const expression = function (row: number) {};
+export const parenthesized = ((row: number) => {});
+export const satisfied = ((row: number) => {}) satisfies Write;
+export const annotated: Write = (row) => {};
+export const asserted = ((row: number) => {}) as Write;
+export const angle = <Write>((row: number) => {});
+export const memoized = memo((row: number) => {});
+export const wrapped = wrap(impl);
+export const anyCall: any = load();
+export const functionCall: Function = wrap(impl);
+export const callableCall: CallableFunction = wrap(impl);
+export const referenced = impl;
+export const property = repo.insert;
+export const conditional = flag ? impl : arrow;
+export const coalesced = other ?? impl;
+`,
+		"src/cast.js": `export const jsCast = /** @type {(row: number) => void} */ ((row) => {});
+`,
+		"src/reexport.ts": `export { arrow as reexported } from "./store";
+`,
+	})
+	check := func(snapshot *Snapshot, file, name, initializer, reason string) {
+		t.Helper()
+		item := semanticExport(t, snapshot, file, name, SpaceValue)
+		if len(item.Targets) != 1 {
+			t.Fatalf("%s targets: %+v", name, item)
+		}
+		declaration := semanticDeclaration(t, snapshot, item.Targets[0])
+		linked := declaration.Initializer != ""
+		if linked != (initializer == "link") || declaration.InitializerIncomplete != reason || linked && declaration.Initializer != declaration.Function {
+			t.Errorf("%s: initializer %q, incomplete %q, function %q; want %s %q", name, declaration.Initializer, declaration.InitializerIncomplete, declaration.Function, initializer, reason)
+		}
+	}
+	for _, name := range []string{"LIMIT", "Repo", "varTen"} {
+		check(snapshot, "src/store.ts", name, "", "")
+	}
+	for _, name := range []string{"arrow", "expression", "parenthesized", "satisfied", "annotated"} {
+		check(snapshot, "src/store.ts", name, "link", "")
+	}
+	for name, reason := range map[string]string{
+		"mutableArrow": "mutable", "mutableCall": "mutable", "destructured": "reference", "declared": "unsupported",
+		"asserted": "assertion", "angle": "assertion", "memoized": "call", "wrapped": "call", "anyCall": "call",
+		"functionCall": "call", "callableCall": "call", "referenced": "reference", "property": "reference",
+		"conditional": "unsupported", "coalesced": "unsupported",
+	} {
+		check(snapshot, "src/store.ts", name, "", reason)
+	}
+	check(snapshot, "src/cast.js", "jsCast", "", "assertion")
+	check(snapshot, "src/reexport.ts", "reexported", "link", "")
+
+	// Without strictNullChecks, null and undefined are assignable to Function.
+	loose := buildTestSnapshot(t, map[string]string{
+		"tsconfig.json": `{"compilerOptions":{"module":"preserve","moduleResolution":"bundler","strictNullChecks":false},"include":["src/**/*.ts"]}`,
+		"src/nullable.ts": `export const nullTyped: null = null;
+export const undefinedTyped: undefined = undefined;
+`,
+	})
+	for _, name := range []string{"nullTyped", "undefinedTyped"} {
+		check(loose, "src/nullable.ts", name, "", "")
+	}
+}
+
 // Run with -run '^$' -bench '^BenchmarkStarDiamonds$' -benchtime=1x.
 func BenchmarkStarDiamonds(b *testing.B) {
 	for _, depth := range []int{14, 16, 18, 20} {

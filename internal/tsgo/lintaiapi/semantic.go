@@ -720,6 +720,9 @@ func (e *extractor) addDeclaration(origin observationOrigin, node *ast.Node, sym
 	if function != nil {
 		e.linkDeclarationFunction(fact, function.SemanticKey)
 	}
+	if e.operations.declarationInitializers {
+		e.classifyDeclarationInitializer(fact, node)
+	}
 	if !e.operations.declarationTypes {
 		return id, true
 	}
@@ -1584,6 +1587,11 @@ func mergeDeclarationObservations(items []DeclarationFact) ([]DeclarationFact, e
 		if current.Function == "" {
 			current.Function = item.Function
 		}
+		initializer, incomplete, err := mergeDeclarationInitializer(item.ID, current.Initializer, current.InitializerIncomplete, item.Initializer, item.InitializerIncomplete)
+		if err != nil {
+			return nil, err
+		}
+		current.Initializer, current.InitializerIncomplete = initializer, incomplete
 		byID[item.ID] = current
 	}
 	result := make([]DeclarationFact, 0, len(byID))

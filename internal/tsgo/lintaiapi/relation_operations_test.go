@@ -17,7 +17,9 @@ func TestUnknownRelationEnablesAllOperations(t *testing.T) {
 		if !(ops.functions && ops.imports && ops.calls && ops.callDeclarations && ops.functionRefs &&
 			ops.typeRefs && ops.accesses && ops.ambient && ops.suspensions && ops.exports &&
 			ops.signatures && ops.declarationTypes && ops.typeStructure && ops.sourceRecovery &&
-			ops.assertions && ops.assertionTypes) {
+			ops.arguments && ops.parameterBindings && ops.functionOwners && ops.declarationInitializers &&
+			ops.assertions && ops.assertionTypes && ops.enclosures && ops.parameterUses &&
+			ops.argumentBindings && ops.argumentFunctions) {
 			t.Fatalf("%v did not enable all operations: %+v", names, ops)
 		}
 	}
@@ -50,7 +52,15 @@ export function invoke() {
   [1].map(local);
   [1].map(() => 1);
   return ref as unknown;
-}`})
+}
+export function bind(value: number) {
+  value = value + 1;
+  local(value);
+  return () => local(value);
+}
+declare function memo<T>(fn: T): T;
+export const arrow = (value: number) => value;
+export const memoized = memo((value: number) => value);`})
 	build := func(relations []string) (*Snapshot, semanticOperationVisits) {
 		t.Helper()
 		var visits semanticOperationVisits
@@ -67,6 +77,10 @@ export function invoke() {
 		len(full.FnRefs) == 0 || len(full.FunctionEscapes) == 0 || len(full.CallEdges) == 0 || len(full.CallDeclarations) == 0 ||
 		len(full.ImportEdges) == 0 || len(full.AmbientUses) == 0 || len(full.GlobalRefs) == 0 ||
 		len(full.ExportSites) == 0 || len(full.Types) == 0 || len(full.Declarations) == 0 ||
+		visits.parameterBindings == 0 || visits.functionOwners == 0 || visits.declarationInitializers == 0 ||
+		len(full.CallArguments) == 0 || len(full.ParameterReferences) == 0 || len(full.ParameterAssignments) == 0 || len(full.FunctionOwners) == 0 ||
+		!slices.ContainsFunc(full.Declarations, func(item DeclarationFact) bool { return item.Initializer != "" }) ||
+		!slices.ContainsFunc(full.Declarations, func(item DeclarationFact) bool { return item.InitializerIncomplete != "" }) ||
 		visits.assertionTypes == 0 || len(full.TypeAssertions) == 0 ||
 		visits.parameterScans == 0 || visits.argumentBindings == 0 || len(full.ParameterCalls) == 0 || len(full.ArgumentFunctions) == 0 || len(full.FunctionEnclosures) == 0 {
 		t.Fatalf("inadequate full-collection witness: %+v", visits)
@@ -90,14 +104,15 @@ export function invoke() {
 	if visits.walkFacts != 0 || !reflect.DeepEqual(enclosures.FunctionEnclosures, full.FunctionEnclosures) {
 		t.Fatalf("isolated enclosures: %+v", visits)
 	}
-	for _, name := range []string{"fn", "import_edge", "fn_ref", "fn_value_escape", "call_edge", "site", "site_owner", "location", "type_assertion"} {
+	for _, name := range []string{"fn", "import_edge", "fn_ref", "fn_value_escape", "call_edge", "site", "site_owner", "location",
+		"call_arg", "fn_owner", "param_assigned", "declaration", "declaration_fn", "declaration_initializer_fn", "type_assertion"} {
 		t.Run(name, func(t *testing.T) {
 			names := []string{name}
 			if name == "fn" {
 				names = append(names, "module")
 			}
 			snap, visits := build(names)
-			if name != "location" && visits.callDeclarations != 0 {
+			if name != "location" && name != "declaration" && name != "declaration_fn" && visits.callDeclarations != 0 {
 				t.Fatalf("unexpected call declaration visits: %d", visits.callDeclarations)
 			}
 			if visits.parameterScans != 0 || visits.argumentBindings != 0 || len(snap.FunctionEnclosures) != 0 {
@@ -126,6 +141,31 @@ export function invoke() {
 				if !reflect.DeepEqual(snap.CallEdges, full.CallEdges) {
 					t.Fatal("runtime edges differ")
 				}
+				if len(snap.Sites) >= len(full.Sites) || len(snap.CallArguments) != 0 {
+					t.Fatalf("call edges registered argument sites: %d of %d sites", len(snap.Sites), len(full.Sites))
+				}
+			case "call_arg":
+				if visits.parameterBindings != 0 || visits.functionOwners != 0 || !reflect.DeepEqual(snap.CallArguments, full.CallArguments) {
+					t.Fatalf("isolated call arguments: %+v", visits)
+				}
+			case "fn_owner":
+				if visits.walkFacts == 0 || visits.parameterBindings != 0 || len(snap.CallEdges) != 0 || len(snap.ExternalCalls) != 0 || len(snap.CallsUnresolved) != 0 ||
+					!reflect.DeepEqual(snap.FunctionOwners, full.FunctionOwners) {
+					t.Fatalf("isolated function owners: %+v", visits)
+				}
+			case "param_assigned":
+				if len(snap.CallEdges) != 0 || len(snap.ExternalCalls) != 0 || len(snap.CallsUnresolved) != 0 || len(snap.CallArguments) != 0 || len(snap.Sites) != 0 ||
+					!reflect.DeepEqual(snap.ParameterAssignments, full.ParameterAssignments) {
+					t.Fatalf("isolated parameter assignments: %+v", visits)
+				}
+			case "declaration", "declaration_fn":
+				if visits.declarationInitializers != 0 {
+					t.Fatalf("declaration demand classified initializers: %+v", visits)
+				}
+			case "declaration_initializer_fn":
+				if visits.walkFacts != 0 || visits.declarationInitializers == 0 {
+					t.Fatalf("isolated initializers: %+v", visits)
+				}
 			case "site", "site_owner":
 				if !slices.Equal(snap.Sites, full.Sites) {
 					t.Fatal("site population or ownership differs")
@@ -140,7 +180,11 @@ export function invoke() {
 					}
 				}
 			case "location":
-				if visits.callDeclarations == 0 || !reflect.DeepEqual(snap.Sites, full.Sites) || !reflect.DeepEqual(snap.Declarations, full.Declarations) || !reflect.DeepEqual(snap.Exports, full.Exports) || !reflect.DeepEqual(snap.Types, full.Types) {
+				declarations := slices.Clone(full.Declarations)
+				for index := range declarations {
+					declarations[index].Initializer, declarations[index].InitializerIncomplete = "", ""
+				}
+				if visits.callDeclarations == 0 || !reflect.DeepEqual(snap.Sites, full.Sites) || !reflect.DeepEqual(snap.Declarations, declarations) || !reflect.DeepEqual(snap.Exports, full.Exports) || !reflect.DeepEqual(snap.Types, full.Types) {
 					t.Fatal("location entity populations differ")
 				}
 			}
