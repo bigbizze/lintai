@@ -20,28 +20,7 @@ func Build(t *testing.T, repo, workspace string, patterns ...string) string {
 		t.Fatal(err)
 	}
 	defer os.RemoveAll(stage)
-	sdk := filepath.Join(stage, "node_modules", "@lintai", "sdk")
-	if err := os.MkdirAll(sdk, 0755); err != nil {
-		t.Fatal(err)
-	}
-	// Every SDK entry point, such as index.ts and ts.ts, resolves as a file of the package.
-	sdkSources, err := os.ReadDir(filepath.Join(repo, "packages", "sdk", "src"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, entry := range sdkSources {
-		name := entry.Name()
-		if entry.IsDir() || filepath.Ext(name) != ".ts" || strings.HasSuffix(name, ".test.ts") {
-			continue
-		}
-		source, err := os.ReadFile(filepath.Join(repo, "packages", "sdk", "src", name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(sdk, name), source, 0644); err != nil {
-			t.Fatal(err)
-		}
-	}
+	InstallSDK(t, repo, stage)
 	names := []string{}
 	for _, pattern := range patterns {
 		if !filepath.IsAbs(pattern) {
@@ -112,4 +91,32 @@ func Build(t *testing.T, repo, workspace string, patterns ...string) string {
 		t.Fatal(err)
 	}
 	return workspace
+}
+
+// InstallSDK copies the repository's SDK sources into dir/node_modules/@lintai/sdk,
+// so that a rule entry under dir resolves @lintai/sdk without an installation.
+func InstallSDK(t *testing.T, repo, dir string) {
+	t.Helper()
+	sdk := filepath.Join(dir, "node_modules", "@lintai", "sdk")
+	if err := os.MkdirAll(sdk, 0755); err != nil {
+		t.Fatal(err)
+	}
+	// Every SDK entry point, such as index.ts and ts.ts, resolves as a file of the package.
+	sdkSources, err := os.ReadDir(filepath.Join(repo, "packages", "sdk", "src"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range sdkSources {
+		name := entry.Name()
+		if entry.IsDir() || filepath.Ext(name) != ".ts" || strings.HasSuffix(name, ".test.ts") {
+			continue
+		}
+		source, err := os.ReadFile(filepath.Join(repo, "packages", "sdk", "src", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sdk, name), source, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
 }

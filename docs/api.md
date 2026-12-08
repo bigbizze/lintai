@@ -631,6 +631,7 @@ lintai facts [--workspace-root <dir>] [--config <file>] [--exclude <glob>]... [-
 lintai scope --explain [--json] [--workspace-root <dir>] [--config <file>] [--exclude <glob>]... [--source <file>]... [--files tsconfig|walk] [--source-links <file>]
 lintai lock [--workspace-root <dir>] [--lock-file <path>] [--suppressions-location <path>]
 lintai rules [--workspace-root <dir>] [--rules-lock <path>] [--json]
+lintai test-rules --suite <suite.json> [--workspace-root <dir>]
 lintai serve
 ```
 
@@ -811,6 +812,204 @@ Exit codes:
 | 1 | At least one error-severity violation or unused suppression remains, and no execution failure took priority. |
 | 2 | Invalid arguments, configuration, saved format or suppression policy, including `suppression_policy_mismatch`. |
 | 3 | Integrity or rule execution failure, producer failure or cancellation. Violations from other rules may still be in the output. |
+
+### Rule fixture tests
+
+```sh
+lintai test-rules --suite <suite.json> [--workspace-root <dir>]
+```
+
+`lintai test-rules` runs one real rule on small example workspaces that you declare: a clean example and one or more planted violations. A case passes only when the rule reports exactly the expected findings. Use it to prove that a rule finds a violation in a new file, and that an ill-typed call does not give `indeterminate` instead of the finding that you intended.
+
+The command does not change your source tree, publish a pack, or read or update the rules lock or suppressions. It tests the rule on the declared examples only. It is not an audit of the workspace and does not replace a locked `check` in CI.
+
+- `--suite`: the suite manifest, relative to the invocation directory. It is required.
+- `--workspace-root`: the workspace that contains `lintai.toml` and the rule entry. The default is the invocation directory.
+
+One invocation tests one rule entry. Use a separate suite for each rule. There is no discovery, no snapshot update and no lock flag, and `check` flags are not accepted.
+
+#### Suite manifest
+
+The manifest is one JSON object. The command rejects unknown fields, duplicate keys, keys in a different letter case, `null` values, invalid UTF-8 and data after the object.
+
+| Field | Meaning |
+|---|---|
+| `entry` | The rule entry, exactly as it appears in `[rules].entries`. |
+| `rule_id` | The ID that the entry declares. |
+| `base` | The directory of base fixture files, relative to the manifest. |
+| `cases` | A nonempty array of cases. |
+| `cases[].name` | A nonempty name, unique in the suite. |
+| `cases[].overlay` | Optional. A directory of fixture files that the case adds to the base, relative to the manifest. |
+| `cases[].analyze` | A nonempty list of distinct files that the run must analyze as primary files. |
+| `cases[].expect` | The expected findings: objects with `assertion_id` and `file`. An empty array means no findings. Repeat an object to require that many findings. |
+
+At least one case in the suite must expect a finding, so that a rule that reports nothing cannot pass. Paths in `analyze` and `file` are relative to the case root and use `/`, for example `src/shell/new-adapter.ts`. The `base` and overlay directories must be different directories under the manifest's directory, and one must not contain another. The command resolves the manifest through links to its physical file and uses that file's directory.
+
+`analyze` is a check of the result, not a way to add files. The run uses the production scope from `lintai.toml`. A listed file that the run does not analyze is a failure, also in a clean case. This catches a fixture that the production scope does not select. A selected file can still be outside the rule's own glob; the planted case tests that.
+
+#### Fixture files
+
+A base or overlay directory contains only directories and regular files. Each file name ends in `.fixture`. The command copies the bytes of each file into the case and removes one `.fixture` from its name, so `plants/write/src/shell/new-adapter.ts.fixture` becomes `src/shell/new-adapter.ts`. The live TypeScript checks of your repository do not see the plant, and the case path matches the production globs.
+
+Include everything that the case needs: the sources, `tsconfig.json.fixture`, and local declarations or package stubs that the compiler needs to resolve the calls. The command does not copy application files, install dependencies or link to your `node_modules`. Stubs describe the fixture, not the current interfaces of the application.
+
+A package stub is a `node_modules` directory inside the fixture. A typical `.gitignore` ignores every `node_modules` directory. Add a negation after that line, for example `!rule-tests/**/node_modules/`, and check it with `git check-ignore -v <path>`. Alternatively, add the files with `git add -f`.
+
+Each case starts from the base. The overlay adds files or replaces a base file at the exact same path. It cannot delete a file or put a file where the base has a directory. The command rejects these before it runs any case:
+
+- a link, a special file, or a file name without `.fixture`;
+- a destination name that is empty, `.` or `..`, or that contains `\`;
+- a path that is a file in one place and a directory in another;
+- two spellings of a path that are equal after NFC normalization and Unicode case folding, also across the base and the overlay;
+- a fixture `lintai.toml`, `lintai-suppressions.json`, `lintai-rules.lock.json` or `.lintai` at the case root, compared in the same way;
+- a directory name with `..`, or a directory that is not inside the manifest's directory.
+
+#### How a case runs
+
+1. The command reads the workspace-root `lintai.toml`. The file must exist and `[rules].entries` must list `entry`. It compiles only that entry, once, in memory, against the workspace so that its imports resolve. It writes nothing under `.lintai` and never uses a published pack. The entry must declare `rule_id`, and its severity must not be `off`.
+2. For each case, it writes the base and the overlay into a new private directory in the system temporary directory. `TMPDIR` must not be inside the workspace or the suite directory. The command removes the directory after the case, also after a failure or an interrupt. A process that is killed can leave the directory, but never changes the repository.
+3. It analyzes the case root with the production settings: the options and severity of the tested rule, producers, file modes and `[workspace]` scope. It passes only the tested rule's `[rule."<id>"]` table, so the tables of other rules do not apply. It does not copy or apply suppressions.
+4. It opens a new analysis session for each case and closes it after the case.
+
+`[workspace].sources` and `source_links` must be relative paths without `\` or `..`. Each case must supply the exact sources, the source-links file and each `sourceTsconfig` that it names, also when the rule does not use them. The error names the case and the missing file.
+
+Compiler resolution is not hermetic. TypeScript can read packages in a parent directory of the temporary directory, and a tsconfig can name an explicit path. Use a clean temporary directory in CI, provide local stubs, and set `compilerOptions.types` to `[]` when the fixture needs no ambient packages. Run only fixtures that you trust: the temporary directory is not a sandbox for the compiler.
+
+#### Results
+
+The command compares the `architecture_violation` findings of each case with its `expect` list. It compares `(rule_id, assertion_id, file)` as a multiset over the full result: a duplicate finding counts, warning-severity findings count, and findings in files that the case does not name count. Messages, proof text, lines and fact revisions do not count. When two causes give `indeterminate` at the same file, they are not different unless the rule reports different assertion IDs.
+
+The command prints one line per case in manifest order: `PASS`, `FAIL` or `ERROR` and the case name. For a failure, it prints each file that the run did not analyze and the sorted missing and unexpected findings with their counts. A rule that reports `indeterminate` instead of `forbidden` prints both lines:
+
+```text
+FAIL "new-shell-file"
+  missing 1: arch.github-write-capability/forbidden src/shell/new-adapter.ts
+  unexpected 1: arch.github-write-capability/indeterminate src/shell/new-adapter.ts
+```
+
+A rule execution error, including a failed `expectNonEmpty`, makes the case an `ERROR` and prints the rule ID, phase and message. An error never satisfies an expectation, also in a case with `"expect": []`. Warnings and producer messages go to stderr with the case name. The command does not run `tsc`; a passing case does not prove that the fixture type-checks.
+
+| Code | Meaning |
+|---|---|
+| 0 | Every case passed. |
+| 1 | A case did not analyze a listed file, or has missing or unexpected findings. |
+| 2 | Invalid arguments, manifest, `lintai.toml` or fixture files. The command checks these before it runs a case. |
+| 3 | The entry does not compile, its metadata does not load, an analysis or rule fails, the result contains a diagnostic kind or suppression that a test cannot use, or the run was cancelled. |
+
+After a failed or broken case the command continues with the next case. Code 3 takes precedence over code 1.
+
+#### Example
+
+This rule forbids calls to a `write` member from `src/shell`.
+
+`lintai-rules/github-write-capability.ts`:
+
+```ts
+import { dl, rule } from "@lintai/sdk";
+
+export default rule("arch.github-write-capability")
+	.version(1)
+	.program(dl`
+		Decl shell_call(Site, File).
+		shell_call(Site, File) :- ts.site(Site, File), lintai.glob(File, "src/shell/**"), ts.call_site(Site).
+		Decl forbidden(Site, File).
+		forbidden(Site, File) :- shell_call(Site, File), ts.call_declaration(Site, Declaration),
+			ts.declaration_member(Declaration, _, "write").
+		Decl indeterminate(Site, File, Reason).
+		indeterminate(Site, File, Reason) :- shell_call(Site, File),
+			ts.call_declaration_incomplete(Site, Reason).
+	`)
+	.report("forbidden", "indeterminate")
+	.expectNonEmpty("shell_call")
+	.message((_row, ctx) =>
+		ctx.assertion_id === "forbidden"
+			? "Shell code must not call write on the GitHub capability"
+			: "Cannot determine the declared member of this shell call",
+	);
+```
+
+`lintai.toml`:
+
+```toml
+[rules]
+entries = ["lintai-rules/github-write-capability.ts"]
+```
+
+`rule-tests/github-write/suite.json`:
+
+```json
+{
+	"entry": "lintai-rules/github-write-capability.ts",
+	"rule_id": "arch.github-write-capability",
+	"base": "base",
+	"cases": [
+		{ "name": "read-only", "analyze": ["src/shell/reader.ts"], "expect": [] },
+		{
+			"name": "new-shell-file",
+			"overlay": "plants/write",
+			"analyze": ["src/shell/new-adapter.ts"],
+			"expect": [{ "assertion_id": "forbidden", "file": "src/shell/new-adapter.ts" }]
+		}
+	]
+}
+```
+
+`rule-tests/github-write/base/tsconfig.json.fixture`:
+
+```json
+{
+	"compilerOptions": { "strict": true, "module": "preserve", "moduleResolution": "bundler", "types": [] },
+	"include": ["src"]
+}
+```
+
+`rule-tests/github-write/base/src/github.ts.fixture`:
+
+```ts
+export interface GitHub {
+	read(path: string): string;
+	write(path: string, body: string): void;
+}
+```
+
+`rule-tests/github-write/base/src/shell/reader.ts.fixture`:
+
+```ts
+import type { GitHub } from "../github";
+
+export function show(github: GitHub): string {
+	return github.read("README.md");
+}
+```
+
+`rule-tests/github-write/plants/write/src/shell/new-adapter.ts.fixture`:
+
+```ts
+import type { GitHub } from "../github";
+
+export function publish(github: GitHub): void {
+	github.write("CHANGELOG.md", "release");
+}
+```
+
+Run the suite:
+
+```sh
+pnpm exec lintai test-rules --suite rule-tests/github-write/suite.json
+```
+
+```text
+PASS "read-only"
+PASS "new-shell-file"
+lintai test-rules: 2 cases passed
+```
+
+In CI, run the suite and the normal locked check:
+
+```sh
+pnpm exec lintai test-rules --suite rule-tests/github-write/suite.json
+pnpm exec lintai build-rules && pnpm exec lintai check --rules-lock lintai-rules.lock.json
+```
 
 ## Linter rules
 
