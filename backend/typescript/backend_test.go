@@ -1506,6 +1506,77 @@ export const mapped = [1].map((n) => n);`,
 	}
 }
 
+// Two tsconfig groups that disagree see shared types differently. A type
+// whose observations conflict keeps its kind but has no structure rows, and
+// the collection must still succeed. strictNullChecks makes the function type
+// alias F differ. A global Box that is a circular alias in one group and an
+// interface in the other removes the constraint of one type parameter in one
+// group only.
+func TestConflictedTypesHaveNoStructureRows(t *testing.T) {
+	root := t.TempDir()
+	writeWorkspaceFile(t, root, "shared/f.ts", `export type F = (x: string | null) => string | null;
+export function bounded<T extends Box<T>>(value: T): T { return value; }`)
+	writeWorkspaceFile(t, root, "strict/box.d.ts", `type Box<X> = X;`)
+	writeWorkspaceFile(t, root, "loose/box.d.ts", `interface Box<X> { value: X }`)
+	for _, group := range []string{"strict", "loose"} {
+		writeWorkspaceFile(t, root, group+"/tsconfig.json", fmt.Sprintf(`{"compilerOptions":{"strictNullChecks":%t},"include":["**/*.ts","../shared/**/*.ts"]}`, group == "strict"))
+		writeWorkspaceFile(t, root, group+"/use.ts", fmt.Sprintf(`import { bounded, type F } from "../shared/f";
+export function use_%s(f: F): void {}
+export const bounded_%s = bounded;`, group, group))
+	}
+	writeWorkspaceFile(t, root, "tsconfig.json", `{"files":[],"references":[{"path":"./strict"},{"path":"./loose"}]}`)
+	producer := New(Options{Files: FileScopeTsconfig})
+	description, err := producer.Describe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := make(map[string]facts.Predicate)
+	var all []facts.Predicate
+	for _, relation := range description.BaseRelations {
+		byName[relation.Predicate.Name] = relation.Predicate
+		all = append(all, relation.Predicate)
+	}
+	full, err := inspectEmission(context.Background(), producer, backend.CollectionRequest{WorkspaceRoot: root, Predicates: all})
+	if err != nil {
+		t.Fatalf("full collection: %v", err)
+	}
+	var alias facts.Value
+	for _, row := range full.Relations[byName["ts.type_named"]] {
+		if row[2] == facts.String("F") {
+			alias = row[0]
+		}
+	}
+	// conflicted returns the conflicted types of a kind.
+	conflicted := func(kind string) []facts.Value {
+		var result []facts.Value
+		for _, row := range full.Relations[byName["ts.type_kind"]] {
+			if row[1] == facts.Name(kind) && slices.ContainsFunc(full.Relations[byName["ts.type_incomplete"]], func(incomplete []facts.Value) bool {
+				return incomplete[0] == row[0] && incomplete[1] == facts.Name("conflict")
+			}) {
+				result = append(result, row[0])
+			}
+		}
+		return result
+	}
+	functions, params := conflicted("function"), conflicted("type_param")
+	if alias == (facts.Value{}) || !slices.Contains(functions, alias) || len(params) != 1 {
+		t.Fatalf("fixture did not conflict: alias=%v functions=%v type parameters=%v", alias, functions, params)
+	}
+	for relation, types := range map[string][]facts.Value{"ts.type_sig_returns": functions, "ts.type_param_name": params} {
+		alone, err := inspectEmission(context.Background(), producer, backend.CollectionRequest{WorkspaceRoot: root, Predicates: []facts.Predicate{byName[relation]}})
+		if err != nil {
+			t.Fatalf("collection of %s alone: %v", relation, err)
+		}
+		for _, rows := range [][][]facts.Value{full.Relations[byName[relation]], alone.Relations[byName[relation]]} {
+			for _, row := range rows {
+				if slices.Contains(types, row[0]) {
+					t.Fatalf("conflicted type has a %s row: %v", relation, row)
+				}
+			}
+		}
+	}
+}
+
 func TestGenerationValidatesUnchangedSymlinkMembership(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
