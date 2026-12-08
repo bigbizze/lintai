@@ -66,7 +66,7 @@ func (e *extractor) bindArgument(site string, argument *ast.Node) {
 	switch {
 	case ast.IsParameterDeclaration(declaration) && ast.IsIdentifier(declaration.Name()):
 		if function, position, ok := e.parameterOf(declaration); ok {
-			e.parameterReferences = append(e.parameterReferences, ParameterReference{Site: site, Function: function, Position: position})
+			e.parameterReferences = append(e.parameterReferences, ParameterReference{Site: site, Function: function.SemanticKey, Position: position})
 		} else {
 			unsupported("unsupported")
 		}
@@ -92,15 +92,16 @@ func isVariableBinding(node *ast.Node) bool {
 }
 
 // parameterOf returns the collected function of a parameter and its position
-// without a leading this parameter, as signature_param numbers it.
-func (e *extractor) parameterOf(parameter *ast.Node) (string, int, bool) {
+// without a leading this parameter, as signature_param numbers it. A this
+// parameter has no position.
+func (e *extractor) parameterOf(parameter *ast.Node) (*functionDescriptor, int, bool) {
 	function := parameter.Parent
-	if function == nil || function.Body() == nil {
-		return "", 0, false
+	if function == nil {
+		return nil, 0, false
 	}
 	record := e.functionNodes[function]
-	if record == nil {
-		return "", 0, false
+	if record == nil || record.node != function {
+		return nil, 0, false
 	}
 	position := 0
 	for _, candidate := range function.Parameters() {
@@ -108,11 +109,11 @@ func (e *extractor) parameterOf(parameter *ast.Node) (string, int, bool) {
 			continue
 		}
 		if candidate == parameter {
-			return record.SemanticKey, position, true
+			return record, position, true
 		}
 		position++
 	}
-	return "", 0, false
+	return nil, 0, false
 }
 
 // collectParameterAssignment records a write to a parameter binding: an
@@ -152,11 +153,7 @@ func (e *extractor) collectParameterAssignment(node *ast.Node) {
 			return nil
 		}
 	} else {
-		target := node
-		for target.Parent != nil && ast.IsOuterExpression(target.Parent, ast.OEKAll) && target.Parent.Expression() == target {
-			target = target.Parent
-		}
-		if !ast.IsAssignmentTarget(target) {
+		if !isAssignedName(node) {
 			return
 		}
 		if ast.IsShorthandPropertyAssignment(parent) && parent.Name() == node {
@@ -177,7 +174,7 @@ func (e *extractor) collectParameterAssignment(node *ast.Node) {
 		return
 	}
 	if function, position, ok := e.parameterOf(declaration); ok {
-		e.parameterAssignments = append(e.parameterAssignments, ParameterAssignment{Function: function, Position: position})
+		e.parameterAssignments = append(e.parameterAssignments, ParameterAssignment{Function: function.SemanticKey, Position: position})
 	}
 }
 

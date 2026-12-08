@@ -100,22 +100,13 @@ func (e *extractor) boundParameter(identifier *ast.Node, owner *functionState) (
 		return nil, 0, false
 	}
 	fn := parameter.Parent
-	record := e.functionNodes[fn]
-	if record == nil || record.node != fn || !sharesInvocation(owner, fn) {
+	record, index, ok := e.parameterOf(parameter)
+	if !ok || !sharesInvocation(owner, fn) {
 		return nil, 0, false
 	}
 	declaration := parameter.AsParameterDeclaration()
-	if !ast.IsIdentifier(parameter.Name()) || declaration.Initializer != nil || declaration.DotDotDotToken != nil || ast.IsThisParameter(parameter) {
+	if !ast.IsIdentifier(parameter.Name()) || declaration.Initializer != nil || declaration.DotDotDotToken != nil {
 		return nil, 0, false
-	}
-	index := 0
-	for _, candidate := range fn.Parameters() {
-		if candidate == parameter {
-			break
-		}
-		if !ast.IsThisParameter(candidate) {
-			index++
-		}
 	}
 	scan := e.scanParameters(fn)
 	if scan.dynamic || scan.assigned[symbol] {
