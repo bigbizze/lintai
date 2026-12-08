@@ -631,7 +631,9 @@ func (b *projection) typeFacts(item lintaiapi.TypeFact) error {
 		if err := b.marks(id, item.SigMarks, b.relations["type_sig_param_optional"], b.relations["type_sig_param_rest"]); err != nil {
 			return err
 		}
-		b.output.Add(b.relations["type_sig_returns"], id, str(item.SigReturns))
+		if item.SigReturns != "" {
+			b.output.Add(b.relations["type_sig_returns"], id, str(item.SigReturns))
+		}
 	}
 	for _, reason := range item.Incomplete {
 		value, err := name(reason)
