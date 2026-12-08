@@ -3,7 +3,6 @@ package lintaiapi
 import (
 	"cmp"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/bigbizze/lintai/internal/tsgo/internal/ast"
@@ -49,30 +48,9 @@ type ArgumentNone struct {
 
 // parameterScan is the result of one walk of a function subtree.
 type parameterScan struct {
-	dynamic  bool
+	dynamic bool
+	// assigned holds parameters that are written or redeclared.
 	assigned map[*ast.Symbol]bool
-}
-
-// enclosingFunction returns the collected function whose execution context
-// walkFacts assigns to node. It returns nil at module scope and for an
-// uncollected or unsupported context.
-func (e *extractor) enclosingFunction(node *ast.Node) *functionDescriptor {
-	child := node
-	for parent := child.Parent; parent != nil; child, parent = parent, parent.Parent {
-		switch {
-		case ast.IsFunctionLike(parent) && (child == parent.Body() || ast.IsParameterDeclaration(child)):
-			if record := e.functionNodes[parent]; record != nil && record.node == parent {
-				return record
-			}
-			return nil
-		case ast.IsParameterDeclaration(parent) && ast.IsDecorator(child) && parent.Parent != nil:
-			// A parameter decorator runs where the declaring function is created.
-			child, parent = parent, parent.Parent
-		case ast.IsPropertyDeclaration(parent) && !ast.IsStatic(parent) && child == parent.Initializer():
-			return e.instanceInitializerOwner(parent).record
-		}
-	}
-	return nil
 }
 
 // freshInlineCallback reports a function literal that is invoked or passed
@@ -95,12 +73,12 @@ func freshInlineCallback(node *ast.Node) bool {
 
 // sharesInvocation reports that owner is fn, or runs in the same invocation
 // of fn through fresh inline callbacks only.
-func (e *extractor) sharesInvocation(owner *functionDescriptor, fn *ast.Node) bool {
-	for current := owner; current != nil; current = e.enclosingFunction(current.node) {
-		if current.node == fn {
+func sharesInvocation(owner *functionState, fn *ast.Node) bool {
+	for current := owner; current != nil && current.record != nil; current = current.decoratorOwner {
+		if current.record.node == fn {
 			return true
 		}
-		if !freshInlineCallback(current.node) {
+		if !freshInlineCallback(current.record.node) {
 			return false
 		}
 	}
@@ -109,7 +87,7 @@ func (e *extractor) sharesInvocation(owner *functionDescriptor, fn *ast.Node) bo
 
 // boundParameter returns the collected function and runtime index of the
 // eligible parameter that identifier names, when owner shares its invocation.
-func (e *extractor) boundParameter(identifier *ast.Node, owner *functionDescriptor) (*functionDescriptor, int, bool) {
+func (e *extractor) boundParameter(identifier *ast.Node, owner *functionState) (*functionDescriptor, int, bool) {
 	if owner == nil || identifier == nil || !ast.IsIdentifier(identifier) {
 		return nil, 0, false
 	}
@@ -123,7 +101,7 @@ func (e *extractor) boundParameter(identifier *ast.Node, owner *functionDescript
 	}
 	fn := parameter.Parent
 	record := e.functionNodes[fn]
-	if record == nil || record.node != fn || !e.sharesInvocation(owner, fn) {
+	if record == nil || record.node != fn || !sharesInvocation(owner, fn) {
 		return nil, 0, false
 	}
 	declaration := parameter.AsParameterDeclaration()
@@ -164,6 +142,40 @@ func (e *extractor) scanParameters(fn *ast.Node) *parameterScan {
 	for _, parameter := range fn.Parameters() {
 		if name := parameter.Name(); name != nil && ast.IsIdentifier(name) {
 			names[name.Text()] = true
+		}
+	}
+	// A duplicate parameter name or a function declaration hoisted in the
+	// body leaves one symbol for several bindings, so the binder does not
+	// show the redeclaration.
+	bindings := make(map[string]int)
+	var bind func(name *ast.Node)
+	bind = func(name *ast.Node) {
+		switch {
+		case name == nil:
+		case ast.IsIdentifier(name):
+			bindings[name.Text()]++
+		case ast.IsBindingPattern(name):
+			for _, element := range name.Elements() {
+				bind(element.Name())
+			}
+		}
+	}
+	for _, parameter := range fn.Parameters() {
+		bind(parameter.Name())
+	}
+	if body := fn.Body(); body != nil && ast.IsBlock(body) {
+		for _, statement := range body.Statements() {
+			if !ast.IsFunctionDeclaration(statement) {
+				continue
+			}
+			if name := statement.Name(); name != nil && ast.IsIdentifier(name) && names[name.Text()] {
+				bindings[name.Text()]++
+			}
+		}
+	}
+	for _, parameter := range fn.Parameters() {
+		if name := parameter.Name(); name != nil && ast.IsIdentifier(name) && bindings[name.Text()] > 1 && parameter.Symbol() != nil {
+			scan.assigned[parameter.Symbol()] = true
 		}
 	}
 	var visit func(node *ast.Node) bool
@@ -211,13 +223,13 @@ func (e *extractor) recordParameterCall(source callSource, node *ast.Node, site 
 		return
 	}
 	callee := ast.SkipOuterExpressions(node.Expression(), ast.OEKAll)
-	if fn, index, ok := e.boundParameter(callee, source.fn); ok {
+	if fn, index, ok := e.boundParameter(callee, source.owner); ok {
 		e.parameterCalls = append(e.parameterCalls, ParameterUse{Site: site, Function: fn.SemanticKey, Index: index})
 	}
 }
 
 func (e *extractor) recordParameterEscape(source callSource, value *ast.Node, site string) {
-	if fn, index, ok := e.boundParameter(value, source.fn); ok {
+	if fn, index, ok := e.boundParameter(value, source.owner); ok {
 		e.parameterEscapes = append(e.parameterEscapes, ParameterUse{Site: site, Function: fn.SemanticKey, Index: index})
 	}
 }
@@ -261,7 +273,7 @@ func (e *extractor) recordArgumentBindings(source callSource, node *ast.Node, si
 				e.argumentNone = append(e.argumentNone, ArgumentNone{Site: site, Index: position})
 				continue
 			}
-			if fn, parameterIndex, ok := e.boundParameter(value, source.fn); ok {
+			if fn, parameterIndex, ok := e.boundParameter(value, source.owner); ok {
 				e.argumentParameters = append(e.argumentParameters, ArgumentParameter{Site: site, Index: position, Function: fn.SemanticKey, ParamIndex: parameterIndex})
 				continue
 			}
@@ -357,23 +369,12 @@ func keepCallbackBindings(snap *Snapshot, hasFunction func(string) bool) {
 }
 
 func mergeCallbackBindings(into, partial *Snapshot) {
-	into.FunctionEnclosures = mergeByEntityID(into.FunctionEnclosures, partial.FunctionEnclosures, func(item FunctionEnclosure) string {
-		return item.Outer + "\x00" + item.Inner
-	})
-	use := func(item ParameterUse) string {
-		return item.Site + "\x00" + item.Function + "\x00" + strconv.Itoa(item.Index)
-	}
-	into.ParameterCalls = mergeByEntityID(into.ParameterCalls, partial.ParameterCalls, use)
-	into.ParameterEscapes = mergeByEntityID(into.ParameterEscapes, partial.ParameterEscapes, use)
-	into.ArgumentFunctions = mergeByEntityID(into.ArgumentFunctions, partial.ArgumentFunctions, func(item ArgumentFunction) string {
-		return item.Site + "\x00" + strconv.Itoa(item.Index) + "\x00" + item.Ref + "\x00" + item.Target
-	})
-	into.ArgumentParameters = mergeByEntityID(into.ArgumentParameters, partial.ArgumentParameters, func(item ArgumentParameter) string {
-		return item.Site + "\x00" + strconv.Itoa(item.Index) + "\x00" + item.Function + "\x00" + strconv.Itoa(item.ParamIndex)
-	})
-	into.ArgumentNone = mergeByEntityID(into.ArgumentNone, partial.ArgumentNone, func(item ArgumentNone) string {
-		return item.Site + "\x00" + strconv.Itoa(item.Index)
-	})
+	into.FunctionEnclosures = append(into.FunctionEnclosures, partial.FunctionEnclosures...)
+	into.ParameterCalls = append(into.ParameterCalls, partial.ParameterCalls...)
+	into.ParameterEscapes = append(into.ParameterEscapes, partial.ParameterEscapes...)
+	into.ArgumentFunctions = append(into.ArgumentFunctions, partial.ArgumentFunctions...)
+	into.ArgumentParameters = append(into.ArgumentParameters, partial.ArgumentParameters...)
+	into.ArgumentNone = append(into.ArgumentNone, partial.ArgumentNone...)
 }
 
 func sortCallbackBindings(snap *Snapshot) {

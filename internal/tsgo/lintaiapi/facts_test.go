@@ -850,6 +850,17 @@ export function evaluated(f: () => number) { eval(""); return f(); }
 			"unresolved src/a.ts:8 rest",
 			"unresolved src/a.ts:9 args",
 		}},
+		{"hoisted redeclaration", map[string]string{"src/a.ts": apply + `export function hoisted(f: () => number) { apply(f); return f(); function f() { return 2; } }
+`}, []string{
+			"encloses hoisted > hoisted.f",
+			"param_call src/a.ts:1 apply apply#0",
+			"unresolved src/a.ts:1 apply",
+			"unresolved src/a.ts:3 hoisted",
+		}},
+		{"duplicate parameters", map[string]string{
+			"tsconfig.json": `{"compilerOptions":{"target":"es2022","module":"preserve","moduleResolution":"bundler","strict":true,"allowJs":true,"noEmit":true},"include":["src/**/*"]}`,
+			"src/sloppy.js": `function dup(f, f) { f(); }
+`}, []string{"unresolved src/sloppy.js:1 dup"}},
 		{"this parameter", map[string]string{"src/a.ts": `interface X { n: number }
 export function g(this: X, f: () => void) { f(); }
 `}, []string{"param_call src/a.ts:2 g g#0", "unresolved src/a.ts:2 g"}},

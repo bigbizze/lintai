@@ -614,7 +614,7 @@ type callSource struct {
 	path   string
 	module bool
 	reason string
-	fn     *functionDescriptor
+	owner  *functionState
 }
 
 // extractTiming records where extraction spends its time. BuildSnapshot
@@ -1099,7 +1099,7 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 		for _, file := range group.PrimaryFiles {
 			if sourceFile := ex.filesByPath[file]; sourceFile != nil {
 				ex.operations.extraction.withFile(file, func() {
-					ex.walkFunctions(sourceFile.AsNode(), observationOrigin{rootFile: file, context: ex.owner})
+					ex.walkFunctions(sourceFile.AsNode(), nil, observationOrigin{rootFile: file, context: ex.owner})
 				})
 			}
 		}
@@ -1605,18 +1605,27 @@ func mergeByEntityID[T any](existing []T, incoming []T, entityID func(T) string)
 	return existing
 }
 
-func (e *extractor) walkFunctions(node *ast.Node, origin observationOrigin) {
+// walkFunctions tracks execution-context owners only for enclosure rows.
+func (e *extractor) walkFunctions(node *ast.Node, currentFunction *functionState, origin observationOrigin) {
 	if node == nil {
 		return
 	}
 	if !e.validateOrigin(origin, "function traversal", node) {
 		return
 	}
+	var functionOwner *functionState
 	if ast.IsFunctionLike(node) {
-		e.collectFunction(node, origin)
+		e.collectFunction(node, currentFunction, origin)
+		if e.operations.enclosures {
+			functionOwner = &functionState{record: e.functionNodes[node], decoratorOwner: currentFunction}
+		}
 	}
 	node.ForEachChild(func(child *ast.Node) bool {
-		e.walkFunctions(child, origin)
+		owner := currentFunction
+		if e.operations.enclosures {
+			owner = e.childFunctionOwner(node, child, currentFunction, functionOwner)
+		}
+		e.walkFunctions(child, owner, origin)
 		return false
 	})
 }
@@ -1729,17 +1738,23 @@ func (e *extractor) walkFacts(node *ast.Node, currentFunction *functionState, or
 		}
 	}
 	node.ForEachChild(func(child *ast.Node) bool {
-		owner := currentFunction
-		if functionOwner != nil && (child == node.Body() || ast.IsParameterDeclaration(child)) {
-			owner = functionOwner
-		} else if ast.IsParameterDeclaration(node) && ast.IsDecorator(child) && currentFunction != nil {
-			owner = currentFunction.decoratorOwner
-		} else if ast.IsPropertyDeclaration(node) && !ast.IsStatic(node) && child == node.Initializer() {
-			owner = e.instanceInitializerOwner(node)
-		}
-		e.walkFacts(child, owner, origin)
+		e.walkFacts(child, e.childFunctionOwner(node, child, currentFunction, functionOwner), origin)
 		return false
 	})
+}
+
+// childFunctionOwner returns the execution-context owner of child of node.
+// functionOwner is the owner that node creates when node is function-like.
+func (e *extractor) childFunctionOwner(node, child *ast.Node, currentFunction, functionOwner *functionState) *functionState {
+	switch {
+	case functionOwner != nil && (child == node.Body() || ast.IsParameterDeclaration(child)):
+		return functionOwner
+	case ast.IsParameterDeclaration(node) && ast.IsDecorator(child) && currentFunction != nil:
+		return currentFunction.decoratorOwner
+	case ast.IsPropertyDeclaration(node) && !ast.IsStatic(node) && child == node.Initializer():
+		return e.instanceInitializerOwner(node)
+	}
+	return currentFunction
 }
 
 func (e *extractor) instanceInitializerOwner(node *ast.Node) *functionState {
@@ -1863,7 +1878,7 @@ func functionSyntax(node *ast.Node, file *ast.SourceFile) (meta, binding *functi
 	return meta, binding, omitted, containerName, displayName
 }
 
-func (e *extractor) collectFunction(node *ast.Node, origin observationOrigin) *functionDescriptor {
+func (e *extractor) collectFunction(node *ast.Node, currentFunction *functionState, origin observationOrigin) *functionDescriptor {
 	if !e.validateOrigin(origin, "function", node) {
 		return nil
 	}
@@ -1908,10 +1923,8 @@ func (e *extractor) collectFunction(node *ast.Node, origin observationOrigin) *f
 	e.trackNull(semanticKey, "function", node)
 	e.trackNamed(semanticKey, "function", node)
 	e.functions = append(e.functions, record)
-	if e.operations.enclosures && stored.node == node {
-		if outer := e.enclosingFunction(node); outer != nil {
-			e.functionEnclosures = append(e.functionEnclosures, FunctionEnclosure{Outer: outer.SemanticKey, Inner: semanticKey})
-		}
+	if e.operations.enclosures && stored.node == node && currentFunction != nil && currentFunction.record != nil {
+		e.functionEnclosures = append(e.functionEnclosures, FunctionEnclosure{Outer: currentFunction.record.SemanticKey, Inner: semanticKey})
 	}
 	return stored
 }
@@ -2114,7 +2127,7 @@ func (e *extractor) callSourceFor(node *ast.Node, currentFunction *functionState
 			return callSource{path: path, reason: reason}
 		}
 		record := currentFunction.record
-		return callSource{key: record.SemanticKey, name: record.Name, path: record.FilePath, fn: record}
+		return callSource{key: record.SemanticKey, name: record.Name, path: record.FilePath, owner: currentFunction}
 	}
 	relative := e.relativePath(normalizeSlash(ast.GetSourceFileOfNode(node).FileName().AsString()))
 	return callSource{key: relative, name: relative, path: relative, module: true}
