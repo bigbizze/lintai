@@ -343,6 +343,24 @@ type TypeRef struct {
 	Range       SourceLocation
 }
 
+// TypeAssertion is one assertion expression in a primary file.
+type TypeAssertion struct {
+	EntityID    string
+	SemanticKey string
+	FilePath    string
+	Form        string
+	Const       bool
+	// Target and Source are type IDs, or "" when the type is not known.
+	Target     string
+	Source     string
+	Incomplete []TypeAssertionUncertainty
+	// Operand is the site ID of the assertion that is the operand, or "".
+	Operand string
+	Range   SourceLocation
+}
+
+type TypeAssertionUncertainty struct{ Part, Reason string }
+
 type Snapshot struct {
 	// SourceDigests identifies the decoded compiler text from which locations were computed.
 	SourceDigests map[string]string
@@ -366,15 +384,22 @@ type Snapshot struct {
 	SuspensionSites           []SuspensionSite
 	Accesses                  []Access
 	TypeRefs                  []TypeRef
+	TypeAssertions            []TypeAssertion
 	AmbientUses               []AmbientUse
 	GlobalRefs                []GlobalRef
 	FunctionEscapes           []FunctionEscape
+	FunctionEnclosures        []FunctionEnclosure
+	ParameterCalls            []ParameterUse
+	ParameterEscapes          []ParameterUse
+	ArgumentFunctions         []ArgumentFunction
+	ArgumentParameters        []ArgumentParameter
+	ArgumentNone              []ArgumentNone
 	// Raw per-program evidence, compared before public facts are flattened.
 	callDeclarationObservations []callDeclarationObservation
 	Directives                  []ModuleDirective
 	ParseErrors                 []ParseError
-	// Types are the type entities that function parameter and return types
-	// refer to, sorted by ID.
+	// Types are the type entities that function signatures, exported
+	// declaration types and type assertions refer to, sorted by ID.
 	Types                       []TypeFact
 	Declarations                []DeclarationFact
 	Exports                     []ExportFact
@@ -461,9 +486,19 @@ type extractor struct {
 	opaque                      []ImportOpaque
 	refs                        []FnRef
 	functionEscapes             []FunctionEscape
+	functionEnclosures          []FunctionEnclosure
+	parameterCalls              []ParameterUse
+	parameterEscapes            []ParameterUse
+	argumentFunctions           []ArgumentFunction
+	argumentCandidates          []ArgumentFunction
+	argumentParameters          []ArgumentParameter
+	argumentNone                []ArgumentNone
+	parameterScans              map[*ast.Node]*parameterScan
 	suspensionSites             []SuspensionSite
 	accesses                    []Access
 	typeRefs                    []TypeRef
+	typeAssertions              []TypeAssertion
+	typeAssertionKeys           map[string]struct{}
 	ambientUses                 []AmbientUse
 	globalRefs                  []GlobalRef
 	ambient                     *ambientIndex
@@ -510,18 +545,25 @@ type semanticOperations struct {
 	declarationTypes bool
 	typeStructure    bool
 	sourceRecovery   bool
+	assertions       bool
+	assertionTypes   bool
 	trackingCache    map[string]TrackingSupport
 	trackingPrevious map[string]TrackingSupport
 	moduleFiles      map[string]bool
 	plan             *ordinaryPlan
 	owner            *ordinaryProgram
 	visits           *semanticOperationVisits
+
+	// Callback binding families: enclosure rows, parameter calls and
+	// transfers, absent and forwarded arguments, and function arguments.
+	enclosures, parameterUses, argumentBindings, argumentFunctions bool
 }
 
 // Optional, per-extraction instrumentation used to verify that expensive
 // traversal entry points are actually skipped for a given demand.
 type semanticOperationVisits struct {
-	walkFacts, matchFnRef, semanticExports, callDeclarations int
+	walkFacts, matchFnRef, semanticExports, callDeclarations, assertionTypes int
+	parameterScans, argumentBindings                                         int
 }
 
 // snapshotExtraction belongs to one BuildSnapshot call, so concurrent
@@ -584,6 +626,8 @@ type functionDescriptor struct {
 	SemanticKey string
 	Name        string
 	FilePath    string
+	// node is the function-like implementation, not a lookup alias.
+	node *ast.Node
 }
 
 // callSource is the caller of a call: a collected function, or module scope.
@@ -593,6 +637,7 @@ type callSource struct {
 	path   string
 	module bool
 	reason string
+	owner  *functionState
 }
 
 // extractTiming records where extraction spends its time. BuildSnapshot
@@ -856,6 +901,7 @@ func keepModuleFiles(snap *Snapshot) {
 			snap.Declarations[index].Function = ""
 		}
 	}
+	keepCallbackBindings(snap, hasFunction)
 }
 
 // Retain ordinary declarations independently from correspondence endpoints.
@@ -1076,7 +1122,7 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 		for _, file := range group.PrimaryFiles {
 			if sourceFile := ex.filesByPath[file]; sourceFile != nil {
 				ex.operations.extraction.withFile(file, func() {
-					ex.walkFunctions(sourceFile.AsNode(), observationOrigin{rootFile: file, context: ex.owner})
+					ex.walkFunctions(sourceFile.AsNode(), nil, observationOrigin{rootFile: file, context: ex.owner})
 				})
 			}
 		}
@@ -1094,7 +1140,11 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 				if ex.operations.ambient {
 					ex.beginAmbientFile(sourceFile)
 				}
+				refs := len(ex.refs)
 				ex.walkFacts(sourceFile.AsNode(), nil, observationOrigin{rootFile: file, context: ex.owner})
+				if ex.operations.argumentFunctions {
+					ex.keepArgumentFunctions(ex.refs[refs:])
+				}
 			})
 		}
 		ex.operations.functionRefs = functionRefs
@@ -1138,9 +1188,16 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 		ImportsOpaque:               ex.opaque,
 		FnRefs:                      ex.refs,
 		FunctionEscapes:             ex.functionEscapes,
+		FunctionEnclosures:          ex.functionEnclosures,
+		ParameterCalls:              ex.parameterCalls,
+		ParameterEscapes:            ex.parameterEscapes,
+		ArgumentFunctions:           ex.argumentFunctions,
+		ArgumentParameters:          ex.argumentParameters,
+		ArgumentNone:                ex.argumentNone,
 		SuspensionSites:             ex.suspensionSites,
 		Accesses:                    ex.accesses,
 		TypeRefs:                    ex.typeRefs,
+		TypeAssertions:              ex.typeAssertions,
 		AmbientUses:                 ex.ambientUses,
 		GlobalRefs:                  ex.globalRefs,
 		Directives:                  directives,
@@ -1470,9 +1527,11 @@ func mergeSnapshot(into *Snapshot, contribution *validatedContribution) error {
 	into.FunctionEscapes = mergeByEntityID(into.FunctionEscapes, partial.FunctionEscapes, func(item FunctionEscape) string {
 		return fmt.Sprintf("%s\x00%s\x00%t", item.Site, item.Target, item.Unknown)
 	})
+	mergeCallbackBindings(into, partial)
 	into.SuspensionSites = mergeByEntityID(into.SuspensionSites, partial.SuspensionSites, func(item SuspensionSite) string { return item.EntityID })
 	into.Accesses = mergeByEntityID(into.Accesses, partial.Accesses, func(item Access) string { return item.EntityID })
 	into.TypeRefs = mergeByEntityID(into.TypeRefs, partial.TypeRefs, func(item TypeRef) string { return item.EntityID })
+	into.TypeAssertions = mergeByEntityID(into.TypeAssertions, partial.TypeAssertions, func(item TypeAssertion) string { return item.EntityID })
 	into.AmbientUses = mergeByEntityID(into.AmbientUses, partial.AmbientUses, func(item AmbientUse) string {
 		return item.EntityID + "\x00" + item.Source + "\x00" + item.Capability + "\x00" + item.Key
 	})
@@ -1514,6 +1573,7 @@ func sortSnapshot(snapshot *Snapshot) {
 	slices.SortFunc(snapshot.SuspensionSites, func(a, b SuspensionSite) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
 	slices.SortFunc(snapshot.Accesses, func(a, b Access) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
 	slices.SortFunc(snapshot.TypeRefs, func(a, b TypeRef) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
+	slices.SortFunc(snapshot.TypeAssertions, func(a, b TypeAssertion) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
 	slices.SortFunc(snapshot.AmbientUses, func(a, b AmbientUse) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
 	slices.SortFunc(snapshot.GlobalRefs, func(a, b GlobalRef) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
 	slices.SortFunc(snapshot.Directives, func(a, b ModuleDirective) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
@@ -1524,6 +1584,7 @@ func sortSnapshot(snapshot *Snapshot) {
 	slices.SortFunc(snapshot.ModuleExportsIncomplete, func(a, b ModuleExportsIncompleteFact) int {
 		return strings.Compare(a.File+"\x00"+a.Reason, b.File+"\x00"+b.Reason)
 	})
+	sortCallbackBindings(snapshot)
 }
 
 func sortedAmbientOrigins(origins []AmbientImportOrigin) []AmbientImportOrigin {
@@ -1570,18 +1631,27 @@ func mergeByEntityID[T any](existing []T, incoming []T, entityID func(T) string)
 	return existing
 }
 
-func (e *extractor) walkFunctions(node *ast.Node, origin observationOrigin) {
+// walkFunctions tracks execution-context owners only for enclosure rows.
+func (e *extractor) walkFunctions(node *ast.Node, currentFunction *functionState, origin observationOrigin) {
 	if node == nil {
 		return
 	}
 	if !e.validateOrigin(origin, "function traversal", node) {
 		return
 	}
+	var functionOwner *functionState
 	if ast.IsFunctionLike(node) {
-		e.collectFunction(node, origin)
+		e.collectFunction(node, currentFunction, origin)
+		if e.operations.enclosures {
+			functionOwner = &functionState{record: e.functionNodes[node], decoratorOwner: currentFunction}
+		}
 	}
 	node.ForEachChild(func(child *ast.Node) bool {
-		e.walkFunctions(child, origin)
+		owner := currentFunction
+		if e.operations.enclosures {
+			owner = e.childFunctionOwner(node, child, currentFunction, functionOwner)
+		}
+		e.walkFunctions(child, owner, origin)
 		return false
 	})
 }
@@ -1594,7 +1664,7 @@ func (e *extractor) indexFunctions(node *ast.Node) {
 		file := ast.GetSourceFileOfNode(node)
 		if file != nil && e.operations.moduleFiles[normalizeSlash(file.FileName().AsString())] {
 			meta, _, _, _, displayName := functionSyntax(node, file)
-			descriptor := &functionDescriptor{SemanticKey: e.sourceNodeID("fn", "function-v1", node), Name: displayName, FilePath: e.relativePath(file.FileName().AsString())}
+			descriptor := &functionDescriptor{SemanticKey: e.sourceNodeID("fn", "function-v1", node), Name: displayName, FilePath: e.relativePath(file.FileName().AsString()), node: node}
 			for _, lookupNode := range meta.lookupNodes {
 				if lookupNode == nil {
 					continue
@@ -1670,6 +1740,9 @@ func (e *extractor) walkFacts(node *ast.Node, currentFunction *functionState, or
 	case e.operations.calls && (ast.IsCallExpression(node) || ast.IsNewExpression(node) || ast.IsTaggedTemplateExpression(node)) && !ast.IsImportCall(node) && !ast.IsRequireCall(node, false):
 		e.collectCall(e.callSourceFor(node, currentFunction), node, origin)
 	}
+	if e.operations.assertions && isTypeAssertionNode(node) {
+		e.collectTypeAssertion(node, currentFunction, origin)
+	}
 	if e.ambientFile != nil {
 		switch node.Kind {
 		case ast.KindIdentifier:
@@ -1694,17 +1767,23 @@ func (e *extractor) walkFacts(node *ast.Node, currentFunction *functionState, or
 		}
 	}
 	node.ForEachChild(func(child *ast.Node) bool {
-		owner := currentFunction
-		if functionOwner != nil && (child == node.Body() || ast.IsParameterDeclaration(child)) {
-			owner = functionOwner
-		} else if ast.IsParameterDeclaration(node) && ast.IsDecorator(child) && currentFunction != nil {
-			owner = currentFunction.decoratorOwner
-		} else if ast.IsPropertyDeclaration(node) && !ast.IsStatic(node) && child == node.Initializer() {
-			owner = e.instanceInitializerOwner(node)
-		}
-		e.walkFacts(child, owner, origin)
+		e.walkFacts(child, e.childFunctionOwner(node, child, currentFunction, functionOwner), origin)
 		return false
 	})
+}
+
+// childFunctionOwner returns the execution-context owner of child of node.
+// functionOwner is the owner that node creates when node is function-like.
+func (e *extractor) childFunctionOwner(node, child *ast.Node, currentFunction, functionOwner *functionState) *functionState {
+	switch {
+	case functionOwner != nil && (child == node.Body() || ast.IsParameterDeclaration(child)):
+		return functionOwner
+	case ast.IsParameterDeclaration(node) && ast.IsDecorator(child) && currentFunction != nil:
+		return currentFunction.decoratorOwner
+	case ast.IsPropertyDeclaration(node) && !ast.IsStatic(node) && child == node.Initializer():
+		return e.instanceInitializerOwner(node)
+	}
+	return currentFunction
 }
 
 func (e *extractor) instanceInitializerOwner(node *ast.Node) *functionState {
@@ -1828,7 +1907,7 @@ func functionSyntax(node *ast.Node, file *ast.SourceFile) (meta, binding *functi
 	return meta, binding, omitted, containerName, displayName
 }
 
-func (e *extractor) collectFunction(node *ast.Node, origin observationOrigin) *functionDescriptor {
+func (e *extractor) collectFunction(node *ast.Node, currentFunction *functionState, origin observationOrigin) *functionDescriptor {
 	if !e.validateOrigin(origin, "function", node) {
 		return nil
 	}
@@ -1873,6 +1952,9 @@ func (e *extractor) collectFunction(node *ast.Node, origin observationOrigin) *f
 	e.trackNull(semanticKey, "function", node)
 	e.trackNamed(semanticKey, "function", node)
 	e.functions = append(e.functions, record)
+	if e.operations.enclosures && stored.node == node && currentFunction != nil && currentFunction.record != nil {
+		e.functionEnclosures = append(e.functionEnclosures, FunctionEnclosure{Outer: currentFunction.record.SemanticKey, Inner: semanticKey})
+	}
 	return stored
 }
 
@@ -2074,7 +2156,7 @@ func (e *extractor) callSourceFor(node *ast.Node, currentFunction *functionState
 			return callSource{path: path, reason: reason}
 		}
 		record := currentFunction.record
-		return callSource{key: record.SemanticKey, name: record.Name, path: record.FilePath}
+		return callSource{key: record.SemanticKey, name: record.Name, path: record.FilePath, owner: currentFunction}
 	}
 	relative := e.relativePath(normalizeSlash(ast.GetSourceFileOfNode(node).FileName().AsString()))
 	return callSource{key: relative, name: relative, path: relative, module: true}
@@ -2175,6 +2257,9 @@ func (e *extractor) recordRuntimeCall(source callSource, node *ast.Node) string 
 		ToPath:          target.FilePath,
 		Range:           location,
 	})
+	if e.operations.argumentBindings || e.operations.argumentFunctions {
+		e.recordArgumentBindings(source, node, semanticKey, target)
+	}
 	return semanticKey
 }
 
@@ -2235,6 +2320,9 @@ func (e *extractor) collectEscapingCallbacks(source callSource, file *ast.Source
 			evidence.Target = target.SemanticKey
 		}
 		e.functionEscapes = append(e.functionEscapes, evidence)
+		if evidence.Unknown && e.operations.parameterUses {
+			e.recordParameterEscape(source, value, site)
+		}
 	}
 }
 
@@ -2294,6 +2382,9 @@ func (e *extractor) recordUnresolvedCall(source callSource, node *ast.Node) stri
 		EntityID: semanticKey, SemanticKey: semanticKey, FromSemanticKey: source.key,
 		FromModule: source.module, FromPath: source.path, Range: e.nodeLocation(file, node),
 	})
+	if e.operations.parameterUses {
+		e.recordParameterCall(source, node, semanticKey)
+	}
 	e.collectEscapingCallbacks(source, file, node)
 	return semanticKey
 }

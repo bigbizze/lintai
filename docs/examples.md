@@ -1850,3 +1850,187 @@ export default rule("arch.owner-adjustment-strict")
 	.report("violation")
 	.message(() => "This module's owner required a compiler option adaptation");
 ```
+
+## 52. Casts to semantic brand types
+
+Only the modules that define a `semantic-values` brand may cast a value to it. Set the definition modules in `lintai.toml`:
+
+```toml
+[rule."semantic.no-brand-casts"]
+options = { definitionGlobs = ["src/semantic/**"] }
+```
+
+```ts
+import { z } from "zod";
+import { dl, rule } from "@lintai/sdk";
+
+export const config = z.object({ definitionGlobs: z.array(z.string().min(1)).min(1) });
+
+export default rule<z.infer<typeof config>>("semantic.no-brand-casts")
+	.version(1)
+	.facts(({ env }) => ({ definition_glob: env.definitionGlobs.map((pattern) => [pattern]) }))
+	.program(dl`
+		Decl definition_glob(Pattern) descr [extensional()].
+		Decl allowed(File).
+		allowed(File) :- ts.site(_, File), definition_glob(Pattern), lintai.glob(File, Pattern).
+
+		Decl brand(Type).
+		brand(T) :- ts.type_named(T, "semantic-values", "Nominal"), ts.type_origin_kind(T, /package).
+		Decl contains_brand(Type, Brand).
+		contains_brand(T, T) :- brand(T).
+		contains_brand(T, B) :- ts.type_child(T, C), contains_brand(C, B).
+
+		Decl scoped(Site, File).
+		scoped(Site, File) :- ts.type_assertion_cast(Site), ts.site(Site, File), !allowed(File).
+		Decl source_brand(Site, Brand).
+		source_brand(Site, B) :- ts.type_assertion_source(Site, S), contains_brand(S, B).
+
+		Decl violation(Site, File).
+		violation(Site, File) :- scoped(Site, File), ts.type_assertion_target(Site, T),
+			contains_brand(T, B), !source_brand(Site, B).
+		Decl indeterminate(Site, File, Reason).
+		indeterminate(Site, File, Reason) :- scoped(Site, File),
+			ts.type_assertion_incomplete(Site, /target, Reason).
+	`)
+	.report("violation", "indeterminate")
+	.expectNonEmpty("brand")
+	.message((row, ctx) => ctx.assertion_id === "violation"
+		? `${row.File} casts a value to a semantic type outside the definition modules`
+		: `Cannot read the target type of this cast (${row.Reason})`);
+```
+
+The `contains_brand` closure follows `ts.type_child` backward from the brand types, so it does not build the all-pairs closure. `'usr_b2' as unknown as UserId` reports the outer cast. A cast from a type that already contains the same brand, such as `maybeId as UserId` from `UserId | undefined`, does not report. `x!` and `satisfies` are not casts. A target that cannot be resolved, such as a misspelled type name, reports `indeterminate`. `.expectNonEmpty("brand")` fails when no brand type is in the type graph, for example after the package renames `Nominal`.
+
+## 53. No casts to `any`
+
+```ts
+import { dl, rule } from "@lintai/sdk";
+
+// Casts to any switch off type checking for the value.
+export default rule("arch.no-as-any")
+	.version(1)
+	.program(dl`
+		Decl violation(Site).
+		violation(Site) :- ts.type_assertion_cast(Site), ts.type_assertion_target(Site, T),
+			ts.type_kind(T, /any).
+	`)
+	.report("violation")
+	.message(() => "Do not assert a value to any");
+```
+
+An unresolved target such as `x as Missing` has no target row, so it does not report. A JSDoc cast `/** @type {any} */ (x)` in a JavaScript file reports.
+
+## 54. No casts through `unknown`
+
+```ts
+import { dl, rule } from "@lintai/sdk";
+
+// A cast through unknown or any hides an incompatible conversion.
+export default rule("arch.no-double-cast")
+	.version(1)
+	.program(dl`
+		Decl top(Type).
+		top(T) :- ts.type_kind(T, /unknown).
+		top(T) :- ts.type_kind(T, /any).
+		Decl violation(Site).
+		violation(Outer) :- ts.type_assertion_cast(Outer), ts.type_assertion_operand(Outer, Inner),
+			ts.type_assertion_cast(Inner), ts.type_assertion_target(Inner, T), top(T).
+	`)
+	.report("violation")
+	.message(() => "Do not cast through unknown or any");
+```
+
+The anchor is the outer cast, so the diagnostic covers the whole expression. A cast through a variable (`const u = x as unknown; u as T`) is not reported, because the operand link does not follow data flow.
+
+## 55. Casts to domain types outside the domain
+
+```ts
+import { dl, rule } from "@lintai/sdk";
+
+// Only domain code may assert a value to a domain type.
+export default rule("arch.domain-type-casts")
+	.version(1)
+	.program(dl`
+		Decl domain_type(Type, Name).
+		domain_type(T, Name) :- ts.type_named(T, Origin, Name), ts.type_origin_kind(T, /source_file),
+			lintai.glob(Origin, "src/domain/**").
+		Decl violation(Site, Name).
+		violation(Site, Name) :- ts.type_assertion_cast(Site), ts.site(Site, File),
+			!lintai.glob(File, "src/domain/**"), ts.type_assertion_target(Site, T), domain_type(T, Name).
+	`)
+	.report("violation")
+	.message((row) => `Only domain code may assert a value to ${row.Name}`);
+```
+
+This matches the target type itself. To also match `as Order[]` or `as Order | null`, follow `ts.type_child` backward from the domain types, as in the brand rule.
+
+## 56. Strict purity with callback bindings
+
+The strict purity rule in section 12 reports every caller of a function that calls a parameter, because the parameter call is `call_unresolved`. `owner_reaches_unbound_call` checks each call site instead: a caller that passes a known function, or no function, does not inherit the parameter call. `owner_reaches_ambient_strict` follows the reference to the bound function, so an effect in that function is still reported at the caller.
+
+```ts
+import { dl, rule } from "@lintai/sdk";
+
+export default rule("arch.pure-no-effects-bound")
+	.version(1)
+	.program(dl`
+		Decl pure_fn(Fn, Name).
+		pure_fn(Fn, Name) :- ts.fn(Fn, File, Name), lintai.glob(File, "src/pure/**").
+
+		Decl reaches_effect(Fn, Name).
+		reaches_effect(Fn, Name) :- pure_fn(Fn, Name), ts.owner_reaches_ambient_strict(Fn, _).
+
+		Decl leaves_analysis(Fn, Name).
+		leaves_analysis(Fn, Name) :- pure_fn(Fn, Name), ts.owner_reaches_unbound_call(Fn).
+
+		Decl conditional(Fn, Name).
+		conditional(Fn, Name) :- pure_fn(Fn, Name), ts.fn_exported(Fn), ts.owner_has_param_obligation(Fn).
+	`)
+	.report("reaches_effect", "leaves_analysis", "conditional")
+	.message((row, ctx) =>
+		ctx.assertion_id === "reaches_effect"
+			? `Pure function ${row.Name} depends on an ambient source through calls or function values`
+			: ctx.assertion_id === "leaves_analysis"
+				? `Pure function ${row.Name} calls or passes a function value that lintai cannot establish`
+				: `Pure function ${row.Name} is pure only if its callback arguments are pure`,
+	);
+```
+
+Planted violations:
+
+```ts
+// src/services/clock.ts
+export function now(): number {
+	return Date.now();
+}
+
+// src/pure/apply.ts
+export function apply(read: () => number): number {
+	return read() + 1;
+}
+
+// src/pure/callers.ts
+import { apply } from "./apply";
+import { now } from "../services/clock";
+let current = () => 1;
+export function good(): number {
+	return apply(() => 1);
+}
+export function stamped(): number {
+	return apply(now);
+}
+export function unknown(): number {
+	return apply(current);
+}
+export function retry(read: () => number): number {
+	return apply(read);
+}
+```
+
+The rule reports `stamped` with `reaches_effect`, `unknown` with `leaves_analysis`, and `apply` and `retry` with `conditional`. It reports nothing for `good`. `retry` forwards its own parameter, so the obligation moves to the callers of `retry`. The section 12 rule reports all four callers of `apply` with `leaves_analysis`.
+
+Caveats:
+
+- `owner_reaches_unbound_call` is stricter than `owner_reaches_unresolved` in one respect: it also reports an unknown function value passed to external code, such as `xs.forEach(current)`.
+- A `conditional` finding is a claim about the function alone. Keep it when callers can be outside the selected files, including for internal functions.
+- Only plain identifier parameters without defaults are bound. A callback read from an object (`opts.onDone()`), a rest or destructured parameter, or a function returned from a call stays unbound.
