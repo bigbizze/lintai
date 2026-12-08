@@ -88,7 +88,7 @@ classified(Imp, Specifier, "ambient") :- ts.import_edge(Imp, _, _, Specifier), t
 	}
 	var violations []violation
 	for _, program := range programs {
-		plan, perr := prepareProgram(catalog.sources, catalog.schemaDecls, catalog.namespaces, runtime.ProgramOutput{Text: program.text}, program.report, nil, nil)
+		plan, perr := prepareProgram(catalog.sources, catalog.schemaDecls, catalog.namespaces, runtime.ProgramOutput{Text: program.text}, program.report, nil, nil, nil)
 		if perr != nil {
 			t.Fatalf("prepare %v in phase %s: %v", program.report, perr.phase, perr)
 		}

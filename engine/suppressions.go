@@ -28,6 +28,9 @@ type runInfo struct {
 	complete                    bool
 	factRevision                string
 	producerNames               []string
+	// configFindings are the completed rules that reported at least one
+	// configuration finding.
+	configFindings map[string]struct{}
 }
 type suppressionsState struct {
 	path         string
@@ -416,7 +419,7 @@ func blockingRuleErrors(update SuppressionUpdate, items []diagnostics.Diagnostic
 	}
 	count := 0
 	for _, item := range items {
-		if item.DiagnosticKind != diagnostics.KindRuleExecutionError {
+		if item.DiagnosticKind != diagnostics.KindRuleExecutionError && item.DiagnosticKind != diagnostics.KindRuleConfigurationError {
 			continue
 		}
 		_, isKnown := known[item.RuleID]

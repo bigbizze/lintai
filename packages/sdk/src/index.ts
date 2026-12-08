@@ -164,16 +164,41 @@ export const dl: Dl = Object.defineProperty(
 
 export type ProgramInput<Env> = Fragment | ((ctx: RuleContext<Env>) => Fragment);
 
+function pointerSegment(segment: unknown): string {
+	if (typeof segment === "string") return segment.replaceAll("~", "~0").replaceAll("/", "~1");
+	if (typeof segment === "number" && Number.isSafeInteger(segment) && segment >= 0) {
+		return String(segment);
+	}
+	throw new TypeError(
+		`optionPointer: segment ${typeof segment === "number" ? segment : describe(segment)} is not a string or a non-negative safe integer`,
+	);
+}
+
+/** Returns the JSON pointer of an option value: optionPointer("writes", 1) is "/writes/1". */
+export function optionPointer(...segments: readonly (string | number)[]): string {
+	return segments.map((segment) => `/${pointerSegment(segment)}`).join("");
+}
+
 type RuleSpec<Env> = {
 	id: string;
 	versionValue?: number;
 	factsFn?: (ctx: RuleContext<Env>) => DeepReadonly<Facts>;
 	programValue?: ProgramInput<Env>;
-	reportPredicates?: readonly string[];
+	ordinaryReportPredicates?: readonly string[];
+	reportConfigPredicates?: readonly string[];
 	expectNonEmptyPredicates?: readonly string[];
 	suppressionDeclarations?: readonly SuppressionDeclaration[];
 	messageFn?: (row: Row, ctx: MessageContext) => string;
 };
+
+// An engine that does not read reportConfigPredicates still reports the configuration
+// predicates as ordinary predicates, so a broken entry fails the rule instead of passing.
+function reportedPredicates<Env>(spec: RuleSpec<Env>): readonly string[] | undefined {
+	if (spec.ordinaryReportPredicates === undefined && spec.reportConfigPredicates === undefined) {
+		return undefined;
+	}
+	return [...(spec.ordinaryReportPredicates ?? []), ...(spec.reportConfigPredicates ?? [])];
+}
 
 export class RuleDefinition<Env> {
 	readonly id: string;
@@ -181,6 +206,7 @@ export class RuleDefinition<Env> {
 	readonly factsFn?: RuleSpec<Env>["factsFn"];
 	readonly programValue?: RuleSpec<Env>["programValue"];
 	readonly reportPredicates?: readonly string[];
+	readonly reportConfigPredicates?: readonly string[];
 	readonly expectNonEmptyPredicates?: readonly string[];
 	readonly suppressionDeclarations?: readonly SuppressionDeclaration[];
 	readonly messageFn?: RuleSpec<Env>["messageFn"];
@@ -190,7 +216,8 @@ export class RuleDefinition<Env> {
 		this.versionValue = spec.versionValue;
 		this.factsFn = spec.factsFn;
 		this.programValue = spec.programValue;
-		this.reportPredicates = spec.reportPredicates;
+		this.reportPredicates = reportedPredicates(spec);
+		this.reportConfigPredicates = spec.reportConfigPredicates;
 		this.expectNonEmptyPredicates = spec.expectNonEmptyPredicates;
 		this.suppressionDeclarations = spec.suppressionDeclarations;
 		this.messageFn = spec.messageFn;
@@ -209,7 +236,11 @@ export class RuleDefinition<Env> {
 	}
 
 	report(...predicates: string[]): RuleDefinition<Env> {
-		return new RuleDefinition({ ...this.spec, reportPredicates: predicates });
+		return new RuleDefinition({ ...this.spec, ordinaryReportPredicates: predicates });
+	}
+
+	reportConfig(...predicates: string[]): RuleDefinition<Env> {
+		return new RuleDefinition({ ...this.spec, reportConfigPredicates: predicates });
 	}
 
 	expectNonEmpty(...predicates: string[]): RuleDefinition<Env> {

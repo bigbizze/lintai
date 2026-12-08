@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -31,8 +32,8 @@ func TestFixtureRulesReportPlantedViolations(t *testing.T) {
 		"--json", "--explain",
 		"--workspace-root", testpack.Build(t, repoRoot, filepath.Join(repoRoot, "testdata/fixtures/workspace"), filepath.Join(repoRoot, "testdata/fixtures/rules/*.ts")),
 	}
-	first := runJSON(t, args)
-	second := runJSON(t, args)
+	first := runJSON(t, args, exitViolations)
+	second := runJSON(t, args, exitViolations)
 	if !bytes.Equal(first, second) {
 		t.Fatalf("two runs produced different output:\n%s\n---\n%s", first, second)
 	}
@@ -91,6 +92,7 @@ func TestRelationExamples(t *testing.T) {
 	families := []struct {
 		name        string
 		sourceLinks string
+		exit        int
 		want        []string
 	}{
 		{
@@ -195,6 +197,15 @@ func TestRelationExamples(t *testing.T) {
 				"arch.selected-source-links-applied-strict unused packages/contracts/src/public.ts:1",
 			},
 		},
+		{
+			name: "config-findings",
+			exit: exitUsage,
+			want: []string{
+				"arch.writes-through-operations unresolved lintai.toml:5",
+				"arch.writes-through-operations unresolved lintai.toml:6",
+				"arch.writes-through-operations violation src/app/violation.ts:2",
+			},
+		},
 	}
 	for _, family := range families {
 		t.Run(family.name, func(t *testing.T) {
@@ -230,8 +241,8 @@ func TestRelationExamples(t *testing.T) {
 			if family.sourceLinks != "" {
 				args = append(args, "--source-links", family.sourceLinks)
 			}
-			first := runJSON(t, args)
-			second := runJSON(t, args)
+			first := runJSON(t, args, cmp.Or(family.exit, exitViolations))
+			second := runJSON(t, args, cmp.Or(family.exit, exitViolations))
 			if !bytes.Equal(first, second) {
 				t.Fatalf("two runs produced different output:\n%s\n---\n%s", first, second)
 			}
@@ -241,7 +252,7 @@ func TestRelationExamples(t *testing.T) {
 			}
 			got := make([]string, 0, len(items))
 			for _, item := range items {
-				if item.DiagnosticKind != diagnostics.KindArchitectureViolation {
+				if item.DiagnosticKind != diagnostics.KindArchitectureViolation && item.DiagnosticKind != diagnostics.KindRuleConfigurationError {
 					t.Fatalf("unexpected rule error: %+v", item)
 				}
 				got = append(got, fmt.Sprintf("%s %s %s:%d", item.RuleID, item.AssertionID, item.SourceLocation.File, item.SourceLocation.StartLine))
@@ -303,12 +314,12 @@ func TestServeSessionReplacesChangedProducerConfiguration(t *testing.T) {
 	}
 }
 
-func runJSON(t *testing.T, args []string) []byte {
+func runJSON(t *testing.T, args []string, want int) []byte {
 	t.Helper()
 	var stdout bytes.Buffer
 	err := run(context.Background(), args, &stdout)
-	if code := exitCode(err, io.Discard); code != exitViolations {
-		t.Fatalf("exit code %d, want %d: %v", code, exitViolations, err)
+	if code := exitCode(err, io.Discard); code != want {
+		t.Fatalf("exit code %d, want %d: %v", code, want, err)
 	}
 	return stdout.Bytes()
 }
@@ -345,6 +356,65 @@ func TestExitCodes(t *testing.T) {
 			}
 		})
 	}
+
+	// A configuration finding is invalid configuration, unless a rule could not run.
+	family := filepath.Join(repoRoot, "testdata/fixtures/relation-examples/config-findings")
+	familyRule := filepath.Join(family, "rules/writes-through-operations.ts")
+	configured := t.TempDir()
+	if err := os.CopyFS(configured, os.DirFS(filepath.Join(family, "workspace"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(configured, "lintai.toml"), []byte(`[rule."arch.writes-through-operations".options]
+operationGlobs = ["src/payments/**"]
+writes = [
+  { file = "src/db/client.ts", name = "insert" },
+  { file = "src/db/client.ts", type = "Writes", member = "insert" },
+]
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ruleFile := func(name, source string) string {
+		path := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(path, []byte(source), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	broken := ruleFile("broken.ts", `throw "initialization failed"; export default {};`+"\n")
+	for _, item := range []struct {
+		name  string
+		rules []string
+		want  int
+	}{
+		{"configuration finding and violation", []string{familyRule}, exitUsage},
+		{"configuration finding and rule error", []string{familyRule, broken}, exitRuleError},
+	} {
+		t.Run(item.name, func(t *testing.T) {
+			err := run(context.Background(), []string{"--workspace-root", testpack.Build(t, repoRoot, configured, item.rules...)}, io.Discard)
+			if code := exitCode(err, io.Discard); code != item.want {
+				t.Fatalf("exit code %d, want %d: %v", code, item.want, err)
+			}
+		})
+	}
+
+	t.Run("configuration finding text", func(t *testing.T) {
+		options := ruleFile("options.ts", `import { dl, rule } from "@lintai/sdk";
+export default rule("arch.options").version(1)
+	.program(dl`+"`"+`Decl v(M). v(M) :- ts.module_path(M, "none.ts"). Decl problem(Entry). problem("") :- ts.module_path(_, _).`+"`"+`)
+	.report("v").reportConfig("problem").message(() => "options problem");
+`)
+		var stdout bytes.Buffer
+		_ = run(context.Background(), []string{"--workspace-root", testpack.Build(t, repoRoot, configured, familyRule, options)}, &stdout)
+		lines := strings.Split(stdout.String(), "\n")
+		for _, want := range []string{
+			"lintai.toml:5:3: error [arch.writes-through-operations/unresolved] This configured write cannot be resolved to an exported function, interface or class declaration: missing or unsupported declaration (option /writes/1)",
+			"error [arch.options/problem] options problem (options)",
+		} {
+			if !slices.Contains(lines, want) {
+				t.Errorf("text output has no line %q:\n%s", want, stdout.String())
+			}
+		}
+	})
 }
 
 func TestFactsCommandPropagatesSourceLinksConfigurationErrors(t *testing.T) {
@@ -649,6 +719,7 @@ export default rule(` + strconvQuote(id) + `).version(1).program(dl` + "`Decl v(
 export default rule("arch.metadata").version(7)
 	.facts(() => { throw new Error("facts callback ran"); })
 	.program(() => { throw new Error("program callback ran"); })
+	.reportConfig("config_b", "config_a")
 	.report("reported_b", "reported_a")
 	.expectNonEmpty("expected_b", "expected_a")
 	.message(() => { throw new Error("message callback ran"); });
@@ -685,6 +756,7 @@ export default rule("arch.dup-config").version(1).program(dl` + "`Decl v(M). v(M
 			Path           string   `json:"path"`
 			Version        int      `json:"version"`
 			Report         []string `json:"report"`
+			ReportConfig   []string `json:"reportConfig"`
 			ExpectNonEmpty []string `json:"expectNonEmpty"`
 		} `json:"rules"`
 		Errors []struct{ Path, ID, Message string } `json:"errors"`
@@ -695,14 +767,15 @@ export default rule("arch.dup-config").version(1).program(dl` + "`Decl v(M). v(M
 	gotRules := make([]string, 0, len(list.Rules))
 	for _, item := range list.Rules {
 		gotRules = append(gotRules, item.ID+" "+item.Path)
-		if item.ExpectNonEmpty == nil {
-			t.Errorf("%s metadata arrays must be JSON arrays, got report=%v expectNonEmpty=%v", item.ID, item.Report, item.ExpectNonEmpty)
+		if item.ExpectNonEmpty == nil || item.ReportConfig == nil {
+			t.Errorf("%s metadata arrays must be JSON arrays, got report=%v reportConfig=%v expectNonEmpty=%v", item.ID, item.Report, item.ReportConfig, item.ExpectNonEmpty)
 		}
 		if item.ID == "arch.metadata" {
-			if item.Version != 7 || !slices.Equal(item.Report, []string{"reported_b", "reported_a"}) || !slices.Equal(item.ExpectNonEmpty, []string{"expected_b", "expected_a"}) {
-				t.Errorf("loaded metadata differs: got version=%d report=%q expectNonEmpty=%q", item.Version, item.Report, item.ExpectNonEmpty)
+			if item.Version != 7 || !slices.Equal(item.Report, []string{"reported_b", "reported_a", "config_b", "config_a"}) ||
+				!slices.Equal(item.ReportConfig, []string{"config_b", "config_a"}) || !slices.Equal(item.ExpectNonEmpty, []string{"expected_b", "expected_a"}) {
+				t.Errorf("loaded metadata differs: got version=%d report=%q reportConfig=%q expectNonEmpty=%q", item.Version, item.Report, item.ReportConfig, item.ExpectNonEmpty)
 			}
-		} else if item.Version != 1 || !slices.Equal(item.Report, []string{"v"}) || len(item.ExpectNonEmpty) != 0 {
+		} else if item.Version != 1 || !slices.Equal(item.Report, []string{"v"}) || len(item.ReportConfig) != 0 || len(item.ExpectNonEmpty) != 0 {
 			t.Errorf("default metadata differs for %s: got version=%d report=%q expectNonEmpty=%q", item.ID, item.Version, item.Report, item.ExpectNonEmpty)
 		}
 	}

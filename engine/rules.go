@@ -22,6 +22,7 @@ type ListedRule struct {
 	Path           string   `json:"path"`
 	Version        int      `json:"version"`
 	Report         []string `json:"report"`
+	ReportConfig   []string `json:"reportConfig"`
 	ExpectNonEmpty []string `json:"expectNonEmpty"`
 }
 
@@ -179,6 +180,7 @@ func ListRules(ctx context.Context, workspaceRoot string) (RuleList, error) {
 		listed := ListedRule{
 			ID: entry.metadata.ID, Path: key, Version: entry.metadata.Version,
 			Report:         append([]string{}, entry.metadata.Report...),
+			ReportConfig:   append([]string{}, entry.metadata.ReportConfig...),
 			ExpectNonEmpty: append([]string{}, entry.metadata.ExpectNonEmpty...),
 		}
 		found = append(found, foundRule{ListedRule: listed})

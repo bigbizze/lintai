@@ -512,6 +512,7 @@ func TestSuppressionPolicyValidation(t *testing.T) {
 		{"duplicate column", `.suppression("violation", { by: ["Code", "Code"] })`},
 		{"invalid by", `.suppression("violation", { by: () => "Code" })`},
 		{"invalid options", `.suppression("violation", null)`},
+		{"configuration predicate", `.program(dl` + "`" + `Decl violation(Entity, Code). violation(Entity, Code) :- catalog.usable(Entity, Code). Decl problem(Entry).` + "`" + `).reportConfig("problem").suppression("problem", {})`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -609,5 +610,69 @@ func TestSuppressionPolicyValidationOnPlanReuse(t *testing.T) {
 	}
 	if session.ruleEntries["rules/valid.ts"].plan != template {
 		t.Fatal("failed compilation replaced the last valid template")
+	}
+
+	// The same generated program with its predicate moved from report() to
+	// reportConfig() must not reuse the plan that reports it as a violation.
+	reported := strings.Replace(string(validSource), `.suppression("violation", {})`, "", 1)
+	for _, source := range []string{reported, strings.Replace(reported, `.report("violation")`, `.reportConfig("violation")`, 1)} {
+		if err := os.WriteFile(paths["valid"], []byte(source), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		testpack.Build(t, repo, workspace, filepath.Join(rules, "*.ts"))
+		if result, err = session.Check(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, diagnostic := range result.Diagnostics {
+		if diagnostic.RuleID == "fixture.policy-valid" && (diagnostic.Phase != "report" || !strings.Contains(diagnostic.Message, "is not a valid option pointer")) {
+			t.Fatalf("configuration predicate reused the plan of a reported predicate: %+v", diagnostic)
+		}
+	}
+}
+
+// A configuration finding blocks suppression writes and removes the rule's
+// authority to report or prune unused allowances. Saved allowances still
+// suppress its violations.
+func TestConfigurationFindingsAndSuppressions(t *testing.T) {
+	repo, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	writeTestFile(t, root, "lintai-rules/configured.ts", configuredRuleSource())
+	options := parallelFixtureOptions(t, repo, root)
+	withItems := func(items ...any) Config {
+		run := options
+		run.Rule = map[string]RulePolicy{"fixture.configured": {Options: map[string]any{"items": items}}}
+		return run
+	}
+	if recorded, err := openTestSession(t, withItems("a", "b", "c"), newParallelFixtureProducer()).UpdateSuppressions(context.Background(), SuppressionUpdate{All: true}); err != nil || len(recorded.Suppressed) != 3 {
+		t.Fatalf("recording the violations: %+v, %v", recorded, err)
+	}
+	path := filepath.Join(root, suppressions.DefaultFile)
+	saved, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := openTestSession(t, withItems("a", "b", "zzz"), newParallelFixtureProducer())
+	checked, err := session.Check(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(checked.Suppressed) != 2 || len(checked.UnusedSuppressions) != 0 || len(checked.Diagnostics) != 1 || checked.Diagnostics[0].DiagnosticKind != diagnostics.KindRuleConfigurationError {
+		t.Fatalf("allowances with a configuration finding: %+v", checked)
+	}
+	for _, update := range []SuppressionUpdate{{All: true}, {Prune: true}} {
+		result, err := session.UpdateSuppressions(context.Background(), update)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.SuppressionsWritten || len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], "because selected rules failed") {
+			t.Fatalf("%+v: configuration finding did not block the write: %+v", update, result)
+		}
+		if current, err := os.ReadFile(path); err != nil || !bytes.Equal(current, saved) {
+			t.Fatalf("%+v: allowances changed: %v", update, err)
+		}
 	}
 }

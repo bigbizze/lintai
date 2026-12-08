@@ -857,7 +857,7 @@ ${scopedCallSites({ scope: "policy_scope", out: "selected" })}
 ${callDeclarationIssues({ sites: "selected", issue: "signature_issue" })}
 ```
 
-- `resolveExportedDecl` reads the rows of `owner_entry` (file, exported name). For each row it finds the export in the type space and follows it to a declaration of kind `interface` or `class`. It defines `owner(Declaration)` for the declarations that it finds. It defines `selection_issue(Reason)` for every way in which this can fail: `missing export`, `export inventory incomplete`, `export incomplete`, `missing export target`, `missing or unsupported declaration` and `declaration incomplete`. `selection_uncertain()` holds when `selection_issue` has any row. The helper checks each row of `owner_entry` on its own, so a missing entry is reported even when another entry resolves.
+- `resolveExportedDecl` reads the rows of `owner_entry` (entry, file, exported name). For each row it finds the export in the type space and follows it to a declaration of kind `interface` or `class`. It defines `owner(Entry, Declaration)` for the declarations that it finds. It defines `selection_issue(Entry, Reason)` for every way in which this can fail: `missing export`, `export inventory incomplete`, `export incomplete`, `missing export target`, `missing or unsupported declaration` and `declaration incomplete`. `selection_uncertain()` holds when `selection_issue` has any row. The helper checks each row of `owner_entry` on its own, so a missing entry is reported even when another entry resolves. The rule reads a hard-coded row, so its entry is the label `"PublicWriter"`, and it reports a selection issue at the module of `calls.ts`. A rule that reads its entries from options reports them at their place in `lintai.toml`; see [section 52](#52-report-a-configuration-entry-that-cannot-be-resolved).
 - `scopedCallSites` defines `selected(Site, File)` for the call sites in the files of `policy_scope`.
 - `callDeclarationIssues` defines `signature_issue(Site, File, Reason)` for each selected site whose declaration is not fully known. It passes through the producer's reason as a string, such as `unresolved`, `synthetic` or `unsupported`, and reports `missing declaration` when there is no declaration or incomplete evidence.
 
@@ -867,7 +867,7 @@ The policy is the rest of the program. This is the key join:
 
 ```mangle
 forbidden(S) :- selected(S, _), !selection_uncertain(), ts.call_declaration(S, D),
-  ts.declaration_member(D, O, "write"), owner(O).
+  ts.declaration_member(D, O, "write"), owner(_, O).
 ```
 
 The rule selects supported invocation sites in `calls.ts` using `ts.site` and `ts.call_site`. That includes module-level and instance-field calls, even when no owner is attributed. It reports two outcomes:
@@ -1850,3 +1850,108 @@ export default rule("arch.owner-adjustment-strict")
 	.report("violation")
 	.message(() => "This module's owner required a compiler option adaptation");
 ```
+
+## 52. Report a configuration entry that cannot be resolved
+
+A rule that reads a list of declarations from its options must fail when an entry names nothing. Otherwise a renamed export quietly switches the rule off for that entry. This rule takes the functions, and the members of interfaces or classes, that only operation modules may call. It resolves each `writes` entry with `resolveExportedDecl` and reports an entry that cannot be resolved with `.reportConfig()`, so the finding is shown at the entry in `lintai.toml`.
+
+```ts
+import { dl, optionPointer, rule } from "@lintai/sdk";
+import { resolveExportedDecl } from "@lintai/sdk/ts";
+import { z } from "zod";
+
+export const config = z.object({
+	writes: z
+		.array(
+			z.union([
+				z.object({ file: z.string().min(1), name: z.string().min(1) }).strict(),
+				z
+					.object({ file: z.string().min(1), type: z.string().min(1), member: z.string().min(1) })
+					.strict(),
+			]),
+		)
+		.min(1),
+	operationGlobs: z.array(z.string().min(1)),
+});
+
+type Write = z.infer<typeof config>["writes"][number];
+const entries = (writes: readonly Write[]) =>
+	writes.map((write, index) => ({ entry: optionPointer("writes", index), write }));
+
+// Configured writes may be called only from operation modules. An entry that
+// cannot be resolved is reported at its place in lintai.toml.
+const policy = dl`
+	Decl write_decl(Entry, File, Name) descr [extensional()].
+	Decl write_owner_decl(Entry, File, Type) descr [extensional()].
+	Decl write_member(Entry, Member) descr [extensional()].
+	Decl operation_glob(Pattern) descr [extensional()].
+	Decl allowed(File).
+	allowed(File) :- ts.site(_, File), operation_glob(Pattern), lintai.glob(File, Pattern).
+	${resolveExportedDecl({
+		entries: "write_decl",
+		space: dl.name("value"),
+		kinds: [dl.name("function")],
+		target: "write_function",
+		issue: "write_issue",
+		uncertain: "write_uncertain",
+	})}
+	${resolveExportedDecl({
+		entries: "write_owner_decl",
+		space: dl.name("type"),
+		kinds: [dl.name("interface"), dl.name("class")],
+		target: "write_owner",
+		issue: "write_owner_issue",
+		uncertain: "write_owner_uncertain",
+	})}
+	Decl write_target(Declaration).
+	write_target(D) :- write_function(_, D).
+	write_target(M) :- write_owner(E, Owner), write_member(E, Name), ts.declaration_member(M, Owner, Name).
+	Decl violation(Site, File).
+	violation(Site, File) :-
+		ts.call_declaration(Site, Target), write_target(Target), ts.site(Site, File), !allowed(File).
+	Decl unresolved(Entry, Reason).
+	unresolved(E, Reason) :- write_issue(E, Reason).
+	unresolved(E, Reason) :- write_owner_issue(E, Reason).
+`;
+
+export default rule<z.infer<typeof config>>("arch.writes-through-operations")
+	.version(1)
+	.facts(({ env }) => ({
+		write_decl: entries(env.writes).flatMap(({ entry, write }) =>
+			"name" in write ? [[entry, write.file, write.name]] : [],
+		),
+		write_owner_decl: entries(env.writes).flatMap(({ entry, write }) =>
+			"member" in write ? [[entry, write.file, write.type]] : [],
+		),
+		write_member: entries(env.writes).flatMap(({ entry, write }) =>
+			"member" in write ? [[entry, write.member]] : [],
+		),
+		operation_glob: env.operationGlobs.map((glob) => [glob]),
+	}))
+	.program(policy)
+	.report("violation")
+	.reportConfig("unresolved")
+	.message((row, ctx) =>
+		ctx.assertion_id === "unresolved"
+			? `This configured write cannot be resolved to an exported function, interface or class declaration: ${row.Reason}`
+			: `${row.File} calls a configured write outside the operation modules`,
+	);
+```
+
+The program is bound to a constant because it interpolates the helper calls. `optionPointer("writes", index)` gives each row the JSON pointer of its entry, for example `/writes/1`, and the helper carries that entry through `write_function`, `write_owner` and the issue predicates. The members are joined per entry, so two entries for types with the same name in different files do not share their members.
+
+The fixture configures three entries:
+
+```toml
+[rule."arch.writes-through-operations".options]
+operationGlobs = ["src/payments/**"]
+writes = [
+  { file = "src/db/client.ts", name = "insert" },
+  { file = "src/db/client.ts", type = "Writes", member = "insert" },
+  { file = "src/db/client.ts", name = "remove" },
+]
+```
+
+The first entry resolves, so the call to `insert` in `src/app/violation.ts` is a violation and the call in `src/payments/pay.ts` is allowed. `Writes` is a type alias, not an interface or class, so the second entry is a `rule_configuration_error` at `lintai.toml:5` with the reason `missing or unsupported declaration`. `src/db/client.ts` exports no `remove`, so the third entry is a configuration error at `lintai.toml:6` with the reason `missing export`. The violation is still reported, and the run exits with code 2. Configuration errors are never suppressed: fix or remove the entry.
+
+The rule does not check that a configured member exists. `ts.declaration_member` has rows only for members that an observed call resolves to, so a correct member that no file calls yet would look missing. An entry with a wrong member name matches no call and forbids nothing.

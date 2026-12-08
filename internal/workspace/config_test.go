@@ -152,3 +152,120 @@ severity = "off"`, &cfg)
 		t.Fatalf("parsed %+v: %v", cfg, err)
 	}
 }
+
+func TestConfigLocations(t *testing.T) {
+	type lookup struct {
+		kind, id, argument string
+		want               string // the text of the range; empty for no range
+	}
+	cases := []struct {
+		name, contents string
+		lookups        []lookup
+		ranges         map[string]Range // ranges of non-ASCII text, by lookup argument
+	}{
+		{name: "inline options", contents: "[rule.\"a\"]\noptions = { writes = [{ file = \"x\", name = \"y\" }] }\n", lookups: []lookup{
+			{"option", "a", "/writes/0", `{ file = "x", name = "y" }`}, {"option", "a", "/writes/0/name", `"y"`},
+			{"rule", "a", "", `[rule."a"]`}, {"entry", "", "x", ""},
+		}},
+		{name: "options subtable with a multi-line array", contents: "[rule.\"a\".options]\nwrites = [\n  { file = \"x\" },\n  \"s\", # comment ]\n]\n", lookups: []lookup{
+			{"option", "a", "/writes/0", `{ file = "x" }`}, {"option", "a", "/writes/1", `"s"`},
+			{"option", "a", "/writes", "[\n  { file = \"x\" },\n  \"s\", # comment ]\n]"},
+			{"option", "a", "", `[rule."a".options]`}, {"rule", "a", "", `[rule."a".options]`},
+		}},
+		{name: "dotted keys", contents: "rule.\"a\".options.globs = [\"x\"]\n", lookups: []lookup{
+			{"option", "a", "/globs/0", `"x"`}, {"option", "a", "/globs", `["x"]`},
+			{"option", "a", "", `rule."a".options.globs = ["x"]`}, {"rule", "a", "", `rule."a".options.globs = ["x"]`},
+		}},
+		{name: "escaped keys", contents: "[rule.\"a\".options]\n\"a/b\" = 1\n\"c~d\" = 2\n", lookups: []lookup{
+			{"option", "a", "/a~1b", "1"}, {"option", "a", "/c~0d", "2"},
+		}},
+		{name: "UTF-16 columns", contents: "[rule.\"a\".options]\nx = { \"é😀\" = 1, y = 2 }\n", lookups: []lookup{
+			{"option", "a", "/x/y", "y"}, {"option", "a", "/x", "x"},
+		}, ranges: map[string]Range{"/x/y": {2, 22, 2, 23}, "/x": {2, 5, 2, 25}}},
+		{name: "longest existing prefix", contents: "[rule.\"a\".options]\nwrites = [\"s\"]\n", lookups: []lookup{
+			{"option", "a", "/missing", `[rule."a".options]`}, {"option", "a", "/writes/3", `["s"]`}, {"option", "a", "/writes/0/x", `"s"`},
+		}},
+		{name: "rule tables", contents: "[rule.\"a\"]\nseverity = \"warning\"\n[rule.\"b\".options]\nx = 1\n", lookups: []lookup{
+			{"option", "a", "/x", `[rule."a"]`}, {"rule", "b", "", `[rule."b".options]`},
+			{"rule", "c", "", ""}, {"option", "c", "", ""},
+		}},
+		{name: "entries", contents: "[rules]\nentries = [\"one.ts\", \"two.ts\"]\n", lookups: []lookup{
+			{"entry", "", "one.ts", `"one.ts"`}, {"entry", "", "two.ts", `"two.ts"`}, {"entry", "", "three.ts", "entries"},
+		}},
+		{name: "position parser failure", contents: "\xef\xbb\xbf[rule.\"a\".options]\nx = 1\n", lookups: []lookup{
+			{"option", "a", "/x", ""}, {"rule", "a", "", ""},
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "lintai.toml")
+			if err := os.WriteFile(path, []byte(tc.contents), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			config, err := LoadWorkspaceConfig(path, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, item := range tc.lookups {
+				var got Range
+				var found bool
+				switch item.kind {
+				case "option":
+					got, found = config.Locations.Option(item.id, item.argument)
+				case "rule":
+					got, found = config.Locations.RuleTable(item.id)
+				case "entry":
+					got, found = config.Locations.Entry(item.argument)
+				}
+				want, ok := tc.ranges[item.argument]
+				if !ok && item.want != "" {
+					want = asciiRange(t, tc.contents, item.want)
+				}
+				if found != (item.want != "") || got != want {
+					t.Errorf("%s(%q, %q) = %+v %v, want %+v", item.kind, item.id, item.argument, got, found, want)
+				}
+			}
+		})
+	}
+
+	t.Run("directory link", func(t *testing.T) {
+		root := t.TempDir()
+		real := filepath.Join(root, "real")
+		if err := os.Mkdir(real, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(real, "lintai.toml"), []byte("[rule.\"a\"]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(real, filepath.Join(root, "link")); err != nil {
+			t.Skip(err)
+		}
+		config, err := LoadWorkspaceConfig(filepath.Join(root, "link", "lintai.toml"), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		physical, err := PhysicalPath(real)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := filepath.Join(physical, "lintai.toml"); config.Locations.File != want {
+			t.Fatalf("File = %q, want %q", config.Locations.File, want)
+		}
+	})
+}
+
+// asciiRange returns the range of the only occurrence of text in ASCII contents.
+func asciiRange(t *testing.T, contents, text string) Range {
+	t.Helper()
+	if strings.Count(contents, text) != 1 {
+		t.Fatalf("%q does not occur once in the test file", text)
+	}
+	position := func(offset int) (int, int) {
+		before := contents[:offset]
+		return strings.Count(before, "\n") + 1, offset - strings.LastIndex(before, "\n")
+	}
+	start := strings.Index(contents, text)
+	startLine, startColumn := position(start)
+	endLine, endColumn := position(start + len(text))
+	return Range{startLine, startColumn, endLine, endColumn}
+}

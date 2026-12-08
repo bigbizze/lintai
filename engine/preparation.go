@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -10,11 +11,15 @@ import (
 	"github.com/bigbizze/lintai/runtime"
 )
 
-func (rule *ruleRecord) addError(id, phase string, version int, message string) {
-	rule.diagnostics = append(rule.diagnostics, errorDiagnostic(id, phase, version, "", nil, message))
+func (rule *ruleRecord) addError(id, phase string, version int, message string, place ...configPlace) {
+	item := errorDiagnostic(id, phase, version, "", nil, message)
+	for _, at := range place {
+		at.apply(&item)
+	}
+	rule.diagnostics = append(rule.diagnostics, item)
 }
 
-func classifyRuleIDs(catalog *ruleCatalog) (map[string]struct{}, int) {
+func classifyRuleIDs(catalog *ruleCatalog, locations configLocator) (map[string]struct{}, int) {
 	known := make(map[string]struct{})
 	byID := make(map[string][]*ruleRecord)
 	loaded := 0
@@ -39,7 +44,7 @@ func classifyRuleIDs(catalog *ruleCatalog) (map[string]struct{}, int) {
 		for i, peer := range peers {
 			keys[i] = peer.path
 		}
-		rule.addError(rule.metadata.ID, "config", rule.metadata.Version, duplicateIDMessage(rule.metadata.ID, keys))
+		rule.addError(rule.metadata.ID, "config", rule.metadata.Version, duplicateIDMessage(rule.metadata.ID, keys), locations.entry(rule.path))
 		rule.disposition = ruleDuplicate
 	}
 	return known, loaded
@@ -65,10 +70,10 @@ func ruleStatuses(catalog *ruleCatalog, options Config) []RuleStatus {
 	return statuses
 }
 
-func generateRulePrograms(catalog *ruleCatalog, options Config) {
+func generateRulePrograms(catalog *ruleCatalog, options Config, locations configLocator) {
 	for _, rule := range catalog.rules {
 		if rule.loadError != nil {
-			rule.addError(ruleIDOrPath(rule.metadata.ID, rule.path), "load", rule.metadata.Version, fmt.Sprintf("%s: %v", rule.path, rule.loadError))
+			rule.addError(ruleIDOrPath(rule.metadata.ID, rule.path), "load", rule.metadata.Version, fmt.Sprintf("%s: %v", rule.path, rule.loadError), locations.entry(rule.path))
 			continue
 		}
 		if rule.disposition != rulePending {
@@ -80,7 +85,14 @@ func generateRulePrograms(catalog *ruleCatalog, options Config) {
 			continue
 		}
 		if err := rule.loaded.Configure(options.Rule[rule.metadata.ID].Options); err != nil {
-			rule.addError(rule.metadata.ID, "config", rule.metadata.Version, err.Error())
+			var issues *runtime.ConfigIssuesError
+			if errors.As(err, &issues) {
+				for _, issue := range issues.Issues {
+					rule.addError(rule.metadata.ID, "config", rule.metadata.Version, issueMessage(issue), locations.option(rule.metadata.ID, issue.Pointer))
+				}
+			} else {
+				rule.addError(rule.metadata.ID, "config", rule.metadata.Version, err.Error(), locations.option(rule.metadata.ID, ""))
+			}
 			rule.disposition = ruleFailed
 			continue
 		}
@@ -100,7 +112,7 @@ func prepareRulePlans(catalog *ruleCatalog, producers producerCatalog) {
 			continue
 		}
 		metadata := rule.metadata
-		key, keyErr := generatedRulePlanKey(producers.identity, rule.output, metadata.Report, metadata.ExpectNonEmpty, metadata.Suppressions)
+		key, keyErr := generatedRulePlanKey(producers.identity, rule.output, metadata.Report, metadata.ReportConfig, metadata.ExpectNonEmpty, metadata.Suppressions)
 		entry := rule.retained
 		var plan *rulePlan
 		if keyErr == nil && key != "" && entry.planKey == key {
@@ -109,7 +121,7 @@ func prepareRulePlans(catalog *ruleCatalog, producers producerCatalog) {
 		var perr *phaseError
 		if plan == nil {
 			plan, perr = prepareProgram(producers.sources, producers.schemaDecls, producers.namespaces,
-				rule.output, metadata.Report, metadata.ExpectNonEmpty, metadata.Suppressions)
+				rule.output, metadata.Report, metadata.ReportConfig, metadata.ExpectNonEmpty, metadata.Suppressions)
 			if perr == nil && keyErr == nil && key != "" {
 				entry.planKey, entry.plan = key, plan
 			}

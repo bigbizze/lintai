@@ -6,7 +6,7 @@ The CLI automatically reads workspace-root `lintai-suppressions.json` in the `li
 
 Allowance filenames use the reporting document's clean, forward-slash name relative to the workspace, including `..` for an external document. If a relative path cannot be expressed across volumes, they use the clean absolute name. This is independent of where the suppression or lock file is stored. Equivalent relative and absolute names share one allowance and one approval ceiling. Entries that resolve to the same document, rule and assertion are invalid rather than combined. Checks and refreshes leave the file unchanged; recording and pruning write the deterministic spelling, and approval writes it into the lock. Pruning needs coverage of that document from the producer that owns the allowance and from a completed rule that uses that producer. Another producer's coverage alone cannot retire it.
 
-Both plugin factories and `@lintai/client` accept `suppressionsLocation?: string`. Serve initialization uses the same parameter name. Hosts report unused entries through `lintai/analysis`. A stale entry has JSON diagnostic kind `unused_suppression`. Rule errors take exit priority (3); violations and unused suppressions exit 1. Invalid saved policy exits 2 without an enforced lock; locked checks report it as an integrity error with exit 3.
+Both plugin factories and `@lintai/client` accept `suppressionsLocation?: string`. Serve initialization uses the same parameter name. Hosts report unused entries through `lintai/analysis`. A stale entry has JSON diagnostic kind `unused_suppression`. Rule errors take exit priority (3); violations and unused suppressions exit 1. Invalid saved policy exits 2 without an enforced lock; locked checks report it as an integrity error with exit 3. Configuration findings are never suppressed and block writes as rule errors do.
 
 Go embedders bind policy and producers to a session with `engine.Open(engine.Config{...}, producers...)`. `engine.Config` holds the workspace root, rule policy, fact limit, worker and explanation settings, lock selection, and `SuppressionsLocation`. `Session.Check` and refresh methods read suppressions without writing them. To deliberately record or prune allowances, call `Session.UpdateSuppressions(ctx, engine.SuppressionUpdate{...})`: set `All: true` to record every error-severity violation, `Rules: []string{"rule.id"}` to record selected rules, or `Prune: true` to lower stale counts. The request applies only to that operation; `All` and `Rules` are mutually exclusive, and neither can be combined with `Prune`. `engine.Result` exposes `Suppressed`, `UnusedSuppressions`, `SuppressionsPath`, and `SuppressionsWritten`. See the bulk suppressions section above for grouping, recording and lock approval.
 
@@ -61,13 +61,14 @@ export default rule<z.infer<typeof config>>("arch.pure-no-effects")
 | `.facts(fn)` | pure | no | Receives `{ env }`. Returns `Record<string, Array<Array<string \| number \| Name>>>`: extra extensional relations for this rule. Declare each relation in the program with `descr [extensional()]`. Each tuple must match the declared arity. Booleans are not allowed; use the presence of a fact. The callback must be synchronous; returning a Promise is a rule error. |
 | `.program(p)` | pure | yes | A `dl` fragment, or a function `({ env }) => Fragment`. |
 | `.report(...predicates)` | — | yes | One or more predicates defined in the program. Each one needs a `Decl` that names its arguments. Each row is one violation. The first argument is the anchor. |
+| `.reportConfig(...predicates)` | — | no | One or more predicates defined in the program whose rows are problems in this rule's options. Each one needs a `Decl`. The first argument is the entry: an option pointer string. Each row is one `rule_configuration_error`. See [Configuration findings](#configuration-findings). |
 | `.suppression(assertion, { by: [...] })` | — | no | Select stable non-anchor column names whose typed values distinguish suppression groups for this reported predicate. No declaration or `{}` selects none. |
 | `.expectNonEmpty(...predicates)` | — | no | After evaluation, each listed predicate (base, prelude or rule-defined) must have at least one fact. If one is empty, the rule reports a `rule_execution_error` with phase `premise` and no violations. Use this to catch a glob or layer table that stopped matching. |
 | `.message(fn)` | pure | yes | Receives `(row, ctx)`. `row` is keyed by the argument names in the reported predicate's `Decl`. Reading a key that is not an argument name throws, and the error lists the argument names. `ctx.assertion_id` is the reported predicate's name. Must synchronously return a string; a Promise or other value is a rule error. |
 
 ### The anchor
 
-The first argument of a reported predicate is the anchor. It must be an entity ID with eligible producer-supplied location support from a base relation required by the rule. The producer location supplies the diagnostic range. A nonlocatable or ineligible anchor causes a `rule_execution_error` with phase `report`.
+The first argument of a reported predicate is the anchor. It must be an entity ID with eligible producer-supplied location support from a base relation required by the rule. The producer location supplies the diagnostic range. A nonlocatable or ineligible anchor causes a `rule_execution_error` with phase `report`. The first argument of a `.reportConfig()` predicate is an option pointer instead. See [Configuration findings](#configuration-findings).
 
 An anchor also has one producer-supplied tracking key or a null key. The key groups recorded allowances across ordinary edits; it is separate from the analysis entity ID. `.suppression("violation", { by: ["ForbiddenSource"] })` selects typed values from named columns of the reported predicate. Each assertion may have one declaration. Unknown fields, predicates, duplicate or missing column names, and selecting the anchor column fail program analysis. Names, strings, integers and finite floats are distinct typed values. Use stable classifications, not presentation text.
 
@@ -98,7 +99,57 @@ export const config = z.object({
 
 The engine passes the rule's configured options object to `config.parse(value)`. A synchronous Zod schema can validate fields, supply defaults and transform them. The result must be finite, acyclic JSON data. A thrown error, Promise or unrepresentable result yields a configuration diagnostic. Omitting the parser passes the raw options through. The engine deeply freezes a detached copy as `env`.
 
+An option pointer refers to the raw options, not to `env`. For parsers that keep the order of arrays and the names of keys (Zod objects, arrays, defaults and unions without transforms), the two paths are equal. A parser that filters, sorts or renames must carry the raw index into `env` itself.
+
 Initialization, parsing, facts, program generation and message callbacks all run in the pure JavaScript runtime. Rules can import pure packages, relative modules and static JSON at build time. Live data about the application comes from a fact producer with explicit inputs and scope.
+
+### Configuration findings
+
+A rule can report a problem in its own options, such as an entry that names an export that does not exist. Pass the predicate to `.reportConfig()` instead of `.report()`. Each row is one `rule_configuration_error` at the entry in `lintai.toml`.
+
+```ts
+import { dl, optionPointer, rule } from "@lintai/sdk";
+
+// Each configured layer glob must match at least one module.
+export default rule<{ layers: string[] }>("arch.layer-globs-match")
+	.version(1)
+	.facts(({ env }) => ({
+		layer_glob: env.layers.map((glob, index) => [optionPointer("layers", index), glob]),
+	}))
+	.program(dl`
+		Decl layer_glob(Entry, Pattern) descr [extensional()].
+		Decl matched(Entry).
+		matched(Entry) :- layer_glob(Entry, Pattern), ts.module_path(_, File), lintai.glob(File, Pattern).
+		Decl unmatched(Entry, Pattern).
+		unmatched(Entry, Pattern) :- layer_glob(Entry, Pattern), !matched(Entry).
+	`)
+	.reportConfig("unmatched")
+	.message((row) => `The layer glob ${row.Pattern} matches no module`);
+```
+
+With `layers = ["src/domain/**", "src/domian/**"]`, the second glob is reported at `lintai.toml` with the entry `/layers/1`. [Example 52](examples.md#52-report-a-configuration-entry-that-cannot-be-resolved) resolves configured exports with `resolveExportedDecl` and reports the entries that cannot be resolved.
+
+- **The entry.** The first argument of a configuration predicate is a string in JSON Pointer syntax (RFC 6901) into the rule's raw options object: the value of `options` in `[rule."<id>"]`. `""` is the whole options object, `"/writes/1"` is the second element of `writes`, and `"/writes/1/member"` is its `member` key. `optionPointer("writes", 1)` from `@lintai/sdk` builds `"/writes/1"`. It escapes `~` as `~0` and `/` as `~1` in a string segment, accepts a non-negative safe integer as an index, and throws a `TypeError` for any other segment. A first argument that is not a string fails the rule with phase `report` ("entry ... is not an option pointer string"). A string that is not `""`, does not start with `/`, or has a `~` that is not followed by `0` or `1` fails the rule with phase `report` ("entry ... is not a valid option pointer"). The pointer does not need to name a value that exists.
+- **No anchor support.** The entry is not looked up in the producer anchor index, so a configuration predicate does not need a located producer entity. `message(row, ctx)` runs for each row with `ctx.assertion_id` set to the predicate name, and `--explain` attaches the proof, as for violations.
+- **Rules of use.** A predicate must not be passed to both `.report()` and `.reportConfig()`; loading the rule fails with phase `load`. `.suppression()` must not name a configuration predicate; program analysis fails. A rule with only `.reportConfig()` is valid. Rule metadata lists every reported predicate in `reportPredicates`, the `.report()` predicates first, and the configuration predicates in `reportConfigPredicates`, so a lintai CLI that does not know configuration predicates still fails the rule when one has a row.
+- **Location.** lintai resolves the pointer to a range in the `lintai.toml` that the run read. It uses the value at the pointer; otherwise the value at the longest prefix of the pointer that exists, such as `options` itself for a value that `config.parse` supplied as a default; otherwise the key-value or table that defines `options`; otherwise the `[rule."<id>"]` table or the first subtable header or dotted key that creates it. When none exists, for example when the rule has no table, the finding has no location. The location never changes whether the finding is reported, its severity or the exit status.
+- **Severity and exit status.** A configuration finding always has severity `error`, whatever the rule's severity, because the rule is not enforcing that entry at all. A run with a configuration finding and no rule error exits 2. Violations of the same rule are still reported.
+- **Suppressions.** A configuration finding is never suppressed and is not recorded by `--suppress-all` or `--suppress-rule`. It blocks suppression writes as a rule error does, and the rule gets no authority to report or prune unused allowances. Saved allowances still apply to its violations. Fix or remove the entry.
+- **Display.** Text output ends the line with `(option <pointer>)`, or `(options)` for `""`. Hosts report configuration findings through `lintai/analysis` on every linted file.
+
+Rows with equal values are one row. Two rows with the same entry and different other columns are two findings.
+
+Errors from configuration are also located in `lintai.toml`. They keep kind `rule_execution_error`, their phase and exit status 3:
+
+| Error | Location | `config_entry.pointer` |
+|---|---|---|
+| `config.parse` threw an issue list | One error per issue, at the issue path, with the message `option <pointer>: <message>` or `options: <message>` | The issue path |
+| `config.parse` threw anything else, returned a Promise or returned data that is not JSON | The `options` value, or the rule table | `""` |
+| `load` | The element of `[rules].entries` whose text is the entry path, or the `entries` key | absent |
+| Duplicate rule ID (`config`) | The element of `[rules].entries` of each conflicting entry | absent |
+| Unknown rule table (`config`) | The `[rule."<id>"]` table | absent |
+
+An issue list is a thrown object with a non-empty `issues` array in which every item has a string `message` and a `path` array of strings and non-negative safe integers. A Zod 3 or Zod 4 `ZodError` has this shape. The engine sorts the issues by pointer and then by message and removes exact duplicates. Any other thrown value is reported as one error.
 
 ### Fail-closed helpers
 
@@ -125,30 +176,32 @@ Resolves named exports to declarations and reports each way that the evidence ca
 
 | Option | Value |
 |---|---|
-| `entries` | Your predicate with two arguments: a file and an exported name. It has one row for each export to resolve. |
+| `entries` | Your predicate with three arguments: an entry, a file and an exported name. It has one row for each export to resolve. Use `optionPointer()` for the entry when the row comes from an option. |
 | `space` | `dl.name("type")` or `dl.name("value")`: the export space to look in. Any other value throws. |
 | `kinds` | A non-empty array of `Name`, for example `[dl.name("interface"), dl.name("class")]`: the declaration kinds that are acceptable. |
-| `target` | Name of the predicate to define for the resolved declarations. |
-| `issue` | Name of the predicate to define for the reasons that the resolution is not certain. |
+| `target` | Name of the predicate to define for the resolved declarations, with the entry that resolved to each. |
+| `issue` | Name of the predicate to define for the reasons, with the entry that each reason applies to. |
 | `uncertain` | Name of the predicate to define that holds when `issue` has a row. |
 
 The helper defines these predicates:
 
 | Predicate | Arguments | Holds for |
 |---|---|---|
-| `<target>` | `Declaration` | A declaration of one of `kinds` that an entry resolves to. |
-| `<issue>` | `Reason` | Each reason below that applies to at least one entry. |
+| `<target>` | `Entry, Declaration` | A declaration of one of `kinds` that the entry resolves to. |
+| `<issue>` | `Entry, Reason` | Each reason below that applies to the entry. |
 | `<uncertain>` | none | At least one `<issue>` row exists. |
-| `<target>__binding` | `Export` | The export bindings that the entries name. |
-| `<target>__bound` | `File, Name` | The entries that have a binding. |
+| `<target>__binding` | `Entry, Export` | The export bindings that the entries name. |
+| `<target>__bound` | `Entry, File, Name` | The entry rows that have a binding. |
 | `<target>__has_target` | `Export` | The bindings that have a known target. |
+
+The entry is any value. Two `entries` rows with the same entry are one entry for reporting: their issues are reported for that entry, but each row is still checked. A rule that reads hard-coded entries can use a label. A rule that reads its entries from options can report the issues with `.reportConfig()` (see [Configuration findings](#configuration-findings)).
 
 The reasons in `<issue>`:
 
 | Reason | Meaning |
 |---|---|
 | `"missing export"` | An entry names an export that the module does not have in `space`. The helper checks each entry on its own. |
-| `"export inventory incomplete"` | The list of exports of the module is incomplete. |
+| `"export inventory incomplete"` | The list of exports of the module is incomplete. It is reported for each entry in that module. |
 | `"export incomplete"` | The evidence for an export binding is incomplete. |
 | `"missing export target"` | An export binding has no known target declaration. |
 | `"missing or unsupported declaration"` | An export has a target, but it is not a declaration of one of `kinds`. |
@@ -185,7 +238,7 @@ The helper passes through all incompleteness reasons, including reasons added by
 
 #### Example
 
-This rule forbids calls to the declared `write` member of `PublicWriter` in `calls.ts`. It reports a separate row when it cannot establish the policy.
+This rule forbids calls to the declared `write` member of `PublicWriter` in `calls.ts`. It reports a separate row when it cannot establish the policy. The rule reads hard-coded entries, so it labels its one entry `"PublicWriter"` and reports a selection issue at each module in its policy scope. A rule that reads its entries from options reports them as [configuration findings](#configuration-findings) instead.
 
 ```ts
 import { dl, rule } from "@lintai/sdk";
@@ -204,7 +257,7 @@ const signatures = callDeclarationIssues({ sites: "selected", issue: "signature_
 
 const policy = dl`
 	Decl policy_scope(File) descr [extensional()].
-	Decl owner_entry(File, Name) descr [extensional()].
+	Decl owner_entry(Entry, File, Name) descr [extensional()].
 
 	${owners}
 	${calls}
@@ -212,17 +265,17 @@ const policy = dl`
 
 	Decl forbidden(Site).
 	forbidden(S) :- selected(S, _), !selection_uncertain(), ts.call_declaration(S, D),
-		ts.declaration_member(D, O, "write"), owner(O).
+		ts.declaration_member(D, O, "write"), owner(_, O).
 	Decl indeterminate(Anchor, File, Reason).
 	indeterminate(S, F, Reason) :- signature_issue(S, F, Reason).
-	indeterminate(M, F, Reason) :- policy_scope(F), ts.module_path(M, F), selection_issue(Reason).
+	indeterminate(M, F, Reason) :- policy_scope(F), ts.module_path(M, F), selection_issue(_, Reason).
 `;
 
 export default rule("arch.no-writer-write")
 	.version(1)
 	.facts(() => ({
 		policy_scope: [["calls.ts"]],
-		owner_entry: [["contracts.ts", "PublicWriter"]],
+		owner_entry: [["PublicWriter", "contracts.ts", "PublicWriter"]],
 	}))
 	.program(policy)
 	.report("forbidden", "indeterminate")
@@ -607,6 +660,7 @@ lintai serve
 		"version": 1,
 		"severity": "error",
 		"report": ["violation"],
+		"reportConfig": [],
 		"expectNonEmpty": []
 	}],
 	"errors": [
@@ -616,7 +670,7 @@ lintai serve
 }
 ```
 
-`version`, `report` and `expectNonEmpty` come from the loaded rule. The arrays are always present, including an empty `expectNonEmpty`, and preserve the declaration order from the rule. `severity` is `error`, `warning` or `off`: the value of `[rule."<id>"].severity` in `lintai.toml`, `error` by default. It is `error` for every rule when there is no `lintai.toml`. `rules` is sorted by id, then by path. Paths are relative to the workspace root.
+`version`, `report`, `reportConfig` and `expectNonEmpty` come from the loaded rule. `report` lists every reported predicate: the `.report()` predicates, then the `.reportConfig()` predicates. `reportConfig` lists the configuration predicates. The arrays are always present, including an empty `reportConfig` or `expectNonEmpty`, and preserve the declaration order from the rule. `severity` is `error`, `warning` or `off`: the value of `[rule."<id>"].severity` in `lintai.toml`, `error` by default. It is `error` for every rule when there is no `lintai.toml`. `rules` is sorted by id, then by path. Paths are relative to the workspace root.
 
 `lintai rules` reads `lintai.toml` as an optional file, as `check` and `serve` do. A missing file is not an error when a pack is already on disk. Without `--rules-lock`, the command makes sure that the pack is current before it lists the rules; with no `lintai.toml` and no pack, it fails with the "configure [rules].entries" error. See [Automatic rebuild](#automatic-rebuild). With `--rules-lock <path>`, it never rebuilds and verifies that the selected lock approves the exact pack bytes before inspecting any rule. Listing does not check the effective policy or suppression ceiling; `check` and `serve` enforce the full lock before analysis.
 
@@ -767,9 +821,11 @@ Exit codes:
 | Code | Meaning |
 |---|---|
 | 0 | No error diagnostics. |
-| 1 | At least one error-severity violation or unused suppression remains, and no execution failure took priority. |
-| 2 | Invalid arguments, configuration, saved format or suppression policy, including `suppression_policy_mismatch`. |
-| 3 | Integrity or rule execution failure, producer failure or cancellation. Violations from other rules may still be in the output. |
+| 1 | At least one error-severity violation or unused suppression remains, and no configuration finding or execution failure took priority. |
+| 2 | Invalid arguments, configuration, saved format or suppression policy, including `suppression_policy_mismatch`, or at least one `rule_configuration_error` and no execution failure. |
+| 3 | Integrity or rule execution failure, producer failure or cancellation. Other findings may still be in the output. |
+
+Priority is 3, then 2, then 1. A configuration finding means that a rule could not establish its policy for an entry, which is invalid configuration. Exit 2 can therefore come with output: with `--json`, the diagnostics are on standard output as for exits 1 and 3. The summary line for exit 2 is `lintai: <n> configuration errors and <n> violations`. With a rule error it is `lintai: <n> rule errors, <n> configuration errors and <n> violations`. The violation count never includes configuration findings. A `config.parse` failure is still a rule error with exit 3.
 
 ## Linter rules
 
@@ -784,7 +840,7 @@ Each violation message starts with `[rule-id/assertion-id]`. The authoring rules
 
 `lintai/analysis` reports:
 
-- every workspace problem, for example a failed analysis, an integrity error or a malformed `lintai.toml`. The plugin repeats each problem on every file that the host lints, so a file-local disable cannot hide it;
+- every workspace problem, for example a failed analysis, an integrity error, a malformed `lintai.toml`, a rule error or a configuration finding. A problem with a location in `lintai.toml` starts with that location. The plugin repeats each problem on every file that the host lints, so a file-local disable cannot hide it;
 - the notice to save a file, when the host text differs from the saved file;
 - every finding that is not a violation: a rule execution error, an unused suppression and any kind of finding that the plugin does not know;
 - a violation of a rule that has no host rule, for example a rule that was added to the pack after the plugin was created. The message ends with " (restart the linter to configure this rule separately)";
@@ -971,15 +1027,45 @@ Fields:
 
 - `rule_id`
 - `assertion_id`: the reported predicate, or `default` for execution errors
-- `diagnostic_kind`: `architecture_violation`, `rule_execution_error`, or `unused_suppression`
-- `severity`
+- `diagnostic_kind`: `architecture_violation`, `rule_execution_error`, `rule_configuration_error`, or `unused_suppression`
+- `severity`: always `error` for `rule_execution_error` and `rule_configuration_error`
 - `message`
-- `source_location`
-- `entity_identity.semantic_key`: the producer's analysis anchor ID, not the cross-edit suppression tracking key
+- `source_location`: for a `rule_configuration_error` and a located rule error, a range in the configuration file, named relative to the workspace root, for example `lintai.toml`
+- `entity_identity.semantic_key`: the producer's analysis anchor ID, not the cross-edit suppression tracking key; absent for a `rule_configuration_error`
+- `config_entry.pointer`: the option pointer that a `rule_configuration_error` or a rule error from `config.parse` is about; present even when it is `""`
 - `provenance`: `fact_revision` identifies the composed producer facts, with the rule version and producer namespaces
-- `phase`: for execution errors, one of `load`, `config`, `integrity`, `program`, `program_parse`, `program_analysis`, `evaluation`, `premise`, `report`, `message`
-- `explanation`: with `--explain`, the proof of the violation as ground atoms in depth-first order; `!atom` marks a negated premise that holds because the atom is absent
+- `phase`: for execution errors, one of `load`, `config`, `integrity`, `program`, `program_parse`, `program_analysis`, `evaluation`, `premise`, `report`, `message`; absent for a `rule_configuration_error`
+- `explanation`: with `--explain`, the proof of the violation or configuration finding as ground atoms in depth-first order; `!atom` marks a negated premise that holds because the atom is absent
 
-Diagnostic caveat:
+A configuration finding of [example 52](examples.md#52-report-a-configuration-entry-that-cannot-be-resolved):
+
+```json
+{
+  "rule_id": "arch.writes-through-operations",
+  "assertion_id": "unresolved",
+  "diagnostic_kind": "rule_configuration_error",
+  "severity": "error",
+  "message": "This configured write cannot be resolved to an exported function, interface or class declaration: missing export",
+  "source_location": {
+    "file": "lintai.toml",
+    "startLine": 6,
+    "startColumn": 3,
+    "endLine": 6,
+    "endColumn": 49
+  },
+  "config_entry": {
+    "pointer": "/writes/2"
+  },
+  "provenance": {
+    "fact_revision": "sha256:...",
+    "rule_version": 1,
+    "producer_namespaces": ["ts"]
+  }
+}
+```
+
+Diagnostic caveats:
 
 - rule failures surface as `rule_execution_error` diagnostics instead of stopping the whole run
+- `load` errors, duplicate rule IDs, unknown `[rule."<id>"]` tables and `config.parse` failures have a location in `lintai.toml` when lintai can find one. Use `diagnostic_kind`, not the absence of a location, to recognize a rule error
+- a Go caller outside this module cannot build `engine.ConfigLocations`, so its configuration findings and errors have no location but are otherwise the same

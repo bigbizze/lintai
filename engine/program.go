@@ -59,6 +59,10 @@ type violation struct {
 	columns     []string
 	explanation []string
 	by          []string
+	// config is true for a row of a configuration predicate. Its pointer is
+	// the option pointer of the row, and anchor and location are empty.
+	config  bool
+	pointer string
 }
 
 type evalOptions struct {
@@ -85,6 +89,9 @@ type rulePlan struct {
 	reportDecls      []ast.Decl
 	expectSyms       []ast.PredicateSym
 	suppressionRules []suppressionPolicy
+	// configSyms are the reported predicates that are configuration
+	// predicates.
+	configSyms map[ast.PredicateSym]struct{}
 }
 
 type restrictedFactStore struct {
@@ -140,14 +147,17 @@ func (view restrictedFactStore) EstimateFactCount() int {
 }
 
 func evaluateProgram(base factstore.ReadOnlyFactStore, catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym]ast.Decl, anchors map[string]facts.AnchorSupport, reportable map[facts.Predicate]map[string]struct{}, namespaces []string, output runtime.ProgramOutput, report, expectNonEmpty []string, options evalOptions) ([]violation, *phaseError) {
-	plan, perr := prepareProgram(catalog, schemaDecls, namespaces, output, report, expectNonEmpty, nil)
+	plan, perr := prepareProgram(catalog, schemaDecls, namespaces, output, report, nil, expectNonEmpty, nil)
 	if perr != nil {
 		return nil, perr
 	}
 	return plan.evaluate(base, nil, anchors, reportable, options)
 }
 
-func prepareProgram(catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym]ast.Decl, namespaces []string, output runtime.ProgramOutput, report, expectNonEmpty []string, suppressionDeclarations []runtime.SuppressionDeclaration) (*rulePlan, *phaseError) {
+// prepareProgram compiles a generated program. reportConfig lists the
+// reported predicates that are configuration predicates; each one is also in
+// report.
+func prepareProgram(catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym]ast.Decl, namespaces []string, output runtime.ProgramOutput, report, reportConfig, expectNonEmpty []string, suppressionDeclarations []runtime.SuppressionDeclaration) (*rulePlan, *phaseError) {
 	unit, err := parse.Unit(strings.NewReader(splitConstantTerminators(output.Text)))
 	if err != nil {
 		return nil, failPhase("program_parse", "%v", err)
@@ -192,7 +202,15 @@ func prepareProgram(catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym
 		}
 		return reportDecls[i].DeclaredAtom.Predicate.Arity < reportDecls[j].DeclaredAtom.Predicate.Arity
 	})
-	policies, perr := validateSuppressionPolicies(suppressionDeclarations, reportDecls)
+	configSyms := make(map[ast.PredicateSym]struct{}, len(reportConfig))
+	for _, name := range reportConfig {
+		decl, ok := findDecl(unit.Decls, name)
+		if !ok {
+			return nil, failPhase("program_analysis", "reported predicate %q has no Decl in the program", name)
+		}
+		configSyms[decl.DeclaredAtom.Predicate] = struct{}{}
+	}
+	policies, perr := validateSuppressionPolicies(suppressionDeclarations, reportDecls, configSyms)
 	if perr != nil {
 		return nil, perr
 	}
@@ -223,11 +241,11 @@ func prepareProgram(catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym
 	return &rulePlan{
 		info: info, strata: strata, predToStratum: predToStratum, ruleFacts: ruleFacts,
 		basePredicates: basePredicates, reportDecls: reportDecls, expectSyms: expectSyms,
-		suppressionRules: policies,
+		suppressionRules: policies, configSyms: configSyms,
 	}, nil
 }
 
-func generatedRulePlanKey(catalogIdentity string, output runtime.ProgramOutput, report, expectNonEmpty []string, suppressions []runtime.SuppressionDeclaration) (string, error) {
+func generatedRulePlanKey(catalogIdentity string, output runtime.ProgramOutput, report, reportConfig, expectNonEmpty []string, suppressions []runtime.SuppressionDeclaration) (string, error) {
 	relationNames := make([]string, 0, len(output.Facts))
 	for name := range output.Facts {
 		relationNames = append(relationNames, name)
@@ -267,8 +285,8 @@ func generatedRulePlanKey(catalogIdentity string, output runtime.ProgramOutput, 
 		policyRecords[index] = []any{suppression.Assertion, options}
 	}
 	encoded, err := canonical.MarshalStructured([]any{
-		"rule-plan-v1", catalogIdentity, output.Text, factRecords,
-		report, expectNonEmpty, policyRecords,
+		"rule-plan-v2", catalogIdentity, output.Text, factRecords,
+		report, reportConfig, expectNonEmpty, policyRecords,
 	})
 	if err != nil {
 		return "", err
@@ -332,11 +350,21 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 				return nil, failPhase("report", "reported predicate %s has no anchor argument", sym.Symbol)
 			}
 			anchorConstant, _ := atom.Args[0].(ast.Constant)
-			anchor := anchorString(anchorConstant)
-			if _, eligible := eligibleAnchors[anchor]; !eligible {
-				return nil, failPhase("report", "anchor %s of %s has no eligible producer-owned location", anchorConstant, atom)
+			_, config := plan.configSyms[sym]
+			var anchor, pointer string
+			var support facts.AnchorSupport
+			if config {
+				var perr *phaseError
+				if pointer, perr = optionPointer(anchorConstant, atom); perr != nil {
+					return nil, perr
+				}
+			} else {
+				anchor = anchorString(anchorConstant)
+				if _, eligible := eligibleAnchors[anchor]; !eligible {
+					return nil, failPhase("report", "anchor %s of %s has no eligible producer-owned location", anchorConstant, atom)
+				}
+				support = anchors[anchor]
 			}
-			support := anchors[anchor]
 			row := make(map[string]any, len(argNames))
 			typedRow := make([]facts.Value, len(atom.Args))
 			for index, argName := range argNames {
@@ -369,7 +397,7 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 					}
 				}
 			}
-			item := violation{predicate: sym.Symbol, anchor: anchor, location: location, row: row, typedRow: typedRow, columns: append([]string(nil), argNames...), by: by}
+			item := violation{predicate: sym.Symbol, anchor: anchor, location: location, row: row, typedRow: typedRow, columns: append([]string(nil), argNames...), by: by, config: config, pointer: pointer}
 			if options.explain {
 				item.explanation = explain(plan.info, store, atom)
 			}
@@ -493,7 +521,7 @@ func checkPureTimeFunctions(units []parse.SourceUnit) *phaseError {
 	return nil
 }
 
-func validateSuppressionPolicies(declarations []runtime.SuppressionDeclaration, reportDecls []ast.Decl) ([]suppressionPolicy, *phaseError) {
+func validateSuppressionPolicies(declarations []runtime.SuppressionDeclaration, reportDecls []ast.Decl, configSyms map[ast.PredicateSym]struct{}) ([]suppressionPolicy, *phaseError) {
 	reports := make(map[string]ast.Decl, len(reportDecls))
 	for _, declaration := range reportDecls {
 		name := declaration.DeclaredAtom.Predicate.Symbol
@@ -513,6 +541,9 @@ func validateSuppressionPolicies(declarations []runtime.SuppressionDeclaration, 
 		report, reported := reports[declaration.Assertion]
 		if !reported {
 			return nil, failPhase("program_analysis", "suppression declaration names unknown or unreported predicate %q", declaration.Assertion)
+		}
+		if _, config := configSyms[report.DeclaredAtom.Predicate]; config {
+			return nil, failPhase("program_analysis", "configuration predicate %q cannot have a suppression declaration", declaration.Assertion)
 		}
 		options, ok := declaration.Options.(map[string]any)
 		if !ok {
@@ -985,6 +1016,33 @@ func decodeConstant(constant ast.Constant) any {
 		return runtime.Name{Value: strings.TrimPrefix(value, "/")}
 	}
 	return constant.String()
+}
+
+// optionPointer validates the entry of a configuration row: a string constant
+// in JSON Pointer syntax.
+func optionPointer(constant ast.Constant, atom ast.Atom) (string, *phaseError) {
+	if constant.Type != ast.StringType {
+		return "", failPhase("report", "entry %s of %s is not an option pointer string", constant, atom)
+	}
+	pointer, _ := constant.StringValue()
+	if !validOptionPointer(pointer) {
+		return "", failPhase("report", "entry %q of %s is not a valid option pointer", pointer, atom)
+	}
+	return pointer, nil
+}
+
+// validOptionPointer reports whether pointer is "" or starts with "/" and
+// every "~" in it is followed by "0" or "1".
+func validOptionPointer(pointer string) bool {
+	if pointer != "" && pointer[0] != '/' {
+		return false
+	}
+	for index := 0; index < len(pointer); index++ {
+		if pointer[index] == '~' && (index+1 == len(pointer) || (pointer[index+1] != '0' && pointer[index+1] != '1')) {
+			return false
+		}
+	}
+	return true
 }
 
 func anchorString(constant ast.Constant) string {

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -39,6 +40,8 @@ func TestInspectPureBundle(t *testing.T) {
 		{name: "empty report", script: `base.reportPredicates = []; globalThis.LintAIPureModule = {default: base};`, wantError: "missing report", knownID: true},
 		{name: "invalid report", script: `base.reportPredicates = {}; globalThis.LintAIPureModule = {default: base};`, wantError: "report()", knownID: true},
 		{name: "non-string list item", script: `base.reportPredicates = [1]; globalThis.LintAIPureModule = {default: base};`, wantError: "item 0 must be a string", knownID: true},
+		{name: "unreported configuration predicate", script: `base.reportPredicates = ["v"]; base.reportConfigPredicates = ["c"]; globalThis.LintAIPureModule = {default: base};`, wantError: "is not reported", knownID: true},
+		{name: "configuration predicate also reported", script: `base.reportPredicates = ["a", "a"]; base.reportConfigPredicates = ["a"]; globalThis.LintAIPureModule = {default: base};`, wantError: "is passed to both report() and reportConfig()", knownID: true},
 		{name: "invalid expectation", script: `base.expectNonEmptyPredicates = {}; globalThis.LintAIPureModule = {default: base};`, wantError: "expectNonEmpty()", knownID: true},
 		{name: "invalid suppression", script: `base.suppressionDeclarations = "bad"; globalThis.LintAIPureModule = {default: base};`, wantError: "suppression()", knownID: true},
 		{name: "invalid suppression item", script: `base.suppressionDeclarations = [null]; globalThis.LintAIPureModule = {default: base};`, wantError: "assertion string", knownID: true},
@@ -136,15 +139,22 @@ func TestPureConfiguration(t *testing.T) {
 	for _, tc := range []struct {
 		name, parse string
 		valid       bool
+		issues      []ConfigIssue
+		wantError   string
 	}{
-		{"plain JSON", `v => ({items:[v,null,1]})`, true},
-		{"date check", `v => ({isDate:v instanceof Date})`, true},
-		{"date call", `() => Date()`, false}, {"date constructor", `() => new Date()`, false},
-		{"clock", `() => Date.now()`, false}, {"random", `() => Math.random()`, false},
-		{"promise", `async () => ({})`, false}, {"undefined", `() => ({a:undefined})`, false},
-		{"cycle", `() => { const a={}; a.a=a; return a }`, false},
-		{"sparse", `() => Array(2)`, false}, {"symbol", `() => ({[Symbol()]: 1})`, false},
-		{"infinity", `() => [Infinity]`, false}, {"nan", `() => NaN`, false},
+		{"plain JSON", `v => ({items:[v,null,1]})`, true, nil, ""},
+		{"date check", `v => ({isDate:v instanceof Date})`, true, nil, ""},
+		{"date call", `() => Date()`, false, nil, ""}, {"date constructor", `() => new Date()`, false, nil, ""},
+		{"clock", `() => Date.now()`, false, nil, ""}, {"random", `() => Math.random()`, false, nil, ""},
+		{"promise", `async () => ({})`, false, nil, ""}, {"undefined", `() => ({a:undefined})`, false, nil, ""},
+		{"cycle", `() => { const a={}; a.a=a; return a }`, false, nil, ""},
+		{"sparse", `() => Array(2)`, false, nil, ""}, {"symbol", `() => ({[Symbol()]: 1})`, false, nil, ""},
+		{"infinity", `() => [Infinity]`, false, nil, ""}, {"nan", `() => NaN`, false, nil, ""},
+		{name: "issue list", parse: `() => { throw {message: "x", issues: [{path: ["writes", 1, "member"], message: "Required"}, {path: [], message: "Bad"}]} }`,
+			issues: []ConfigIssue{{Pointer: "", Message: "Bad"}, {Pointer: "/writes/1/member", Message: "Required"}}},
+		{name: "negative issue path", parse: `() => { throw {message: "bad", issues: [{path: [-1], message: "Bad"}]} }`},
+		{name: "empty issue list", parse: `() => { throw {message: "bad", issues: []} }`},
+		{name: "impure issue getter", parse: `() => { throw {message: "bad", get issues() { return Date.now() }} }`, wantError: "Date is disabled in the pure runtime"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			code := `var LintAIPureModule={config:{parse:` + tc.parse + `},default:{
@@ -159,6 +169,13 @@ func TestPureConfiguration(t *testing.T) {
 			err = inspection.Rule.Configure(map[string]any{"key": "value"})
 			if (err == nil) != tc.valid {
 				t.Fatalf("config.parse returned %v", err)
+			}
+			var issuesErr *ConfigIssuesError
+			if errors.As(err, &issuesErr) != (tc.issues != nil) || (issuesErr != nil && !slices.Equal(issuesErr.Issues, tc.issues)) {
+				t.Fatalf("config.parse issues: got %#v, want %#v", err, tc.issues)
+			}
+			if tc.wantError != "" && !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("config.parse error %q does not contain %q", err, tc.wantError)
 			}
 			if tc.valid {
 				output, err := inspection.Rule.Program()

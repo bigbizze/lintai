@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/bigbizze/lintai/diagnostics"
 	"github.com/bigbizze/lintai/engine"
 	"github.com/bigbizze/lintai/internal/testpack"
+	"github.com/bigbizze/lintai/internal/workspace"
 	"github.com/bigbizze/lintai/jsonrpc"
 )
 
@@ -135,10 +137,10 @@ func TestServeReportsRulesAndKindsOfARealAnalysis(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	workspace := t.TempDir()
+	root := t.TempDir()
 	write := func(name, contents string) {
 		t.Helper()
-		path := filepath.Join(workspace, filepath.FromSlash(name))
+		path := filepath.Join(root, filepath.FromSlash(name))
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -157,9 +159,17 @@ func TestServeReportsRulesAndKindsOfARealAnalysis(t *testing.T) {
 	rule("b.ts", "arch.off", async, `() => "off"`)
 	rule("c.ts", "arch.quiet", `Decl v(M). v(M) :- ts.module(M), ts.module_path(M, "never.ts").`, `() => "quiet"`)
 	rule("d.ts", "arch.no-async", async, `() => "no async"`)
+	write("lintai-rules/e.ts", "import { dl, rule } from \"@lintai/sdk\";\nexport default rule(\"arch.configured\").version(1)\n\t.program(dl`Decl v(M). v(M) :- ts.module_path(M, \"never.ts\"). Decl problem(Entry). problem(\"/items/0\") :- ts.module_path(_, _).`)\n\t.report(\"v\").reportConfig(\"problem\").message(() => \"configured problem\");\n")
+	write("lintai.toml", "[rule.\"arch.configured\".options]\nitems = [\"x\"]\n")
+	locations, err := workspace.LoadWorkspaceConfig(filepath.Join(root, "lintai.toml"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
 	config := engine.Config{
-		WorkspaceRoot: testpack.Build(t, repo, workspace, "lintai-rules/*.ts"),
+		WorkspaceRoot: testpack.Build(t, repo, root, "lintai-rules/*.ts"),
 		Rule:          map[string]engine.RulePolicy{"arch.off": {Severity: "off"}, "arch.quiet": {Severity: "warning"}},
+
+		ConfigLocations: locations.Locations,
 	}
 	session, err := engine.Open(config, typescript.New(typescript.Options{Files: typescript.FileScopeWalk}))
 	if err != nil {
@@ -180,6 +190,7 @@ func TestServeReportsRulesAndKindsOfARealAnalysis(t *testing.T) {
 	}{
 		{"initialize", InitializeParams{ProtocolVersion: ProtocolVersion, WorkspaceRoot: config.WorkspaceRoot}},
 		{"diagnostics/workspace", map[string]any{}},
+		{"diagnostics/document", map[string]any{"file": "src/b.ts"}},
 	} {
 		payload, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": i + 1, "method": request.method, "params": request.params})
 		if err != nil {
@@ -193,7 +204,7 @@ func TestServeReportsRulesAndKindsOfARealAnalysis(t *testing.T) {
 	}
 	reader := bufio.NewReader(&output)
 	var bodies []string
-	for range 2 {
+	for range 3 {
 		response, err := jsonrpc.ReadResponse(reader)
 		if err != nil || response.Error != nil {
 			t.Fatalf("response: %+v %v", response, err)
@@ -209,7 +220,7 @@ func TestServeReportsRulesAndKindsOfARealAnalysis(t *testing.T) {
 		t.Fatalf("handshake: %s", bodies[0])
 	}
 	// The list is sorted by ID and has the quiet, the disabled and the failed rule.
-	const wantRules = `"rules":[{"id":"arch.broken","severity":"error"},{"id":"arch.no-async","severity":"error"},{"id":"arch.off","severity":"off"},{"id":"arch.quiet","severity":"warning"}]`
+	const wantRules = `"rules":[{"id":"arch.broken","severity":"error"},{"id":"arch.configured","severity":"error"},{"id":"arch.no-async","severity":"error"},{"id":"arch.off","severity":"off"},{"id":"arch.quiet","severity":"warning"}]`
 	if !strings.Contains(bodies[1], wantRules) || !strings.Contains(bodies[1], "rule arch.broken could not run") {
 		t.Fatalf("rules or problems: %s", bodies[1])
 	}
@@ -218,6 +229,21 @@ func TestServeReportsRulesAndKindsOfARealAnalysis(t *testing.T) {
 	for _, kind := range []string{"architecture_violation", "unused_suppression"} {
 		if !strings.Contains(bodies[1], `"kind":"`+kind+`"`) {
 			t.Errorf("no finding of kind %s: %s", kind, bodies[1])
+		}
+	}
+	// A configuration finding is a located problem of every document and a
+	// finding of none.
+	var document DocumentResult
+	if err := json.Unmarshal([]byte(bodies[2]), &document); err != nil {
+		t.Fatal(err)
+	}
+	const problem = "lintai.toml:2:10: [arch.configured/problem] configured problem (option /items/0)"
+	if !slices.Contains(document.Problems, problem) || strings.Contains(bodies[1], "rule_configuration_error") {
+		t.Fatalf("configuration finding of src/b.ts: %s\nworkspace: %s", bodies[2], bodies[1])
+	}
+	for _, finding := range document.Findings {
+		if finding.Kind == string(diagnostics.KindRuleConfigurationError) {
+			t.Fatalf("configuration finding in the findings of src/b.ts: %+v", finding)
 		}
 	}
 }

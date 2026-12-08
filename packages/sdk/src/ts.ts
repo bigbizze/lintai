@@ -8,15 +8,15 @@ const predicateNamePattern = /^[a-z][a-z0-9_]*$/;
  * `<output>__<suffix>`, so `__` is reserved for them.
  */
 export type ResolveExportedDeclOptions = {
-	/** A predicate that you declare with two arguments: file and exported name. */
+	/** A predicate that you declare with three arguments: entry, file and exported name. */
 	readonly entries: string;
 	/** The export space to search: `dl.name("type")` or `dl.name("value")`. */
 	readonly space: Name;
 	/** The declaration kinds that an export may point to, for example `dl.name("interface")`. */
 	readonly kinds: readonly Name[];
-	/** The helper defines `target(Declaration)`. */
+	/** The helper defines `target(Entry, Declaration)`. */
 	readonly target: string;
-	/** The helper defines `issue(Reason)`. */
+	/** The helper defines `issue(Entry, Reason)`. */
 	readonly issue: string;
 	/** The helper defines `uncertain()`. It holds when `issue` has a row. */
 	readonly uncertain: string;
@@ -107,7 +107,8 @@ function fragment(lines: readonly string[]): Fragment {
 
 /**
  * Resolves exported names to declarations and reports each way in which the evidence can be
- * missing. Every `entries` row (file, exported name) is checked on its own.
+ * missing. Every `entries` row (entry, file, exported name) is checked on its own, and each
+ * target and issue row carries the entry that it applies to.
  *
  * Defines `target`, `issue` and `uncertain`, and the internal predicates `target__binding`,
  * `target__bound` and `target__has_target`. The rows of `issue` are one of these reasons:
@@ -124,26 +125,26 @@ export function resolveExportedDecl(options: ResolveExportedDeclOptions): Fragme
 	const issue = predicateName(helper, "issue", given.issue);
 	const uncertain = predicateName(helper, "uncertain", given.uncertain);
 	return fragment([
-		`Decl ${target}__binding(Export).`,
-		`${target}__binding(X) :- ${entries}(F, N), ts.module_path(M, F), ts.module_export(X, M, N, /${space}).`,
-		`Decl ${target}__bound(File, Name).`,
-		`${target}__bound(F, N) :- ${entries}(F, N), ts.module_path(M, F), ts.module_export(_, M, N, /${space}).`,
+		`Decl ${target}__binding(Entry, Export).`,
+		`${target}__binding(E, X) :- ${entries}(E, F, N), ts.module_path(M, F), ts.module_export(X, M, N, /${space}).`,
+		`Decl ${target}__bound(Entry, File, Name).`,
+		`${target}__bound(E, F, N) :- ${entries}(E, F, N), ts.module_path(M, F), ts.module_export(_, M, N, /${space}).`,
 		`Decl ${target}__has_target(Export).`,
-		`${target}__has_target(X) :- ${target}__binding(X), ts.export_target(X, _).`,
-		`Decl ${target}(Declaration).`,
+		`${target}__has_target(X) :- ${target}__binding(_, X), ts.export_target(X, _).`,
+		`Decl ${target}(Entry, Declaration).`,
 		...kinds.map(
 			(kind) =>
-				`${target}(D) :- ${target}__binding(X), ts.export_target(X, D), ts.declaration(D, _, /${kind}).`,
+				`${target}(E, D) :- ${target}__binding(E, X), ts.export_target(X, D), ts.declaration(D, _, /${kind}).`,
 		),
-		`Decl ${issue}(Reason).`,
-		`${issue}("missing export") :- ${entries}(F, N), !${target}__bound(F, N).`,
-		`${issue}("export inventory incomplete") :- ${entries}(F, _), ts.module_path(M, F), ts.module_exports_incomplete(M, _).`,
-		`${issue}("export incomplete") :- ${target}__binding(X), ts.export_incomplete(X, _).`,
-		`${issue}("missing export target") :- ${target}__binding(X), !${target}__has_target(X).`,
-		`${issue}("missing or unsupported declaration") :- ${target}__binding(X), ts.export_target(X, D), !${target}(D).`,
-		`${issue}("declaration incomplete") :- ${target}(D), ts.declaration_metadata_incomplete(D, _).`,
+		`Decl ${issue}(Entry, Reason).`,
+		`${issue}(E, "missing export") :- ${entries}(E, F, N), !${target}__bound(E, F, N).`,
+		`${issue}(E, "export inventory incomplete") :- ${entries}(E, F, _), ts.module_path(M, F), ts.module_exports_incomplete(M, _).`,
+		`${issue}(E, "export incomplete") :- ${target}__binding(E, X), ts.export_incomplete(X, _).`,
+		`${issue}(E, "missing export target") :- ${target}__binding(E, X), !${target}__has_target(X).`,
+		`${issue}(E, "missing or unsupported declaration") :- ${target}__binding(E, X), ts.export_target(X, D), !${target}(E, D).`,
+		`${issue}(E, "declaration incomplete") :- ${target}(E, D), ts.declaration_metadata_incomplete(D, _).`,
 		`Decl ${uncertain}().`,
-		`${uncertain}() :- ${issue}(_).`,
+		`${uncertain}() :- ${issue}(_, _).`,
 	]);
 }
 

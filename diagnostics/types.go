@@ -11,7 +11,16 @@ const (
 	// allows more violations than the run found. Its rule id is the rule
 	// of the entry, and its location is line 1 of the file of the entry.
 	KindUnusedSuppression Kind = "unused_suppression"
+	// KindRuleConfigurationError is a row of a configuration predicate: a problem
+	// in the rule's own options. Its severity is always error and it is never
+	// suppressed.
+	KindRuleConfigurationError Kind = "rule_configuration_error"
 )
+
+// ConfigEntry names the option that a diagnostic is about.
+type ConfigEntry struct {
+	Pointer string `json:"pointer"`
+}
 
 type Severity string
 
@@ -58,6 +67,7 @@ type Diagnostic struct {
 	Message        string          `json:"message"`
 	SourceLocation *SourceLocation `json:"source_location,omitempty"`
 	EntityIdentity *EntityIdentity `json:"entity_identity,omitempty"`
+	ConfigEntry    *ConfigEntry    `json:"config_entry,omitempty"`
 	Provenance     Provenance      `json:"provenance"`
 	Phase          string          `json:"phase,omitempty"`
 	Explanation    []string        `json:"explanation,omitempty"`

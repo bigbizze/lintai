@@ -1,6 +1,9 @@
 [
   {
     "assertion_id": "default",
+    "config_entry": {
+      "pointer": ""
+    },
     "diagnostic_kind": "rule_execution_error",
     "message": "invalid options",
     "phase": "config",

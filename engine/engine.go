@@ -42,6 +42,10 @@ type Config struct {
 	// the default location suppresses nothing. A missing file at a
 	// location that is set is an error, unless a suppression update records.
 	SuppressionsLocation string
+	// ConfigLocations locates rule tables, options and entries in the workspace
+	// configuration file. The zero value locates nothing; findings are then
+	// reported without a location.
+	ConfigLocations ConfigLocations
 }
 
 // SuppressionUpdate is a one-shot write request for UpdateSuppressions.
@@ -382,6 +386,10 @@ func cloneDiagnostics(items []diagnostics.Diagnostic) []diagnostics.Diagnostic {
 			value := *items[i].EntityIdentity
 			cloned[i].EntityIdentity = &value
 		}
+		if items[i].ConfigEntry != nil {
+			value := *items[i].ConfigEntry
+			cloned[i].ConfigEntry = &value
+		}
 		cloned[i].Explanation = append([]string(nil), items[i].Explanation...)
 		cloned[i].Provenance.ProducerNamespaces = append([]string(nil), items[i].Provenance.ProducerNamespaces...)
 	}
@@ -406,6 +414,8 @@ func (e *Session) analyzeWithEvidence(ctx context.Context, mode observe.Mode, st
 		known:      make(map[string]struct{}),
 		coverage:   make(map[string]map[string]map[string]struct{}),
 		assertions: make(map[string]map[string]assertionSchema),
+
+		configFindings: make(map[string]struct{}),
 	}
 	evidence := executionEvidence{reusable: true}
 	if err := ctx.Err(); err != nil {
@@ -452,8 +462,8 @@ func (e *Session) analyzeWithEvidence(ctx context.Context, mode observe.Mode, st
 	if err := ruleCatalog.loadMetadata(ctx, true); err != nil {
 		return Result{}, run, evidence, err
 	}
-	knownRules, loaded := classifyRuleIDs(ruleCatalog)
-	generateRulePrograms(ruleCatalog, config)
+	knownRules, loaded := classifyRuleIDs(ruleCatalog, config.locator())
+	generateRulePrograms(ruleCatalog, config, config.locator())
 	for _, rule := range ruleCatalog.rules {
 		if rule.loadError != nil {
 			run.complete = false
@@ -497,6 +507,9 @@ func (e *Session) analyzeWithEvidence(ctx context.Context, mode observe.Mode, st
 			run.completed[outcome.ruleID] = struct{}{}
 			run.coverage[outcome.ruleID] = outcome.coverage
 			run.assertions[outcome.ruleID] = outcome.assertions
+			if outcome.configFindings > 0 {
+				run.configFindings[outcome.ruleID] = struct{}{}
+			}
 		} else {
 			rule.disposition = ruleFailed
 		}
@@ -526,10 +539,15 @@ func (e *Session) analyzeWithEvidence(ctx context.Context, mode observe.Mode, st
 }
 
 // Severity is presentation policy. Successful outcomes remain available when
-// an enabled rule changes between warning and error.
+// an enabled rule changes between warning and error. A rule with a
+// configuration finding has incomplete evidence for the failed entries, so it
+// gets no coverage for unused suppressions and pruning.
 func assembleSeverity(options Config, result *Result, run *runInfo) {
 	run.evaluated = make(map[string]struct{})
 	for ruleID := range run.completed {
+		if _, failedEntry := run.configFindings[ruleID]; failedEntry {
+			continue
+		}
 		if severityOf(options, ruleID) == diagnostics.SeverityError {
 			run.evaluated[ruleID] = struct{}{}
 		}
@@ -560,6 +578,8 @@ type ruleOutcome struct {
 	findings    []violation
 	coverage    map[string]map[string]struct{}
 	assertions  map[string]assertionSchema
+	// configFindings counts the rows of configuration predicates.
+	configFindings int
 }
 
 type executionEvidence struct {
@@ -655,6 +675,19 @@ func runPreparedRule(rule *ruleRecord, assembled composedFacts, options Config, 
 			outcome.diagnostics = []diagnostics.Diagnostic{errorDiagnostic(rule.metadata.ID, "message", rule.metadata.Version, "", nil, err.Error())}
 			return outcome
 		}
+		if item.config {
+			finding := diagnostics.Diagnostic{
+				RuleID: rule.metadata.ID, AssertionID: item.predicate,
+				DiagnosticKind: diagnostics.KindRuleConfigurationError, Severity: diagnostics.SeverityError,
+				Message:     message,
+				Provenance:  diagnostics.Provenance{RuleVersion: rule.metadata.Version},
+				Explanation: append([]string(nil), item.explanation...),
+			}
+			options.locator().option(rule.metadata.ID, item.pointer).apply(&finding)
+			provisional = append(provisional, finding)
+			outcome.configFindings++
+			continue
+		}
 		location := item.location
 		provisional = append(provisional, diagnostics.Diagnostic{
 			RuleID: rule.metadata.ID, AssertionID: item.predicate,
@@ -718,6 +751,7 @@ func severityOf(options Config, id string) diagnostics.Severity {
 }
 
 func unknownPolicyRules(options Config, known map[string]struct{}) []diagnostics.Diagnostic {
+	locator := options.locator()
 	ids := make([]string, 0)
 	for id := range options.Rule {
 		if _, ok := known[id]; !ok {
@@ -727,7 +761,9 @@ func unknownPolicyRules(options Config, known map[string]struct{}) []diagnostics
 	sort.Strings(ids)
 	result := make([]diagnostics.Diagnostic, 0, len(ids))
 	for _, id := range ids {
-		result = append(result, errorDiagnostic(id, "config", 0, "", nil, fmt.Sprintf("policy is configured for rule %q, but no loaded rule has this id", id)))
+		item := errorDiagnostic(id, "config", 0, "", nil, fmt.Sprintf("policy is configured for rule %q, but no loaded rule has this id", id))
+		locator.ruleTable(id).apply(&item)
+		result = append(result, item)
 	}
 	return result
 }
@@ -769,6 +805,16 @@ func compareDiagnostics(left, right diagnostics.Diagnostic) int {
 		rightAnchor = right.EntityIdentity.SemanticKey
 	}
 	if c := strings.Compare(leftAnchor, rightAnchor); c != 0 {
+		return c
+	}
+	leftPointer, rightPointer := "", ""
+	if left.ConfigEntry != nil {
+		leftPointer = left.ConfigEntry.Pointer
+	}
+	if right.ConfigEntry != nil {
+		rightPointer = right.ConfigEntry.Pointer
+	}
+	if c := strings.Compare(leftPointer, rightPointer); c != 0 {
 		return c
 	}
 	if c := strings.Compare(left.Phase, right.Phase); c != 0 {

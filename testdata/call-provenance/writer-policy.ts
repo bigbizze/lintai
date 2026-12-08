@@ -5,11 +5,11 @@ export default rule("arch.no-writer-write")
 	.version(1)
 	.facts(() => ({
 		policy_scope: [["calls.ts"]],
-		owner_entry: [["contracts.ts", "PublicWriter"]],
+		owner_entry: [["PublicWriter", "contracts.ts", "PublicWriter"]],
 	}))
 	.program(dl`
 		Decl policy_scope(File) descr [extensional()].
-		Decl owner_entry(File, Name) descr [extensional()].
+		Decl owner_entry(Entry, File, Name) descr [extensional()].
 
 		${resolveExportedDecl({
 			entries: "owner_entry",
@@ -24,10 +24,10 @@ export default rule("arch.no-writer-write")
 
 		Decl forbidden(Site).
 		forbidden(S) :- selected(S, _), !selection_uncertain(), ts.call_declaration(S, D),
-			ts.declaration_member(D, O, "write"), owner(O).
+			ts.declaration_member(D, O, "write"), owner(_, O).
 		Decl indeterminate(Anchor, File, Reason).
 		indeterminate(S, F, Reason) :- signature_issue(S, F, Reason).
-		indeterminate(M, F, Reason) :- policy_scope(F), ts.module_path(M, F), selection_issue(Reason).
+		indeterminate(M, F, Reason) :- policy_scope(F), ts.module_path(M, F), selection_issue(_, Reason).
 	`)
 	.report("forbidden", "indeterminate")
 	.message((row, ctx) =>

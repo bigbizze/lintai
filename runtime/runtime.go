@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,9 @@ import (
 	"math"
 	"reflect"
 	"regexp"
+	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/dop251/goja"
 )
@@ -24,6 +28,7 @@ type LoadedRule struct {
 	detach       goja.Callable
 	env          goja.Value
 	strictRowFn  goja.Callable
+	configIssues goja.Callable
 }
 
 // SuppressionDeclaration is raw rule metadata. Its option shape is validated
@@ -35,11 +40,30 @@ type SuppressionDeclaration struct {
 
 // RuleMetadata is the declarative part of a rule catalog entry.
 type RuleMetadata struct {
-	ID             string
-	Version        int
-	Report         []string
+	ID      string
+	Version int
+	// Report lists every reported predicate: the report() predicates, then
+	// the reportConfig() predicates.
+	Report []string
+	// ReportConfig lists the configuration predicates. Each one is also in
+	// Report.
+	ReportConfig   []string
 	ExpectNonEmpty []string
 	Suppressions   []SuppressionDeclaration
+}
+
+// ConfigIssuesError is a config.parse failure that lists its issues.
+type ConfigIssuesError struct {
+	Message string        // the thrown message
+	Issues  []ConfigIssue // sorted by pointer, then message; no duplicates; never empty
+}
+
+func (e *ConfigIssuesError) Error() string { return e.Message }
+
+// ConfigIssue is one issue of a ConfigIssuesError.
+type ConfigIssue struct {
+	Pointer string // JSON pointer built from the issue path
+	Message string
 }
 
 // ProgramOutput is what the pure phase of a rule produces before evaluation.
@@ -178,6 +202,13 @@ func decodeRuleMetadata(vm *goja.Runtime, decoded *decodedRule) (err error) {
 	if len(metadata.Report) == 0 {
 		return fmt.Errorf("rule is missing report()")
 	}
+	metadata.ReportConfig, err = stringList(ruleObject.Get("reportConfigPredicates"))
+	if err != nil {
+		return fmt.Errorf("reportConfig(): %w", err)
+	}
+	if err := checkReportConfig(metadata.Report, metadata.ReportConfig); err != nil {
+		return err
+	}
 	metadata.ExpectNonEmpty, err = stringList(ruleObject.Get("expectNonEmptyPredicates"))
 	if err != nil {
 		return fmt.Errorf("expectNonEmpty(): %w", err)
@@ -185,6 +216,31 @@ func decodeRuleMetadata(vm *goja.Runtime, decoded *decodedRule) (err error) {
 	metadata.Suppressions, err = suppressionDeclarations(vm, ruleObject.Get("suppressionDeclarations"))
 	if err != nil {
 		return fmt.Errorf("suppression(): %w", err)
+	}
+	return nil
+}
+
+// checkReportConfig requires every configuration predicate to be reported
+// once. The SDK concatenates the report() and reportConfig() lists, so a
+// predicate passed to both appears twice in report.
+func checkReportConfig(report, reportConfig []string) error {
+	reported := make(map[string]int, len(report))
+	for _, predicate := range report {
+		reported[predicate]++
+	}
+	seen := make(map[string]struct{}, len(reportConfig))
+	for _, predicate := range reportConfig {
+		if _, duplicate := seen[predicate]; duplicate {
+			return fmt.Errorf("reportConfig() predicate %q is listed twice", predicate)
+		}
+		seen[predicate] = struct{}{}
+		switch reported[predicate] {
+		case 0:
+			return fmt.Errorf("reportConfig() predicate %q is not reported", predicate)
+		case 1:
+		default:
+			return fmt.Errorf("predicate %q is passed to both report() and reportConfig()", predicate)
+		}
 	}
 	return nil
 }
@@ -221,6 +277,30 @@ func Inspect(ctx context.Context, code string) (RuleInspection, error) {
 				return freeze(out);
 			}
 		})();
+		const lintaiConfigIssues = (() => {
+			const {isArray} = Array, {isSafeInteger} = Number;
+			return function issues(thrown) {
+				if (thrown === null || typeof thrown !== "object") return null;
+				const list = thrown.issues;
+				if (!isArray(list) || list.length === 0) return null;
+				const out = [];
+				for (let i = 0; i < list.length; i++) {
+					const item = list[i];
+					if (item === null || typeof item !== "object") return null;
+					const message = item.message, path = item.path;
+					if (typeof message !== "string" || !isArray(path)) return null;
+					const segments = [];
+					for (let j = 0; j < path.length; j++) {
+						const segment = path[j];
+						if (typeof segment === "number" && isSafeInteger(segment) && segment >= 0) segments[j] = segment === 0 ? 0 : segment;
+						else if (typeof segment === "string") segments[j] = segment;
+						else return null;
+					}
+					out[i] = [segments, message];
+				}
+				return out;
+			};
+		})();
 		function lintaiStrictRow(row) {
 			return new Proxy(row, {
 				get(target, key) {
@@ -236,6 +316,7 @@ func Inspect(ctx context.Context, code string) (RuleInspection, error) {
 	}
 	detach, _ := goja.AssertFunction(vm.Get("lintaiDetach"))
 	strictRowFn, _ := goja.AssertFunction(vm.Get("lintaiStrictRow"))
+	configIssues, _ := goja.AssertFunction(vm.Get("lintaiConfigIssues"))
 	var decoded decodedRule
 	err := inVM(vm, func() error {
 		if _, err := vm.RunString(code); err != nil {
@@ -257,6 +338,7 @@ func Inspect(ctx context.Context, code string) (RuleInspection, error) {
 		detach:       detach,
 		stop:         stop,
 		strictRowFn:  strictRowFn,
+		configIssues: configIssues,
 	}
 	keepRuntime = true
 	return result, nil
@@ -371,7 +453,8 @@ func suppressionDeclarations(vm *goja.Runtime, value goja.Value) ([]SuppressionD
 
 func (r *LoadedRule) Close() { r.stop() }
 
-// Configure validates options in the rule's VM, then detaches and freezes the result.
+// Configure validates options in the rule's VM, then detaches and freezes the
+// result. A parser that throws an issue list gives a *ConfigIssuesError.
 func (r *LoadedRule) Configure(options map[string]any) error {
 	if options == nil {
 		options = map[string]any{}
@@ -384,12 +467,61 @@ func (r *LoadedRule) Configure(options map[string]any) error {
 		if r.parseConfig != nil {
 			input, err = r.parseConfig(r.config, input)
 			if err != nil {
+				if ex, ok := err.(*goja.Exception); ok {
+					issuesErr, readErr := r.configIssuesError(ex)
+					if readErr != nil {
+						return readErr
+					}
+					if issuesErr != nil {
+						return issuesErr
+					}
+				}
 				return err
 			}
 		}
 		r.env, err = r.detach(goja.Undefined(), input)
 		return err
 	})
+}
+
+// configIssuesError reads the issue list of a thrown value. It runs inside
+// inVM, because reading the issues can run rule getters. It returns nil when
+// the value is not an issue list with at least one issue.
+func (r *LoadedRule) configIssuesError(ex *goja.Exception) (*ConfigIssuesError, error) {
+	result, err := r.configIssues(goja.Undefined(), ex.Value())
+	if err != nil {
+		return nil, err
+	}
+	items, ok := result.Export().([]any)
+	if !ok || len(items) == 0 {
+		return nil, nil
+	}
+	issues := make([]ConfigIssue, 0, len(items))
+	for _, item := range items {
+		pair := item.([]any)
+		segments := pair[0].([]any)
+		var pointer strings.Builder
+		for _, segment := range segments {
+			pointer.WriteByte('/')
+			switch typed := segment.(type) {
+			case string:
+				pointer.WriteString(strings.ReplaceAll(strings.ReplaceAll(typed, "~", "~0"), "/", "~1"))
+			case int64:
+				pointer.WriteString(strconv.FormatInt(typed, 10))
+			case float64:
+				pointer.WriteString(strconv.FormatInt(int64(typed), 10))
+			default:
+				return nil, nil
+			}
+		}
+		issues = append(issues, ConfigIssue{Pointer: pointer.String(), Message: pair[1].(string)})
+	}
+	slices.SortFunc(issues, func(a, b ConfigIssue) int {
+		return cmp.Or(cmp.Compare(a.Pointer, b.Pointer), cmp.Compare(a.Message, b.Message))
+	})
+	message := "rule threw an exception whose message could not be read"
+	r.runtime.Try(func() { message = ex.Error() })
+	return &ConfigIssuesError{Message: message, Issues: slices.Compact(issues)}, nil
 }
 
 func fragmentText(vm *goja.Runtime, value goja.Value) (string, bool) {

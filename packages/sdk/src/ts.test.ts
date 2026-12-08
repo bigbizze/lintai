@@ -21,24 +21,24 @@ test("resolveExportedDecl generates the program of the specification", () => {
 	assert.equal(
 		resolveExportedDecl(resolveOptions).text,
 		program(
-			"Decl owner__binding(Export).",
-			"owner__binding(X) :- owner_entry(F, N), ts.module_path(M, F), ts.module_export(X, M, N, /type).",
-			"Decl owner__bound(File, Name).",
-			"owner__bound(F, N) :- owner_entry(F, N), ts.module_path(M, F), ts.module_export(_, M, N, /type).",
+			"Decl owner__binding(Entry, Export).",
+			"owner__binding(E, X) :- owner_entry(E, F, N), ts.module_path(M, F), ts.module_export(X, M, N, /type).",
+			"Decl owner__bound(Entry, File, Name).",
+			"owner__bound(E, F, N) :- owner_entry(E, F, N), ts.module_path(M, F), ts.module_export(_, M, N, /type).",
 			"Decl owner__has_target(Export).",
-			"owner__has_target(X) :- owner__binding(X), ts.export_target(X, _).",
-			"Decl owner(Declaration).",
-			"owner(D) :- owner__binding(X), ts.export_target(X, D), ts.declaration(D, _, /interface).",
-			"owner(D) :- owner__binding(X), ts.export_target(X, D), ts.declaration(D, _, /class).",
-			"Decl selection_issue(Reason).",
-			'selection_issue("missing export") :- owner_entry(F, N), !owner__bound(F, N).',
-			'selection_issue("export inventory incomplete") :- owner_entry(F, _), ts.module_path(M, F), ts.module_exports_incomplete(M, _).',
-			'selection_issue("export incomplete") :- owner__binding(X), ts.export_incomplete(X, _).',
-			'selection_issue("missing export target") :- owner__binding(X), !owner__has_target(X).',
-			'selection_issue("missing or unsupported declaration") :- owner__binding(X), ts.export_target(X, D), !owner(D).',
-			'selection_issue("declaration incomplete") :- owner(D), ts.declaration_metadata_incomplete(D, _).',
+			"owner__has_target(X) :- owner__binding(_, X), ts.export_target(X, _).",
+			"Decl owner(Entry, Declaration).",
+			"owner(E, D) :- owner__binding(E, X), ts.export_target(X, D), ts.declaration(D, _, /interface).",
+			"owner(E, D) :- owner__binding(E, X), ts.export_target(X, D), ts.declaration(D, _, /class).",
+			"Decl selection_issue(Entry, Reason).",
+			'selection_issue(E, "missing export") :- owner_entry(E, F, N), !owner__bound(E, F, N).',
+			'selection_issue(E, "export inventory incomplete") :- owner_entry(E, F, _), ts.module_path(M, F), ts.module_exports_incomplete(M, _).',
+			'selection_issue(E, "export incomplete") :- owner__binding(E, X), ts.export_incomplete(X, _).',
+			'selection_issue(E, "missing export target") :- owner__binding(E, X), !owner__has_target(X).',
+			'selection_issue(E, "missing or unsupported declaration") :- owner__binding(E, X), ts.export_target(X, D), !owner(E, D).',
+			'selection_issue(E, "declaration incomplete") :- owner(E, D), ts.declaration_metadata_incomplete(D, _).',
 			"Decl selection_uncertain().",
-			"selection_uncertain() :- selection_issue(_).",
+			"selection_uncertain() :- selection_issue(_, _).",
 		),
 	);
 });
@@ -53,29 +53,29 @@ test("resolveExportedDecl writes every option into the program", () => {
 		uncertain: "u",
 	}).text;
 	for (const line of [
-		"Decl t__binding(Export).",
-		"t__binding(X) :- e(F, N), ts.module_path(M, F), ts.module_export(X, M, N, /value).",
-		"t__bound(F, N) :- e(F, N), ts.module_path(M, F), ts.module_export(_, M, N, /value).",
-		"t(D) :- t__binding(X), ts.export_target(X, D), ts.declaration(D, _, /enum).",
-		'i("missing export") :- e(F, N), !t__bound(F, N).',
-		'i("missing or unsupported declaration") :- t__binding(X), ts.export_target(X, D), !t(D).',
+		"Decl t__binding(Entry, Export).",
+		"t__binding(E, X) :- e(E, F, N), ts.module_path(M, F), ts.module_export(X, M, N, /value).",
+		"t__bound(E, F, N) :- e(E, F, N), ts.module_path(M, F), ts.module_export(_, M, N, /value).",
+		"t(E, D) :- t__binding(E, X), ts.export_target(X, D), ts.declaration(D, _, /enum).",
+		'i(E, "missing export") :- e(E, F, N), !t__bound(E, F, N).',
+		'i(E, "missing or unsupported declaration") :- t__binding(E, X), ts.export_target(X, D), !t(E, D).',
 		"Decl u().",
-		"u() :- i(_).",
+		"u() :- i(_, _).",
 	]) {
 		assert.ok(text.split("\n").includes(line), `missing line: ${line}`);
 	}
 	assert.ok(!text.includes("owner") && !text.includes("selection"));
-	assert.equal(text.split("\n").filter((line) => line.startsWith("t(D)")).length, 1);
+	assert.equal(text.split("\n").filter((line) => line.startsWith("t(E, D)")).length, 1);
 });
 
 test("resolveExportedDecl writes one clause for each distinct kind, in order", () => {
 	const kinds = [dl.name("class"), dl.name("interface"), dl.name("class")];
 	const clauses = resolveExportedDecl({ ...resolveOptions, kinds })
 		.text.split("\n")
-		.filter((line) => line.startsWith("owner(D)"));
+		.filter((line) => line.startsWith("owner(E, D)"));
 	assert.deepEqual(clauses, [
-		"owner(D) :- owner__binding(X), ts.export_target(X, D), ts.declaration(D, _, /class).",
-		"owner(D) :- owner__binding(X), ts.export_target(X, D), ts.declaration(D, _, /interface).",
+		"owner(E, D) :- owner__binding(E, X), ts.export_target(X, D), ts.declaration(D, _, /class).",
+		"owner(E, D) :- owner__binding(E, X), ts.export_target(X, D), ts.declaration(D, _, /interface).",
 	]);
 });
 
