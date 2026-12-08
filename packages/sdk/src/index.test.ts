@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { type RuleConfig, dl, rule } from "./index.js";
+import { type RuleConfig, dl, optionPointer, rule } from "./index.js";
 
 test("dl escapes strings for Mangle", () => {
 	const value = "a\"b'c\\d\ne\tf\u0001g\u007fé😀";
@@ -50,6 +50,24 @@ test("rule rejects the id that is reserved for the host rule lintai/analysis", (
 		"arch.analysis",
 	]) {
 		assert.equal(rule(id).id, id);
+	}
+});
+
+test("optionPointer escapes keys and accepts only non-negative safe integer indexes", () => {
+	assert.equal(optionPointer("a/b", "c~d", 0), "/a~1b/c~0d/0");
+	assert.equal(optionPointer(), "");
+	for (const value of [-1, 1.5, Number.NaN, 2 ** 53]) {
+		assert.throws(() => optionPointer("writes", value), TypeError);
+	}
+});
+
+test("configuration predicates are reported after the ordinary predicates in either call order", () => {
+	for (const definition of [
+		rule("arch.config").reportConfig("c").report("v"),
+		rule("arch.config").report("v").reportConfig("c"),
+	]) {
+		assert.deepEqual(definition.reportPredicates, ["v", "c"]);
+		assert.deepEqual(definition.reportConfigPredicates, ["c"]);
 	}
 });
 

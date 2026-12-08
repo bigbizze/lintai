@@ -1,0 +1,7 @@
+[rule."arch.writes-through-operations".options]
+operationGlobs = ["src/payments/**"]
+writes = [
+  { file = "src/db/client.ts", name = "insert" },
+  { file = "src/db/client.ts", type = "Writes", member = "insert" },
+  { file = "src/db/client.ts", name = "remove" },
+]

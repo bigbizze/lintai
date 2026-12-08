@@ -2,9 +2,9 @@ import { dl, rule } from "@lintai/sdk";
 import { resolveExportedDecl } from "@lintai/sdk/ts";
 
 const program = dl`
-	Decl write_decl(File, Name) descr [extensional()].
-	Decl write_owner_decl(File, Type) descr [extensional()].
-	Decl write_member(Type, Member) descr [extensional()].
+	Decl write_decl(Entry, File, Name) descr [extensional()].
+	Decl write_owner_decl(Entry, File, Type) descr [extensional()].
+	Decl write_member(Entry, Member) descr [extensional()].
 	Decl operation_glob(Pattern) descr [extensional()].
 	Decl allowed(File).
 	allowed(File) :- ts.site(_, File), operation_glob(Pattern), lintai.glob(File, Pattern).
@@ -12,7 +12,7 @@ const program = dl`
 		entries: "write_decl",
 		space: dl.name("value"),
 		kinds: [dl.name("function"), dl.name("variable")],
-		target: "write_target",
+		target: "write_value",
 		issue: "write_issue",
 		uncertain: "write_uncertain",
 	})}
@@ -24,17 +24,18 @@ const program = dl`
 		issue: "write_owner_issue",
 		uncertain: "write_owner_uncertain",
 	})}
+	Decl write_target(Declaration).
+	write_target(D) :- write_value(_, D).
 	write_target(Member) :-
-		write_owner(Owner), ts.declaration(Owner, Type, _), write_member(Type, Name),
-		ts.declaration_member(Member, Owner, Name).
-	Decl write_member_found(Type, Name).
-	write_member_found(Type, Name) :-
-		write_owner(Owner), ts.declaration(Owner, Type, _), write_member(Type, Name), ts.declaration_member(_, Owner, Name).
+		write_owner(E, Owner), write_member(E, Name), ts.declaration_member(Member, Owner, Name).
+	Decl write_member_found(Entry, Name).
+	write_member_found(E, Name) :-
+		write_owner(E, Owner), write_member(E, Name), ts.declaration_member(_, Owner, Name).
 
 	Decl write_variable(Declaration).
 	write_variable(D) :- write_target(D), ts.declaration(D, _, /variable).
 	Decl write_variable_module(Declaration, Module).
-	write_variable_module(D, M) :- write_decl(File, Name), ts.module_path(M, File),
+	write_variable_module(D, M) :- write_decl(_, File, Name), ts.module_path(M, File),
 		ts.module_export(X, M, Name, /value), ts.export_target(X, D), write_variable(D).
 	Decl write_fn(Fn).
 	write_fn(Fn) :- write_variable(D), ts.declaration_initializer_fn(D, Fn).
@@ -51,24 +52,24 @@ const program = dl`
 	violation(Site, File) :-
 		ts.call_edge(Site, Fn), write_fn(Fn), ts.site(Site, File), !allowed(File).
 	Decl unresolved(Module, Reason).
-	unresolved(M, Reason) :- write_decl(File, _), ts.module_path(M, File), write_issue(Reason).
-	unresolved(M, Reason) :- write_owner_decl(File, _), ts.module_path(M, File), write_owner_issue(Reason).
-	unresolved(M, "missing member") :- write_owner_decl(File, Type), ts.module_path(M, File),
-		write_owner(Owner), ts.declaration(Owner, Type, _), write_member(Type, Name), !write_member_found(Type, Name).
+	unresolved(M, Reason) :- write_decl(E, File, _), ts.module_path(M, File), write_issue(E, Reason).
+	unresolved(M, Reason) :- write_owner_decl(E, File, _), ts.module_path(M, File), write_owner_issue(E, Reason).
+	unresolved(M, "missing member") :- write_owner_decl(E, File, _), ts.module_path(M, File),
+		write_owner(E, Owner), write_member(E, Name), !write_member_found(E, Name).
 	unresolved(M, "unsupported variable initializer") :- write_variable_module(D, M), ts.declaration_initializer_fn_incomplete(D, _).
 	unresolved(M, "variable is not a function") :- write_variable_module(D, M), !write_variable_classified(D).
 `;
 
 // Configured writes, including const arrow and function-expression exports, are called only from operations.
 export default rule("semantic.writes-through-operations")
-	.version(4)
+	.version(5)
 	.facts(() => ({
 		write_decl: [
-			["src/store.ts", "insert"],
-			["src/store.ts", "insertExpression"],
-			["src/store.ts", "insertSatisfies"],
-			["src/store.ts", "insertAnnotated"],
-			["src/store.ts", "insertMemo"],
+			["insert", "src/store.ts", "insert"],
+			["insertExpression", "src/store.ts", "insertExpression"],
+			["insertSatisfies", "src/store.ts", "insertSatisfies"],
+			["insertAnnotated", "src/store.ts", "insertAnnotated"],
+			["insertMemo", "src/store.ts", "insertMemo"],
 		],
 		write_owner_decl: [],
 		write_member: [],

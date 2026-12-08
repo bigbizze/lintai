@@ -262,23 +262,39 @@ func findings(items []diagnostics.Diagnostic) []Finding {
 	return out
 }
 
+// problemStrings formats workspace problems. A located problem starts with
+// its location. A rule error starts with "[lintai] ", before the location.
 func problemStrings(items []diagnostics.Diagnostic) []string {
 	problems := []string{}
 	for _, item := range items {
+		location := ""
 		if item.SourceLocation != nil {
-			continue
+			location = fmt.Sprintf("%s:%d:%d: ", item.SourceLocation.File, item.SourceLocation.StartLine, item.SourceLocation.StartColumn)
 		}
 		if item.DiagnosticKind != diagnostics.KindRuleExecutionError {
-			problems = append(problems, fmt.Sprintf("[%s/%s] %s", item.RuleID, item.AssertionID, item.Message))
+			problems = append(problems, fmt.Sprintf("%s[%s/%s] %s%s", location, item.RuleID, item.AssertionID, item.Message, ConfigEntrySuffix(item)))
 			continue
 		}
 		phase := ""
 		if item.Phase != "" {
 			phase = fmt.Sprintf(" (phase %s)", item.Phase)
 		}
-		problems = append(problems, fmt.Sprintf("[lintai] rule %s could not run%s: %s", item.RuleID, phase, item.Message))
+		problems = append(problems, fmt.Sprintf("[lintai] %srule %s could not run%s: %s", location, item.RuleID, phase, item.Message))
 	}
 	return problems
+}
+
+// ConfigEntrySuffix returns the text that ends the display line of a
+// rule_configuration_error: " (options)" for the pointer "" and
+// " (option <pointer>)" otherwise. It is empty for other diagnostics.
+func ConfigEntrySuffix(item diagnostics.Diagnostic) string {
+	if item.DiagnosticKind != diagnostics.KindRuleConfigurationError || item.ConfigEntry == nil {
+		return ""
+	}
+	if item.ConfigEntry.Pointer == "" {
+		return " (options)"
+	}
+	return " (option " + item.ConfigEntry.Pointer + ")"
 }
 
 func (s *Server) logWarnings(warnings []string) {
