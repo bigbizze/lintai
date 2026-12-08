@@ -368,6 +368,19 @@ test("routing: lintai/<id> shows its violations and analysis shows everything el
 	assert.ok(edited.analysis.some((message) => /does not match the analyzed text/.test(message)));
 });
 
+test("a located configuration problem is reported through analysis while lintai/<id> is off", (t) => {
+	const problem =
+		"lintai.toml:8:3: [arch.a/unresolved] This configured write cannot be resolved: missing export (option /writes/1)";
+	const space = workspace(t, {
+		listing: { rules: [listed("arch.a")], errors: [] },
+		document: { problems: [problem], sourceDigest: "", findings: [] },
+	});
+	const rules = live(t, space);
+	assert.deepEqual(visit(rules, space.source("a.ts"), undefined, ["analysis"]), {
+		analysis: [`[lintai] Workspace ${space.root}: ${problem}`],
+	});
+});
+
 test("findings are reported in the order lintai returned them, not grouped by rule", (t) => {
 	// Oxlint emits diagnostics in rule registration order and each rule's report
 	// order, so grouping by rule would reorder a file's findings.

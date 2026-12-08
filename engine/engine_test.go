@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/bigbizze/lintai/diagnostics"
 	"github.com/bigbizze/lintai/facts"
 	"github.com/bigbizze/lintai/internal/testpack"
+	"github.com/bigbizze/lintai/internal/workspace"
 	"github.com/bigbizze/lintai/observe"
 	"github.com/bigbizze/lintai/runtime"
 )
@@ -81,6 +83,22 @@ func TestRuleErrorPhases(t *testing.T) {
 	.report("v").message(() => "x");`,
 		},
 		{
+			name:    "config-entry-not-string",
+			phase:   "report",
+			message: "is not an option pointer string",
+			source: `export default rule("t.config-name").version(1)
+	.program(dl` + "`" + `Decl v(F). v(F) :- ts.module(F). Decl problem(Entry). problem(/writes) :- ts.module(_).` + "`" + `)
+	.report("v").reportConfig("problem").message(() => "x");`,
+		},
+		{
+			name:    "config-entry-not-pointer",
+			phase:   "report",
+			message: "is not a valid option pointer",
+			source: `export default rule("t.config-pointer").version(1)
+	.program(dl` + "`" + `Decl v(F). v(F) :- ts.module(F). Decl problem(Entry). problem("writes/0") :- ts.module(_).` + "`" + `)
+	.report("v").reportConfig("problem").message(() => "x");`,
+		},
+		{
 			name:    "message-throws",
 			phase:   "message",
 			message: "message exploded",
@@ -110,13 +128,15 @@ func TestRuleErrorPhases(t *testing.T) {
 		byRule[item.RuleID] = append(byRule[item.RuleID], item)
 	}
 	ruleIDs := map[string]string{
-		"program-throws":          "t.program-throws",
-		"parse":                   "t.parse",
-		"redefine-prelude":        "t.redefine",
-		"fact-limit":              "t.limit",
-		"premise":                 "t.premise",
-		"anchor-without-location": "t.report",
-		"message-throws":          "t.message",
+		"program-throws":           "t.program-throws",
+		"parse":                    "t.parse",
+		"redefine-prelude":         "t.redefine",
+		"fact-limit":               "t.limit",
+		"premise":                  "t.premise",
+		"anchor-without-location":  "t.report",
+		"message-throws":           "t.message",
+		"config-entry-not-string":  "t.config-name",
+		"config-entry-not-pointer": "t.config-pointer",
 	}
 	for _, item := range cases {
 		got := byRule[ruleIDs[item.name]]
@@ -246,11 +266,18 @@ func TestDeclaredWriterCapabilityPolicy(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					const owners = `owner_entry: [["contracts.ts", "PublicWriter"]],`
+					// The helper rule gives the second row the label of the first, so it also proves
+					// that each row is checked on its own when rows share an entry.
+					owners, replacement := `owner_entry: [["PublicWriter", "contracts.ts", "PublicWriter"]],`,
+						`owner_entry: [["PublicWriter", "contracts.ts", "PublicWriter"], ["PublicWriter", "contracts.ts", "MissingWriter"]],`
+					if ruleFile == "writer-policy-manual.ts" {
+						owners, replacement = `owner_entry: [["contracts.ts", "PublicWriter"]],`,
+							`owner_entry: [["contracts.ts", "PublicWriter"], ["contracts.ts", "MissingWriter"]],`
+					}
 					if strings.Count(string(contents), owners) != 1 {
 						t.Fatalf("%s: expected exactly one %s", ruleFile, owners)
 					}
-					rulePath = writeTestFile(t, t.TempDir(), ruleFile, strings.Replace(string(contents), owners, `owner_entry: [["contracts.ts", "PublicWriter"], ["contracts.ts", "MissingWriter"]],`, 1))
+					rulePath = writeTestFile(t, t.TempDir(), ruleFile, strings.Replace(string(contents), owners, replacement, 1))
 				}
 				result, err := openTestSession(t, Config{WorkspaceRoot: testpack.Build(t, repoRoot, root, rulePath)}, typescript.New(typescript.Options{Files: typescript.FileScopeWalk})).Check(context.Background())
 				if err != nil {
@@ -1104,5 +1131,167 @@ uncertain(Fn) :- ts.fn(Fn, _, "choose"), ts.owner_has_unresolved_call(Fn).
 	want := []string{"follow_refs:" + scorecard, "module_seen:ts:module:src/scorecard/only-unsupported.ts", "module_seen:ts:module:src/scorecard/total.ts", "uncertain:" + choose}
 	if !slices.Equal(got, want) {
 		t.Fatalf("policy rows = %v, want %v", got, want)
+	}
+}
+
+// configuredRuleSource reports a violation for each catalog item named in its
+// items option and a configuration finding for each name that is no item.
+func configuredRuleSource() string {
+	return `import { dl, optionPointer, rule } from "@lintai/sdk";
+export default rule("fixture.configured").version(1)
+	.facts(({ env }) => ({ item_option: (env.items as string[]).map((code, index) => [optionPointer("items", index), code]) }))
+	.program(dl` + "`" + `Decl item_option(Entry, Code) descr [extensional()].
+		Decl violation(Entity, Code). violation(Entity, Code) :- catalog.usable(Entity, Code), item_option(_, Code).
+		Decl known(Code). known(Code) :- catalog.usable(_, Code).
+		Decl problem(Entry, Code). problem(Entry, Code) :- item_option(Entry, Code), !known(Code).` + "`" + `)
+	.report("violation").reportConfig("problem")
+	.message((row, ctx) => ctx.assertion_id === "problem" ? "unknown item " + row.Code : "item " + row.Code);
+`
+}
+
+func TestRuleConfigurationFindings(t *testing.T) {
+	repo, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	writeTestFile(t, root, "lintai-rules/configured.ts", configuredRuleSource())
+	options := parallelFixtureOptions(t, repo, root)
+	const contents = "[rule.\"fixture.configured\"]\nseverity = %q\n\n[rule.\"fixture.configured\".options]\nitems = [\n  \"a\",\n  \"zzz\",\n]\n"
+	for _, tc := range []struct {
+		name, severity string
+		located        bool
+	}{
+		{"located", "error", true},
+		{"warning rule", "warning", true},
+		{"no locations", "error", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config, err := workspace.LoadWorkspaceConfig(writeTestFile(t, root, "lintai.toml", fmt.Sprintf(contents, tc.severity)), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			run := options
+			run.Rule, run.Explain = config.Rule, true
+			if tc.located {
+				run.ConfigLocations = config.Locations
+			}
+			session := openTestSession(t, run, newParallelFixtureProducer())
+			result, err := session.Check(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var findings, violations []diagnostics.Diagnostic
+			for _, item := range result.Diagnostics {
+				switch item.DiagnosticKind {
+				case diagnostics.KindRuleConfigurationError:
+					findings = append(findings, item)
+				case diagnostics.KindArchitectureViolation:
+					violations = append(violations, item)
+				default:
+					t.Fatalf("unexpected diagnostic: %+v", item)
+				}
+			}
+			if len(violations) != 1 || violations[0].Message != "item a" || violations[0].Severity != diagnostics.Severity(tc.severity) {
+				t.Fatalf("violations of the rule: %+v", violations)
+			}
+			var wantLocation *diagnostics.SourceLocation
+			if tc.located {
+				wantLocation = &diagnostics.SourceLocation{File: "lintai.toml", StartLine: 7, StartColumn: 3, EndLine: 7, EndColumn: 8}
+			}
+			if len(findings) != 1 {
+				t.Fatalf("configuration findings: %+v", findings)
+			}
+			finding := findings[0]
+			if finding.AssertionID != "problem" || finding.Message != "unknown item zzz" || finding.Severity != diagnostics.SeverityError ||
+				finding.EntityIdentity != nil || finding.ConfigEntry == nil || finding.ConfigEntry.Pointer != "/items/1" ||
+				!reflect.DeepEqual(finding.SourceLocation, wantLocation) || len(finding.Explanation) == 0 || finding.Phase != "" {
+				t.Fatalf("configuration finding: %+v", finding)
+			}
+			if !tc.located {
+				return
+			}
+			published, err := session.RefreshAll(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(published.WorkspaceProblems) != 1 || published.WorkspaceProblems[0].DiagnosticKind != diagnostics.KindRuleConfigurationError {
+				t.Fatalf("workspace problems: %+v", published.WorkspaceProblems)
+			}
+			for _, group := range published.Files {
+				for _, item := range group.Diagnostics {
+					if item.DiagnosticKind == diagnostics.KindRuleConfigurationError {
+						t.Fatalf("configuration finding in the group of %s", group.File)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestLocatedRuleErrors(t *testing.T) {
+	repo, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	program := "Decl violation(Entity, Code). violation(Entity, Code) :- catalog.usable(Entity, Code)."
+	writeTestFile(t, root, "lintai-rules/broken.ts", `throw "initialization failed"; export default {};`)
+	writeTestFile(t, root, "lintai-rules/dup-a.ts", parallelRuleSource("fixture.dup", program, "(row) => row.Code"))
+	writeTestFile(t, root, "lintai-rules/dup-b.ts", parallelRuleSource("fixture.dup", program, "(row) => row.Code"))
+	writeTestFile(t, root, "lintai-rules/zod.ts", `import { z } from "zod";
+export const config = z.object({ writes: z.array(z.object({ file: z.string(), name: z.string() })), mode: z.string() });
+`+parallelRuleSource("fixture.zod", program, "(row) => row.Code"))
+	options := parallelFixtureOptions(t, repo, root)
+	config, err := workspace.LoadWorkspaceConfig(writeTestFile(t, root, "lintai.toml", `[rules]
+entries = [
+  "lintai-rules/broken.ts",
+  "lintai-rules/dup-a.ts",
+  "lintai-rules/dup-b.ts",
+  "lintai-rules/zod.ts",
+]
+
+[rule."fixture.zod".options]
+writes = [{ file = "x" }]
+
+[rule."fixture.unknown".options]
+x = 1
+`), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	options.Rule, options.ConfigLocations = config.Rule, config.Locations
+	result, err := openTestSession(t, options, newParallelFixtureProducer()).Check(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, item := range result.Diagnostics {
+		if item.DiagnosticKind != diagnostics.KindRuleExecutionError {
+			continue
+		}
+		entry := "-"
+		if item.ConfigEntry != nil {
+			entry = fmt.Sprintf("%q", item.ConfigEntry.Pointer)
+		}
+		location := item.SourceLocation
+		if location == nil {
+			t.Fatalf("rule error without a location: %+v", item)
+		}
+		message, _, _ := strings.Cut(item.Message, ":")
+		got = append(got, fmt.Sprintf("%s %s %s:%d:%d-%d:%d %s %s", item.RuleID, item.Phase, location.File, location.StartLine, location.StartColumn, location.EndLine, location.EndColumn, entry, message))
+	}
+	want := []string{
+		`lintai-rules/broken.ts load lintai.toml:3:3-3:27 - lintai-rules/broken.ts`,
+		`fixture.dup config lintai.toml:4:3-4:26 - rule id "fixture.dup" is used by more than one rule file (lintai-rules/dup-a.ts, lintai-rules/dup-b.ts); each rule needs its own id`,
+		`fixture.dup config lintai.toml:5:3-5:26 - rule id "fixture.dup" is used by more than one rule file (lintai-rules/dup-a.ts, lintai-rules/dup-b.ts); each rule needs its own id`,
+		`fixture.zod config lintai.toml:9:1-9:29 "/mode" option /mode`,
+		`fixture.zod config lintai.toml:10:11-10:25 "/writes/0/name" option /writes/0/name`,
+		`fixture.unknown config lintai.toml:12:1-12:33 - policy is configured for rule "fixture.unknown", but no loaded rule has this id`,
+	}
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("located rule errors:\n got %q\nwant %q", got, want)
 	}
 }
