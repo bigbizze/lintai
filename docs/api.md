@@ -254,7 +254,7 @@ Initialization, parsing and callbacks for a rule share state during its executio
 
 `lintai schema` reads the configured producer descriptions without collecting source facts. Rule programs use qualified names such as `ts.fn` or `app.fn`, according to the producer's configured namespace; `lintai.glob` belongs to the engine. Entity IDs are producer-owned strings and are distinct from file paths. A module ID is `ts:module:<file>`, not the file path. Location and tracking support are supplied by the producer for eligible anchors.
 
-Source syntax has one `ts.site` identity and either one `ts.site_owner` or unsupported-attribution evidence. A call's classification is evidence about that site. A direct callback argument uses its own site and is not an invocation. Each function has at most one whole signature from its file’s owner; join through `ts.fn_signature` before reading parameters and returns. The `fn_signature_unresolved` helper follows signature incompleteness. Different owned roots can still expose conflicting views of a shared type or declaration type.
+Source syntax has one `ts.site` identity and either one `ts.site_owner` or unsupported-attribution evidence. Type assertion expressions are sites. A call's classification is evidence about that site. A direct callback argument uses its own site and is not an invocation. Each function has at most one whole signature from its file’s owner; join through `ts.fn_signature` before reading parameters and returns. The `fn_signature_unresolved` helper follows signature incompleteness. Different owned roots can still expose conflicting views of a shared type or declaration type.
 
 The tables below are the Appendix A base contract. `E!` and `E?` are owned entities with required or optional location support; `E` is query-only, `P` is a path, `S` a string, `N` a name constant, `I` an integer and `L` a literal value. The owner-context contract in [the implementation specification](../specs/lintai-owner-context-implementation.md) defines populations and cardinalities.
 
@@ -281,7 +281,7 @@ The `declaration_fn` relation is a direct link to a retained implementation. Its
 | `ts.fn_container/2` | `Fn:E!, Name:S` | Known containing class/object display name; absent when unnamed. |
 | `ts.fn_exported/1` | `Fn:E!` | Syntactically exported collected function. |
 | `ts.fn_async/1` | `Fn:E!` | Function has the async modifier; this is not a statement about every promise-returning function. |
-| `ts.site/2` | `Site:E!, File:P` | Primary syntax-event population defined in section 7.2. |
+| `ts.site/2` | `Site:E!, File:P` | Primary syntax-event population defined in section 7.2, including type assertion expressions. |
 | `ts.site_owner/2` | `Site:E!, Owner:E!` | Unique representable lexical/execution owner: collected function or primary module. |
 | `ts.site_attribution_unsupported/2` | `Site:E!, Reason:N` | No representable owner; /instance_construction or /unsupported_context. |
 | `ts.suspension_site/2` | `Site:E!, Kind:N` | Ordinary /await, /for_await or /await_using syntax; not proof of execution. |
@@ -425,8 +425,20 @@ Runtime call resolution does not follow interprocedural return values or perform
 |---|---|---|
 | `ts.location/6` | `Entity:E!, File:P, StartLine:I, StartColumn:I, EndLine:I, EndColumn:I` | Physically locatable ordinary entities in the full configured TypeScript domain. Source-only correspondence endpoints use independent optional anchors, not this relation. No implicit request during reporting. |
 
+### A.10 Type assertions
 
-Types are rooted in function-signature observations and exported-declaration type subjects. Structural limits appear in `ts.type_incomplete`; display text is for review, not semantic matching. Declaration metadata, declaration-type associations, direct function links and source-map outcomes have separate uncertainty relations. Source associations preserve checked and source identities rather than asserting build freshness.
+| Predicate | Ordered arguments | Meaning |
+|---|---|---|
+| `ts.type_assertion/2` | `Site:E!, Form:N` | One row per assertion expression in a primary file. Form is /as, /angle_bracket, /non_null, /satisfies, /jsdoc_type or /jsdoc_satisfies. |
+| `ts.type_assertion_const/1` | `Site:E!` | The assertion is a const assertion (`as const`, `<const>`, JSDoc `@type {const}`). It has no type rows. |
+| `ts.type_assertion_target/2` | `Site:E!, Type:E?` | Known asserted type: the written type, the `satisfies` constraint, or the non-null result type. |
+| `ts.type_assertion_source/2` | `Site:E!, Type:E?` | Known type of the operand at that location, before the assertion. |
+| `ts.type_assertion_incomplete/3` | `Site:E!, Part:N, Reason:N` | Part /target or /source is /unresolved or /unsupported. A known target row can remain when only part of the written type is unresolved. |
+| `ts.type_assertion_operand/2` | `Site:E!, Inner:E!` | The operand of Site, after parentheses are removed, is the assertion site Inner. |
+
+An assertion is `x as T`, `<T>x`, `x!`, `x satisfies T`, or a JSDoc `@type` or `@satisfies` cast in a JavaScript file. A declaration annotation such as `/** @type {T} */ const x = y;` is not an assertion. A JSDoc cast is located at the range of its operand. Its site ID is still distinct from the operand's site ID. Target and source rows join the `ts.type_*` graph by type ID. An unresolved target or source has no type row; it has a `ts.type_assertion_incomplete` row instead, so `x as Missing` is not published as `/any`. Structural limits of a known target or source type are in `ts.type_incomplete`. The operand link does not follow variables: in `const u = x as unknown; u as T` the two assertions have no `ts.type_assertion_operand` row.
+
+Types are rooted in function-signature observations, exported-declaration type subjects and type assertion targets and sources. Structural limits appear in `ts.type_incomplete`; display text is for review, not semantic matching. Declaration metadata, declaration-type associations, direct function links and source-map outcomes have separate uncertainty relations. Source associations preserve checked and source identities rather than asserting build freshness.
 
 ## Prelude and caveats
 
@@ -465,6 +477,7 @@ These helpers derive from base facts and inherit their reporting support. They d
 | `ts.type_child(Type, Child)` | Union of represented type argument/member/property/function-signature child edges. |
 | `ts.type_contains(Type, Inner)` | One-or-more-step closure of type_child; respects the producer's explicit structural limits. |
 | `ts.type_reaches_incomplete(Type)` | The type itself or a represented descendant has type-incomplete evidence. |
+| `ts.type_assertion_cast(Site)` | Non-const `/as`, `/angle_bracket` or `/jsdoc_type` assertion: the forms that replace the operand type with a written type without an assignability check. |
 | `ts.type_is_promise(Type)` | Named `Promise` with origin kind `/lib`, not a same-spelled ambient module/type. |
 | `ts.signature_returns_awaited(Signature, Type)` | One library-Promise layer removed from that signature's return, otherwise that return itself. |
 

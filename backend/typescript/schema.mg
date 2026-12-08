@@ -104,7 +104,7 @@ Decl fn_async(Fn)
 Decl site(Site, File)
   descr [
     extensional(),
-    doc("Primary syntax-event population defined in section 7.2."),
+    doc("Primary syntax-event population defined in section 7.2, including type assertion expressions."),
     arg(Site, "Site"),
     arg_role(Site, "entity"),
     arg_report_support(Site, "required"),
@@ -411,6 +411,85 @@ Decl type_ref_target(Site, TargetFile)
     arg_report_support(Site, "required"),
     arg(TargetFile, "TargetFile"),
     arg_role(TargetFile, "path")
+  ].
+
+Decl type_assertion(Site, Form)
+  descr [
+    extensional(),
+    doc("Assertion expression in a primary file; /as, /angle_bracket, /non_null, /satisfies, /jsdoc_type or /jsdoc_satisfies."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Form, "Form"),
+    arg_representation(Form, "name"),
+    arg_allowed_name(Form, "as"),
+    arg_allowed_name(Form, "angle_bracket"),
+    arg_allowed_name(Form, "non_null"),
+    arg_allowed_name(Form, "satisfies"),
+    arg_allowed_name(Form, "jsdoc_type"),
+    arg_allowed_name(Form, "jsdoc_satisfies")
+  ].
+
+Decl type_assertion_const(Site)
+  descr [
+    extensional(),
+    doc("Const assertion; it has no target, source or incomplete rows."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required")
+  ].
+
+Decl type_assertion_target(Site, Type)
+  descr [
+    extensional(),
+    doc("Known asserted type: written type, satisfies constraint or non-null result."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Type, "Type"),
+    arg_role(Type, "entity"),
+    arg_report_support(Type, "optional")
+  ].
+
+Decl type_assertion_source(Site, Type)
+  descr [
+    extensional(),
+    doc("Known operand type at the assertion, before the assertion applies."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Type, "Type"),
+    arg_role(Type, "entity"),
+    arg_report_support(Type, "optional")
+  ].
+
+Decl type_assertion_incomplete(Site, Part, Reason)
+  descr [
+    extensional(),
+    doc("Target or source type evidence is /unresolved or /unsupported; a known target can remain."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Part, "Part"),
+    arg_representation(Part, "name"),
+    arg_allowed_name(Part, "target"),
+    arg_allowed_name(Part, "source"),
+    arg(Reason, "Reason"),
+    arg_representation(Reason, "name"),
+    arg_allowed_name(Reason, "unresolved"),
+    arg_allowed_name(Reason, "unsupported")
+  ].
+
+Decl type_assertion_operand(Site, Inner)
+  descr [
+    extensional(),
+    doc("The operand of Site, without parentheses, is the assertion site Inner."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Inner, "Inner"),
+    arg_role(Inner, "entity"),
+    arg_report_support(Inner, "required")
   ].
 
 Decl call_site(Site)

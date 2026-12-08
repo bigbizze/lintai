@@ -16,8 +16,22 @@ func TestUnknownRelationEnablesAllOperations(t *testing.T) {
 		ops := operationsForRelations(names)
 		if !(ops.functions && ops.imports && ops.calls && ops.callDeclarations && ops.functionRefs &&
 			ops.typeRefs && ops.accesses && ops.ambient && ops.suspensions && ops.exports &&
-			ops.signatures && ops.declarationTypes && ops.typeStructure && ops.sourceRecovery) {
+			ops.signatures && ops.declarationTypes && ops.typeStructure && ops.sourceRecovery &&
+			ops.assertions && ops.assertionTypes) {
 			t.Fatalf("%v did not enable all operations: %+v", names, ops)
+		}
+	}
+}
+
+// A type request must collect every type root, including assertion roots, and
+// assertion types are resolved only while walking assertion nodes.
+func TestTypeOperationsIncludeAssertionRoots(t *testing.T) {
+	for name, ops := range relationOperations {
+		if ops.typeStructure && !ops.assertionTypes {
+			t.Errorf("%s has typeStructure without assertionTypes", name)
+		}
+		if ops.assertionTypes && !ops.assertions {
+			t.Errorf("%s has assertionTypes without assertions", name)
 		}
 	}
 }
@@ -33,7 +47,7 @@ export function invoke() {
   local();
   [1].map(local);
   [1].map(() => 1);
-  return ref;
+  return ref as unknown;
 }`})
 	build := func(relations []string) (*Snapshot, semanticOperationVisits) {
 		t.Helper()
@@ -50,24 +64,25 @@ export function invoke() {
 	if visits.walkFacts == 0 || visits.matchFnRef == 0 || visits.semanticExports == 0 || visits.callDeclarations == 0 ||
 		len(full.FnRefs) == 0 || len(full.FunctionEscapes) == 0 || len(full.CallEdges) == 0 || len(full.CallDeclarations) == 0 ||
 		len(full.ImportEdges) == 0 || len(full.AmbientUses) == 0 || len(full.GlobalRefs) == 0 ||
-		len(full.ExportSites) == 0 || len(full.Types) == 0 || len(full.Declarations) == 0 {
+		len(full.ExportSites) == 0 || len(full.Types) == 0 || len(full.Declarations) == 0 ||
+		visits.assertionTypes == 0 || len(full.TypeAssertions) == 0 {
 		t.Fatalf("inadequate full-collection witness: %+v", visits)
 	}
 	// Prove the full site table contains both kinds of syntax in this fixture.
-	hasSite := func(id string) bool {
-		return slices.ContainsFunc(full.Sites, func(site SourceSite) bool { return site.ID == id && site.Owner != "" })
+	hasSite := func(sites []SourceSite, id string) bool {
+		return slices.ContainsFunc(sites, func(site SourceSite) bool { return site.ID == id && site.Owner != "" })
 	}
 	for _, site := range full.ExportSites {
-		if !hasSite(site.ID) {
+		if !hasSite(full.Sites, site.ID) {
 			t.Fatalf("missing owned export site %s", site.ID)
 		}
 	}
 	for _, ref := range full.FnRefs {
-		if !hasSite(ref.SemanticKey) {
+		if !hasSite(full.Sites, ref.SemanticKey) {
 			t.Fatalf("missing owned reference site %s", ref.SemanticKey)
 		}
 	}
-	for _, name := range []string{"fn", "import_edge", "fn_ref", "fn_value_escape", "call_edge", "site", "site_owner", "location"} {
+	for _, name := range []string{"fn", "import_edge", "fn_ref", "fn_value_escape", "call_edge", "site", "site_owner", "location", "type_assertion"} {
 		t.Run(name, func(t *testing.T) {
 			names := []string{name}
 			if name == "fn" {
@@ -103,6 +118,15 @@ export function invoke() {
 			case "site", "site_owner":
 				if !slices.Equal(snap.Sites, full.Sites) {
 					t.Fatal("site population or ownership differs")
+				}
+			case "type_assertion":
+				if visits.assertionTypes != 0 || len(snap.TypeAssertions) != len(full.TypeAssertions) || len(snap.Types) != 0 {
+					t.Fatalf("isolated assertions: %+v", visits)
+				}
+				for _, item := range snap.TypeAssertions {
+					if !hasSite(snap.Sites, item.SemanticKey) || item.Target != "" || item.Source != "" {
+						t.Fatalf("assertion without its site or with types: %+v", item)
+					}
 				}
 			case "location":
 				if visits.callDeclarations == 0 || !reflect.DeepEqual(snap.Sites, full.Sites) || !reflect.DeepEqual(snap.Declarations, full.Declarations) || !reflect.DeepEqual(snap.Exports, full.Exports) || !reflect.DeepEqual(snap.Types, full.Types) {

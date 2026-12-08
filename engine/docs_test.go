@@ -59,6 +59,10 @@ var (
 		"testdata/fixtures/relation-examples/a8-source-correspondence/rules/source-evidence-strict.ts",
 		"testdata/fixtures/relation-examples/a8-source-correspondence/rules/mapped-boundary-strict.ts",
 		"testdata/fixtures/relation-examples/a8-source-correspondence/rules/unused-links-strict.ts",
+		"testdata/fixtures/relation-examples/a10-type-assertions/rules/no-brand-casts.ts",
+		"testdata/fixtures/relation-examples/a10-type-assertions/rules/no-as-any.ts",
+		"testdata/fixtures/relation-examples/a10-type-assertions/rules/no-double-cast.ts",
+		"testdata/fixtures/relation-examples/a10-type-assertions/rules/domain-type-casts.ts",
 	}
 )
 

@@ -241,6 +241,37 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 			b.output.Add(b.relations["type_ref_target"], id, str(ref.TargetPath))
 		}
 	}
+	for _, item := range snapshot.TypeAssertions {
+		id := str(item.SemanticKey)
+		form, err := name(item.Form)
+		if err != nil {
+			return err
+		}
+		b.output.Add(b.relations["type_assertion"], id, form)
+		if item.Const {
+			b.output.Add(b.relations["type_assertion_const"], id)
+		}
+		if item.Target != "" {
+			b.output.Add(b.relations["type_assertion_target"], id, str(item.Target))
+		}
+		if item.Source != "" {
+			b.output.Add(b.relations["type_assertion_source"], id, str(item.Source))
+		}
+		for _, uncertainty := range item.Incomplete {
+			part, err := name(uncertainty.Part)
+			if err != nil {
+				return err
+			}
+			reason, err := name(uncertainty.Reason)
+			if err != nil {
+				return err
+			}
+			b.output.Add(b.relations["type_assertion_incomplete"], id, part, reason)
+		}
+		if item.Operand != "" {
+			b.output.Add(b.relations["type_assertion_operand"], id, str(item.Operand))
+		}
+	}
 	for _, item := range snapshot.Types {
 		if err := b.typeFacts(item); err != nil {
 			return err
