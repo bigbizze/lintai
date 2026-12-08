@@ -1,8 +1,6 @@
 package lintaiapi
 
 import (
-	"slices"
-	"strings"
 	"time"
 
 	"github.com/bigbizze/lintai/internal/tsgo/internal/ast"
@@ -80,9 +78,16 @@ func (e *extractor) collectTypeAssertion(node *ast.Node, owner *functionState, o
 		Const:       ast.IsConstAssertion(node),
 		Range:       location,
 	}
-	if operand := ast.SkipParentheses(node.Expression()); operand != nil && isTypeAssertionNode(operand) {
-		if operandID := e.sourceNodeID("site", "site-v1", operand); operandID != "" && operandID != key {
+	// Wrappers that share this site ID are the same site; the operand is the
+	// first assertion with a different ID.
+	for operand := ast.SkipParentheses(node.Expression()); operand != nil && isTypeAssertionNode(operand); operand = ast.SkipParentheses(operand.Expression()) {
+		operandID := e.sourceNodeID("site", "site-v1", operand)
+		if operandID == "" {
+			break
+		}
+		if operandID != key {
 			item.Operand = operandID
+			break
 		}
 	}
 	if e.operations.assertionTypes && !item.Const {
@@ -104,49 +109,38 @@ func (e *extractor) resolveAssertionTypes(node *ast.Node, item *TypeAssertion, o
 		target = e.checker.GetTypeFromTypeNode(node.Type())
 	}
 	source := e.checker.GetTypeAtLocation(node.Expression())
-	var incomplete []TypeAssertionUncertainty
 	resolve := func(part string, t *checker.Type) string {
 		switch {
 		case t == nil:
-			incomplete = append(incomplete, TypeAssertionUncertainty{Part: part, Reason: "unsupported"})
+			item.Incomplete = append(item.Incomplete, TypeAssertionUncertainty{Part: part, Reason: "unsupported"})
 			return ""
 		case unresolvedType(t):
-			incomplete = append(incomplete, TypeAssertionUncertainty{Part: part, Reason: "unresolved"})
+			item.Incomplete = append(item.Incomplete, TypeAssertionUncertainty{Part: part, Reason: "unresolved"})
 			return ""
 		}
 		return e.emitFunctionType(t, origin)
 	}
-	item.Target = resolve("target", target)
 	item.Source = resolve("source", source)
+	item.Target = resolve("target", target)
 	if item.Target != "" && node.Type() != nil && e.typeNodeHasUnresolvedPart(node.Type()) {
-		incomplete = append(incomplete, TypeAssertionUncertainty{Part: "target", Reason: "unresolved"})
+		item.Incomplete = append(item.Incomplete, TypeAssertionUncertainty{Part: "target", Reason: "unresolved"})
 	}
-	slices.SortFunc(incomplete, func(a, b TypeAssertionUncertainty) int {
-		if cmp := strings.Compare(a.Part, b.Part); cmp != 0 {
-			return cmp
-		}
-		return strings.Compare(a.Reason, b.Reason)
-	})
-	item.Incomplete = slices.Compact(incomplete)
 }
 
 // typeNodeHasUnresolvedPart reports whether a reference inside a written
 // type resolves to an error type, as in Box<Missing>.
 func (e *extractor) typeNodeHasUnresolvedPart(typeNode *ast.Node) bool {
-	found := false
 	var visit func(node *ast.Node) bool
 	visit = func(node *ast.Node) bool {
 		switch node.Kind {
 		case ast.KindTypeReference, ast.KindTypeQuery, ast.KindImportType, ast.KindIndexedAccessType, ast.KindThisType:
 			if t := e.checker.GetTypeFromTypeNode(node); t != nil && unresolvedType(t) {
-				found = true
 				return true
 			}
 		}
 		return node.ForEachChild(visit)
 	}
-	visit(typeNode)
-	return found
+	return typeNode.ForEachChild(visit)
 }
 
 // unresolvedType matches the checker's error and unresolved intrinsic types

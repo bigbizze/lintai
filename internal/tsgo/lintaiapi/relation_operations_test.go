@@ -69,16 +69,16 @@ export function invoke() {
 		t.Fatalf("inadequate full-collection witness: %+v", visits)
 	}
 	// Prove the full site table contains both kinds of syntax in this fixture.
-	hasSite := func(id string) bool {
-		return slices.ContainsFunc(full.Sites, func(site SourceSite) bool { return site.ID == id && site.Owner != "" })
+	hasSite := func(sites []SourceSite, id string) bool {
+		return slices.ContainsFunc(sites, func(site SourceSite) bool { return site.ID == id && site.Owner != "" })
 	}
 	for _, site := range full.ExportSites {
-		if !hasSite(site.ID) {
+		if !hasSite(full.Sites, site.ID) {
 			t.Fatalf("missing owned export site %s", site.ID)
 		}
 	}
 	for _, ref := range full.FnRefs {
-		if !hasSite(ref.SemanticKey) {
+		if !hasSite(full.Sites, ref.SemanticKey) {
 			t.Fatalf("missing owned reference site %s", ref.SemanticKey)
 		}
 	}
@@ -124,7 +124,7 @@ export function invoke() {
 					t.Fatalf("isolated assertions: %+v", visits)
 				}
 				for _, item := range snap.TypeAssertions {
-					if !hasSite(item.SemanticKey) || item.Target != "" || item.Source != "" {
+					if !hasSite(snap.Sites, item.SemanticKey) || item.Target != "" || item.Source != "" {
 						t.Fatalf("assertion without its site or with types: %+v", item)
 					}
 				}

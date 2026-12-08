@@ -43,6 +43,7 @@ export function legacy(input) {
   const nested = /** @type {string} */ (/** @type {unknown} */ (input));
   const twice = /** @type {string} @type {number} */ (input);
   const called = /** @type {string} */ (f());
+  const stacked = /** @type {string} @type {number} */ (/** @type {unknown} */ (input));
   /** @type {string} */
   return input;
 }
@@ -132,7 +133,7 @@ const branded = 'usr_a1' as SemanticUserId;
 			{"src/forms.ts", 8, AssertionFormSatisfies},
 			{"src/legacy.js", 3, AssertionFormJSDocType},
 			{"src/legacy.js", 5, AssertionFormJSDocSatisfies},
-			{"src/legacy.js", 13, AssertionFormJSDocType},
+			{"src/legacy.js", 14, AssertionFormJSDocType},
 		} {
 			if got := one(tc.file, tc.line); got.Form != tc.form || got.Const {
 				t.Errorf("%s:%d: got %+v, want form %s", tc.file, tc.line, got, tc.form)
@@ -224,6 +225,9 @@ const branded = 'usr_a1' as SemanticUserId;
 		}
 		if twice := one("src/legacy.js", 10); twice.Operand != "" {
 			t.Errorf("JSDoc casts with one span form a self-loop: %+v", twice)
+		}
+		if outer, inner := pair("src/legacy.js", 12); inner.Form != AssertionFormJSDocType || outer.Operand != inner.EntityID {
+			t.Errorf("stacked JSDoc casts over a cast: %+v %+v", outer, inner)
 		}
 	})
 
