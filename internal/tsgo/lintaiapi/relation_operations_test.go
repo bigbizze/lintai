@@ -41,7 +41,9 @@ func TestDemandSkipsCollectors(t *testing.T) {
 	files := writeWorkspace(t, root, map[string]string{"main.ts": `
 import "side-effect";
 export function local() { return 1; }
+function apply(f: () => number) { return f(); }
 export function invoke() {
+  apply(local);
   Date.now();
   const ref = local;
   local();
@@ -65,7 +67,8 @@ export function invoke() {
 		len(full.FnRefs) == 0 || len(full.FunctionEscapes) == 0 || len(full.CallEdges) == 0 || len(full.CallDeclarations) == 0 ||
 		len(full.ImportEdges) == 0 || len(full.AmbientUses) == 0 || len(full.GlobalRefs) == 0 ||
 		len(full.ExportSites) == 0 || len(full.Types) == 0 || len(full.Declarations) == 0 ||
-		visits.assertionTypes == 0 || len(full.TypeAssertions) == 0 {
+		visits.assertionTypes == 0 || len(full.TypeAssertions) == 0 ||
+		visits.parameterScans == 0 || visits.argumentBindings == 0 || len(full.ParameterCalls) == 0 || len(full.ArgumentFunctions) == 0 || len(full.FunctionEnclosures) == 0 {
 		t.Fatalf("inadequate full-collection witness: %+v", visits)
 	}
 	// Prove the full site table contains both kinds of syntax in this fixture.
@@ -82,6 +85,11 @@ export function invoke() {
 			t.Fatalf("missing owned reference site %s", ref.SemanticKey)
 		}
 	}
+	// Callback bindings are separate work that existing relations never start.
+	enclosures, visits := build([]string{"fn_encloses"})
+	if visits.walkFacts != 0 || !reflect.DeepEqual(enclosures.FunctionEnclosures, full.FunctionEnclosures) {
+		t.Fatalf("isolated enclosures: %+v", visits)
+	}
 	for _, name := range []string{"fn", "import_edge", "fn_ref", "fn_value_escape", "call_edge", "site", "site_owner", "location", "type_assertion"} {
 		t.Run(name, func(t *testing.T) {
 			names := []string{name}
@@ -91,6 +99,9 @@ export function invoke() {
 			snap, visits := build(names)
 			if name != "location" && visits.callDeclarations != 0 {
 				t.Fatalf("unexpected call declaration visits: %d", visits.callDeclarations)
+			}
+			if visits.parameterScans != 0 || visits.argumentBindings != 0 || len(snap.FunctionEnclosures) != 0 {
+				t.Fatalf("existing relation started callback binding work: %+v", visits)
 			}
 			switch name {
 			case "fn":

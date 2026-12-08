@@ -701,6 +701,92 @@ export default rule("test.strict").version(1)
 	}
 }
 
+// A callback parameter makes its function conditional. Each call site that
+// binds the argument discharges the condition for that caller only.
+func TestCallbackObligationsBindPerCaller(t *testing.T) {
+	repoRoot, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	writeTestFile(t, root, "src/callbacks.ts", `function apply(f: () => number) { return f(); }
+function pure() { return 1; }
+function clock() { return Date.now(); }
+let letBound = () => 1;
+let flag = false;
+export function caller() { return apply(pure); }
+export function clockCaller() { return apply(clock); }
+export function dateCaller() { return apply(Date.now); }
+export function letCaller() { return apply(letBound); }
+export function retry(fn: () => number) { return apply(fn); }
+export function retryClean() { return retry(pure); }
+export function retryUnknown() { return retry(letBound); }
+export function apply2(f: (x: number) => number) { return [1].map(x => f(x)); }
+export function nestedClean() { return apply2(x => x); }
+export function make(f: () => void) { return { run() { f(); } }; }
+export function viaMake() { make(() => {}).run(); }
+export function viaOther(other: ReturnType<typeof make>) { other.run(); }
+function higher(g: (f: () => number) => number) { return g(pure); }
+export function mapApply() { return [pure].map(apply); }
+export function timerApply() { setTimeout(apply); }
+export function callApply() { return apply.call(null, pure); }
+export function passApply() { return higher(apply); }
+export function selfish(f: () => number) { setTimeout(selfish); return f(); }
+function recur(f: () => number): number { if (flag) recur(f); return f(); }
+export function recurClean() { return recur(pure); }
+function both(f: () => number, g?: () => number) { return f() + (g ? g() : 0); }
+export function bothAbsent() { return both(pure); }
+export function bothUnknown() { return both(pure, letBound); }
+export function external(xs: number[]) { xs.forEach(letBound); }
+`)
+	writeTestFile(t, root, "lintai-rules/callbacks.ts", `import { dl, rule } from "@lintai/sdk";
+export default rule("test.callbacks").version(1)
+  .program(dl`+"`"+`
+    Decl unbound(Fn, Name).
+    unbound(Fn, Name) :- ts.fn(Fn, _, Name), ts.owner_reaches_unbound_call(Fn).
+    Decl obligation(Fn, Name).
+    obligation(Fn, Name) :- ts.fn(Fn, _, Name), ts.owner_has_param_obligation(Fn).
+    Decl unresolved(Fn, Name).
+    unresolved(Fn, Name) :- ts.fn(Fn, _, Name), ts.owner_reaches_unresolved(Fn).
+    Decl ambient(Fn, Name).
+    ambient(Fn, Name) :- ts.fn(Fn, _, Name), ts.owner_reaches_ambient_strict(Fn, _).
+  `+"`"+`)
+  .report("unbound", "obligation", "unresolved", "ambient").message((row, ctx) => `+"`${row.Name}:${ctx.assertion_id}`"+`);
+`)
+	result, err := openTestSession(t, Config{WorkspaceRoot: testpack.Build(t, repoRoot, root, "lintai-rules/*.ts")}, typescript.New()).Check(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, item := range result.Diagnostics {
+		if item.RuleID != "test.callbacks" {
+			t.Fatalf("unexpected diagnostic: %+v", item)
+		}
+		if !strings.HasPrefix(item.Message, "<anonymous@") {
+			got = append(got, item.Message)
+		}
+	}
+	sort.Strings(got)
+	want := []string{
+		"apply2:obligation", "apply2:unresolved", "apply:obligation", "apply:unresolved",
+		"both:obligation", "both:unresolved", "bothAbsent:unresolved", "bothUnknown:unbound", "bothUnknown:unresolved",
+		"callApply:unbound", "callApply:unresolved", "caller:unresolved",
+		"clock:ambient", "clockCaller:ambient", "clockCaller:unresolved",
+		"dateCaller:ambient", "dateCaller:unbound", "dateCaller:unresolved", "external:unbound",
+		"higher:obligation", "higher:unresolved", "letCaller:unbound", "letCaller:unresolved",
+		"make.run:unbound", "make.run:unresolved", "make:unbound", "make:unresolved",
+		"mapApply:unbound", "mapApply:unresolved", "nestedClean:unresolved", "passApply:unbound", "passApply:unresolved",
+		"recur:obligation", "recur:unresolved", "recurClean:unresolved",
+		"retry:obligation", "retry:unresolved", "retryClean:unresolved", "retryUnknown:unbound", "retryUnknown:unresolved",
+		"selfish:ambient", "selfish:obligation", "selfish:unbound", "selfish:unresolved",
+		"timerApply:ambient", "timerApply:unbound", "timerApply:unresolved",
+		"viaMake:unbound", "viaMake:unresolved", "viaOther:unbound", "viaOther:unresolved",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("callback outcomes:\ngot  %q\nwant %q", got, want)
+	}
+}
+
 func TestExportedInfrastructureTypePolicyFindsKnexWithoutFlaggingContracts(t *testing.T) {
 	repoRoot, err := filepath.Abs("..")
 	if err != nil {

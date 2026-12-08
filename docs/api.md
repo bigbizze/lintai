@@ -332,8 +332,20 @@ For imports resolved into `node_modules`, `import_package` uses the directory na
 | `ts.fn_value_escape/2` | `Site:E!, Kind:N` | Supported direct function-valued argument to external/unresolved invocation; only /argument exists. |
 | `ts.fn_value_escape_target/2` | `Site:E!, Target:E!` | Definite collected implementation identified in a transfer observation. |
 | `ts.fn_value_escape_unknown/1` | `Site:E!` | At least one transfer observation could not establish a definite collected implementation. |
+| `ts.fn_encloses/2` | `Outer:E!, Inner:E!` | Inner is a collected function whose nearest enclosing execution context is the collected function Outer. Decorators and computed member names belong to the surrounding context. No row when that context is not collected. |
+| `ts.param_call/3` | `Site:E!, Fn:E!, Index:I` | Unresolved invocation whose callee is eligible parameter Index of Fn. The site keeps its `call_unresolved` row. Index excludes a `this` parameter. |
+| `ts.param_escape/3` | `Site:E!, Fn:E!, Index:I` | Function-valued argument transfer (`fn_value_escape`) whose value is eligible parameter Index of Fn. |
+| `ts.call_arg_fn/3` | `Site:E!, Index:I, Ref:E!` | At `call_edge` Site, runtime argument Index is a definite collected function. Ref is the `fn_ref` site of that argument, with the attribution of Site. |
+| `ts.call_arg_param/4` | `Site:E!, Index:I, Fn:E!, ParamIndex:I` | At `call_edge` Site, runtime argument Index is eligible parameter ParamIndex of Fn, which encloses the call. |
+| `ts.call_arg_none/2` | `Site:E!, Index:I` | At `call_edge` Site, runtime argument Index is absent, `null`, `void <expression>` or the global `undefined`. |
 
 Runtime call resolution does not follow interprocedural return values or perform points-to analysis. For example, given a factory `make()` that returns an object containing a closure, both `const { a } = make(); a();` and `const h = make(); h.a();` leave the calls to `a` unresolved and emit `ts.call_unresolved`. `ts.calls_or_refs_reach` can still traverse `ts.fn_ref` edges for closures created or referenced inside `make()`; reachability through a reference does not prove that a closure runs.
+
+A parameter is eligible when it is a plain identifier with no default value, is not a rest or `this` parameter, has exactly one declaration, and its function and nested functions do not assign it, use `arguments` or `with`, or call `eval`. A parameter used inside a nested closure is eligible only when every closure between the use and the parameter's function is a function literal that is invoked or passed as an argument where it is created. A method of a returned object therefore keeps only its `call_unresolved` row. Calls through a property of a parameter (`opts.onDone()`), through `.call`, `.apply` or `.bind`, with `new` or as a tag have no `param_call` row.
+
+Argument rows describe each fixed parameter slot of the `call_edge` target, before any rest parameter. A slot with a default value, a slot at or after a spread argument, and an argument that is not one of the three forms above have no row. Tagged template calls have no argument rows.
+
+> If `good()` calls `apply(pure)` and `bad()` calls `apply(Date.now)`, the unknown argument affects `bad`, not `good`. A forwarded parameter transfers the obligation to its caller. `apply` itself remains conditional.
 
 `ts.call_declaration` joined with `ts.declaration_fn` describes declaration provenance, not sound runtime target resolution. A conditional return can cause the checker to select only one branch, and the declaration cannot account for mutation of an object's properties after it is created.
 
@@ -442,7 +454,7 @@ Types are rooted in function-signature observations, exported-declaration type s
 
 ## Prelude and caveats
 
-These helpers derive from base facts and inherit their reporting support. They do not turn unknown callback transfer into an unresolved invocation.
+These helpers derive from base facts and inherit their reporting support. Except for the unbound-call helpers, they do not turn unknown callback transfer into an unresolved invocation.
 
 | Helper | Meaning |
 |---|---|
@@ -472,6 +484,14 @@ These helpers derive from base facts and inherit their reporting support. They d
 | `ts.owner_has_unresolved_call(Owner)` | Owner of an actual unresolved invocation, not of a callback event alone. |
 | `ts.owner_reaches_unresolved(Owner)` | Direct unresolved invocation or propagation backward over calls and references. |
 | `ts.module_has_unresolved_call(File)` | File of an unresolved invocation, using `site`, not the broad `location` relation. |
+| `ts.fn_within(Inner, Outer)` | Inner is Outer or is nested in Outer through `fn_encloses`. |
+| `ts.call_arg_bound(Site, Index)` | Argument Index at Site has a `call_arg_fn`, `call_arg_param` or `call_arg_none` row. |
+| `ts.param_call_site(Site)` | Site has a `param_call` row. |
+| `ts.param_escape_site(Site)` | Site has a `param_escape` row. |
+| `ts.param_obligation(Owner, Fn, Index)` | Running Owner, within an invocation of Fn, may call whatever was passed to Fn as argument Index. It comes from a parameter call or transfer, propagates through calls and references to closures nested in Fn, and moves to a caller that forwards its own parameter. |
+| `ts.owner_has_unbound_call(Owner)` | Owner contains an invocation or transfer whose function cannot be established: an unresolved call that is not a parameter call; an unknown function-value transfer that is not a parameter transfer; a call that leaves an obligated argument unbound; a call or reference to a closure carrying Fn's obligation from outside Fn; or any value use of a function with its own obligation, including passing it as a callback and a function referencing itself. |
+| `ts.owner_reaches_unbound_call(Owner)` | `owner_has_unbound_call` or propagation backward over calls and references. |
+| `ts.owner_has_param_obligation(Owner)` | Owner has a `param_obligation`: its result depends on an argument. |
 | `ts.owner_calls_package(Owner, Package)` | Direct external invocation with origin kind `/package` and a represented owner. |
 | `ts.module_calls_package(File, Package)` | File of a direct `/package` external invocation. |
 | `ts.type_child(Type, Child)` | Union of represented type argument/member/property/function-signature child edges. |
@@ -483,6 +503,14 @@ These helpers derive from base facts and inherit their reporting support. They d
 
 
 All-pairs closures may be quadratic; target-oriented helpers propagate backward instead.
+
+`owner_reaches_unbound_call` is the per-caller form of `owner_reaches_unresolved`. A parameter call is unresolved inside its function, but a caller that binds the argument at a `call_edge` does not inherit it: the binding guarantees an `fn_ref` from the caller to the bound function, so strict helpers that follow references, such as `owner_reaches_ambient_strict`, attribute what that function reaches to the caller.
+
+> If `good()` calls `apply(pure)` and `bad()` calls `apply(Date.now)`, the unknown argument affects `bad`, not `good`. A forwarded parameter transfers the obligation to its caller. `apply` itself remains conditional.
+
+`owner_reaches_unbound_call` also reports unknown function values passed to external code (`fn_value_escape_unknown`), which `owner_reaches_unresolved` does not. Existing helpers, including `owner_reaches_unresolved`, are unchanged.
+
+A strict rule that required `!ts.owner_reaches_unresolved(O)` should require `!ts.owner_reaches_unbound_call(O)` instead. For an unconditional claim about the function itself, also require `!ts.owner_has_param_obligation(O)` or report a separate conditional finding. This applies to internal functions too when their callers are outside the files the rule selects. A binding assumes lintai's static call target model; it does not account for method replacement or overrides at runtime. An absent or nullish argument discharges only the callback dependency: the call can still throw, and a `void` operand can still have effects.
 
 ## Ambient sources and caveats
 

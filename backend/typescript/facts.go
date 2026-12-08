@@ -195,6 +195,24 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 			b.output.Add(b.relations["fn_value_escape_unknown"], str(escape.Site))
 		}
 	}
+	for _, item := range snapshot.FunctionEnclosures {
+		b.output.Add(b.relations["fn_encloses"], str(item.Outer), str(item.Inner))
+	}
+	for _, item := range snapshot.ParameterCalls {
+		b.output.Add(b.relations["param_call"], str(item.Site), str(item.Function), facts.Number(int64(item.Index)))
+	}
+	for _, item := range snapshot.ParameterEscapes {
+		b.output.Add(b.relations["param_escape"], str(item.Site), str(item.Function), facts.Number(int64(item.Index)))
+	}
+	for _, item := range snapshot.ArgumentFunctions {
+		b.output.Add(b.relations["call_arg_fn"], str(item.Site), facts.Number(int64(item.Index)), str(item.Ref))
+	}
+	for _, item := range snapshot.ArgumentParameters {
+		b.output.Add(b.relations["call_arg_param"], str(item.Site), facts.Number(int64(item.Index)), str(item.Function), facts.Number(int64(item.ParamIndex)))
+	}
+	for _, item := range snapshot.ArgumentNone {
+		b.output.Add(b.relations["call_arg_none"], str(item.Site), facts.Number(int64(item.Index)))
+	}
 	for _, item := range snapshot.CallDeclarations {
 		b.output.Add(b.relations["call_declaration"], str(item.Site), str(item.Declaration))
 	}
