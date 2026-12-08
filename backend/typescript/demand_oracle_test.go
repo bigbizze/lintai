@@ -47,6 +47,13 @@ export class Container { field = missing(); method() { return helper; } }
 export const anonymous = [1].map(value => value + 1);
 export function unknown(value: MissingType): MissingType { return value; }
 export function literal(value: true | "ready"): true | "ready" { return value; }
+type LocalOnly = { local: boolean };
+const localCast = {} as LocalOnly;
+const doubleCast = "a" as unknown as Widget;
+const constCast = [1] as const;
+const nonNull = (localCast as LocalOnly | undefined)!;
+const satisfied = { id: "x" } satisfies Widget;
+const missingCast = localCast as MissingType;
 export function apply(f: () => number, g?: () => number) { return f() + (g ? g() : 0); }
 export function forward(f: () => number) { return apply(f, helper); }
 export const bound = apply(helper);

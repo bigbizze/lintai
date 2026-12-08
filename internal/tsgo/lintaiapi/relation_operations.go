@@ -5,14 +5,15 @@ func allSemanticOperations() semanticOperations {
 		functions: true, imports: true, calls: true, callDeclarations: true,
 		functionRefs: true, typeRefs: true, accesses: true, ambient: true,
 		suspensions: true, exports: true, signatures: true, declarationTypes: true,
-		typeStructure: true, sourceRecovery: true,
+		typeStructure: true, sourceRecovery: true, assertions: true, assertionTypes: true,
 		enclosures: true, parameterUses: true, argumentBindings: true, argumentFunctions: true,
 	}
 }
 
 // The groups keep the table below explicit while documenting shared roots.
-// Type rows need both signature and exported-declaration roots so that their
-// structure and locations do not depend on which root first exposed a type.
+// Type rows need signature, exported-declaration and assertion roots so that
+// their structure and locations do not depend on which root first exposed a
+// type. Every entry with typeStructure therefore also has assertionTypes.
 var (
 	functionOperations        = semanticOperations{functions: true}
 	signatureOperations       = semanticOperations{functions: true, signatures: true}
@@ -27,20 +28,25 @@ var (
 	exportOperations = semanticOperations{exports: true}
 	typeOperations   = semanticOperations{
 		functions: true, exports: true, signatures: true, declarationTypes: true, typeStructure: true,
+		assertions: true, assertionTypes: true,
 	}
 	declarationTypeOperations = semanticOperations{
 		functions: true, calls: true, callDeclarations: true, exports: true,
 		signatures: true, declarationTypes: true, typeStructure: true,
+		assertions: true, assertionTypes: true,
 	}
 	siteOperations = semanticOperations{
 		functions: true, imports: true, calls: true, functionRefs: true, typeRefs: true,
-		accesses: true, ambient: true, suspensions: true, exports: true,
+		accesses: true, ambient: true, suspensions: true, exports: true, assertions: true,
 	}
 	locationOperations = semanticOperations{
 		functions: true, imports: true, calls: true, callDeclarations: true, functionRefs: true,
 		typeRefs: true, accesses: true, ambient: true, suspensions: true, exports: true,
 		signatures: true, declarationTypes: true, typeStructure: true,
+		assertions: true, assertionTypes: true,
 	}
+	assertionOperations     = semanticOperations{functions: true, assertions: true}
+	assertionTypeOperations = semanticOperations{functions: true, assertions: true, assertionTypes: true}
 	// Each callback binding family has its own flag, so existing relations
 	// never start it. Function arguments are validated against their fn_ref.
 	enclosureOperations        = semanticOperations{functions: true, enclosures: true}
@@ -93,6 +99,12 @@ var relationOperations = map[string]semanticOperations{
 	"import_opaque":                   importOperations,
 	"type_ref":                        {functions: true, typeRefs: true},
 	"type_ref_target":                 {functions: true, typeRefs: true},
+	"type_assertion":                  assertionOperations,
+	"type_assertion_const":            assertionOperations,
+	"type_assertion_operand":          assertionOperations,
+	"type_assertion_incomplete":       assertionTypeOperations,
+	"type_assertion_target":           typeOperations,
+	"type_assertion_source":           typeOperations,
 	"call_site":                       callOperations,
 	"call_edge":                       callOperations,
 	"external_call":                   callOperations,
@@ -195,6 +207,8 @@ func operationsForRelations(relations []string) semanticOperations {
 		operations.declarationTypes = operations.declarationTypes || demand.declarationTypes
 		operations.typeStructure = operations.typeStructure || demand.typeStructure
 		operations.sourceRecovery = operations.sourceRecovery || demand.sourceRecovery
+		operations.assertions = operations.assertions || demand.assertions
+		operations.assertionTypes = operations.assertionTypes || demand.assertionTypes
 		operations.enclosures = operations.enclosures || demand.enclosures
 		operations.parameterUses = operations.parameterUses || demand.parameterUses
 		operations.argumentBindings = operations.argumentBindings || demand.argumentBindings
@@ -205,5 +219,5 @@ func operationsForRelations(relations []string) semanticOperations {
 
 func (operations semanticOperations) needsWalkFacts() bool {
 	return operations.imports || operations.calls || operations.functionRefs || operations.typeRefs ||
-		operations.accesses || operations.ambient || operations.suspensions
+		operations.accesses || operations.ambient || operations.suspensions || operations.assertions
 }

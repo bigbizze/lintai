@@ -109,6 +109,10 @@ type_contains(T, D) :- type_child(T, C), type_contains(C, D).
 Decl type_reaches_incomplete(Type).
 type_reaches_incomplete(T) :- type_incomplete(T, _).
 type_reaches_incomplete(T) :- type_child(T, C), type_reaches_incomplete(C).
+Decl type_assertion_cast(Site).
+type_assertion_cast(Site) :- type_assertion(Site, /as), !type_assertion_const(Site).
+type_assertion_cast(Site) :- type_assertion(Site, /angle_bracket), !type_assertion_const(Site).
+type_assertion_cast(Site) :- type_assertion(Site, /jsdoc_type), !type_assertion_const(Site).
 Decl type_is_promise(Type).
 type_is_promise(T) :- type_named(T, "lib", "Promise"), type_origin_kind(T, /lib).
 Decl signature_returns_awaited(Signature, Type).
