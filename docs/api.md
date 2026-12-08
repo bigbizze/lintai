@@ -254,7 +254,7 @@ Initialization, parsing and callbacks for a rule share state during its executio
 
 `lintai schema` reads the configured producer descriptions without collecting source facts. Rule programs use qualified names such as `ts.fn` or `app.fn`, according to the producer's configured namespace; `lintai.glob` belongs to the engine. Entity IDs are producer-owned strings and are distinct from file paths. A module ID is `ts:module:<file>`, not the file path. Location and tracking support are supplied by the producer for eligible anchors.
 
-Source syntax has one `ts.site` identity and either one `ts.site_owner` or unsupported-attribution evidence. A call's classification is evidence about that site. A direct callback argument uses its own site and is not an invocation. Each function has at most one whole signature from its file’s owner; join through `ts.fn_signature` before reading parameters and returns. The `fn_signature_unresolved` helper follows signature incompleteness. Different owned roots can still expose conflicting views of a shared type or declaration type.
+Source syntax has one `ts.site` identity and either one `ts.site_owner` or unsupported-attribution evidence. A call's classification is evidence about that site. Each call argument before the first spread argument uses its own site. A direct callback argument is not an invocation. Each function has at most one whole signature from its file’s owner; join through `ts.fn_signature` before reading parameters and returns. The `fn_signature_unresolved` helper follows signature incompleteness. Different owned roots can still expose conflicting views of a shared type or declaration type.
 
 The tables below are the Appendix A base contract. `E!` and `E?` are owned entities with required or optional location support; `E` is query-only, `P` is a path, `S` a string, `N` a name constant, `I` an integer and `L` a literal value. The owner-context contract in [the implementation specification](../specs/lintai-owner-context-implementation.md) defines populations and cardinalities.
 
@@ -267,6 +267,8 @@ Source correspondence is a separate domain: automatic declaration maps use parse
 The correspondence partition consists of `declaration_source_candidate`, `declaration_source`, `declaration_source_outcome`, all `source_entry*` and `source_binding*` relations, `source_endpoint`, `source_endpoint_incomplete` and `source_config_adjusted`. All other bases, including `declaration*`, `location`, `ambient_source` and `config_adjusted`, are ordinary. Endpoint metadata is published only for IDs referenced by retained `source_binding_checked_decl` and `source_binding_source_decl` rows, either declaration position in retained `declaration_source_candidate` and `declaration_source` rows, or checked declaration IDs in retained `declaration_source_outcome` rows. The whole metadata tuple is chosen deterministically; `/unsupported` or `/conflict` remains explicit. An endpoint shared by both domains keeps its ordinary reporting support, including an explicit null tracking value. Config values are paths, not entities, and have no reporting anchors.
 
 The `declaration_fn` relation is a direct link to a retained implementation. Its absence does not establish that an implementation does not exist. Overload declarations remain distinct. Each collected function has at most one whole signature, including its parameter marks and return. `fn_signature_unresolved` is a helper derived from `fn_signature` and `signature_incomplete`; request its bases when using `facts --relation`.
+
+`declaration_initializer_fn` links a `const` variable declaration to the function that is its direct initializer. Unlike `declaration_fn`, its population is closed: a variable declaration in a primary file that can hold a function has a link or `declaration_initializer_fn_incomplete` evidence. To find calls to an exported arrow function, join `ts.call_declaration(Site, D)`, `ts.declaration_fn(D, Fn)` and `ts.declaration_initializer_fn(Variable, Fn)`. When the variable has a type annotation, `call_declaration` selects the signature in the annotation, so also join `ts.call_edge(Site, Fn)` and `ts.declaration_initializer_fn(Variable, Fn)`.
 
 ### A.1 Source identity and lexical evidence
 
@@ -281,6 +283,8 @@ The `declaration_fn` relation is a direct link to a retained implementation. Its
 | `ts.fn_container/2` | `Fn:E!, Name:S` | Known containing class/object display name; absent when unnamed. |
 | `ts.fn_exported/1` | `Fn:E!` | Syntactically exported collected function. |
 | `ts.fn_async/1` | `Fn:E!` | Function has the async modifier; this is not a statement about every promise-returning function. |
+| `ts.fn_owner/2` | `Fn:E!, Owner:E!` | Unique representable lexical/execution owner of the function's creation: collected function or primary module. Same attribution as `site_owner`. |
+| `ts.fn_attribution_unsupported/2` | `Fn:E!, Reason:N` | No representable owner for the function's creation; /instance_construction or /unsupported_context. |
 | `ts.site/2` | `Site:E!, File:P` | Primary syntax-event population defined in section 7.2. |
 | `ts.site_owner/2` | `Site:E!, Owner:E!` | Unique representable lexical/execution owner: collected function or primary module. |
 | `ts.site_attribution_unsupported/2` | `Site:E!, Reason:N` | No representable owner; /instance_construction or /unsupported_context. |
@@ -327,13 +331,18 @@ For imports resolved into `node_modules`, `import_package` uses the directory na
 | `ts.call_unresolved/1` | `Site:E!` | An observed invocation cannot be followed to a retained implementation or supported external target. |
 | `ts.call_declaration/2` | `Site:E!, Declaration:E?` | Concrete signature declaration selected by a checked context, independent of runtime implementation resolution. |
 | `ts.call_declaration_incomplete/2` | `Site:E!, Reason:N` | Selected declaration/member evidence is /unresolved, /synthetic or /unsupported. |
+| `ts.call_arg/3` | `Site:E!, Position:I, Arg:E!` | Argument at a known 0-based argument position of a call site. Arg is the syntax of the argument, with its own site. Positions at and after a spread argument are not published. |
+| `ts.call_args_incomplete/2` | `Site:E!, Reason:N` | The argument list is not fully represented: /spread (a spread argument exists) or /unsupported (tagged template). |
+| `ts.param_ref/3` | `Site:E!, Fn:E!, Position:I` | The argument at Site, without parentheses and type-only wrappers, is a plain identifier bound to the parameter at Position of collected function Fn. A binding, not a value claim; see `param_assigned`. |
+| `ts.param_ref_unsupported/2` | `Site:E!, Reason:N` | The argument is a plain identifier that can hold a parameter value, but lintai does not track it: /alias, /destructured, /unresolved or /unsupported. |
+| `ts.param_assigned/2` | `Fn:E!, Position:I` | The parameter at Position of Fn is the target of an assignment somewhere in its file, including from nested functions. |
 | `ts.declaration_member/3` | `Declaration:E?, OwnerDeclaration:E?, Name:S` | Supported lexical named member and declaring owner; not a claim about the receiver’s runtime implementation. |
 | `ts.fn_ref/2` | `Site:E!, Target:E!` | Collected function used as a value. It is not necessarily invoked. Owner comes from site_owner. |
 | `ts.fn_value_escape/2` | `Site:E!, Kind:N` | Supported direct function-valued argument to external/unresolved invocation; only /argument exists. |
 | `ts.fn_value_escape_target/2` | `Site:E!, Target:E!` | Definite collected implementation identified in a transfer observation. |
 | `ts.fn_value_escape_unknown/1` | `Site:E!` | At least one transfer observation could not establish a definite collected implementation. |
 
-Runtime call resolution does not follow interprocedural return values or perform points-to analysis. For example, given a factory `make()` that returns an object containing a closure, both `const { a } = make(); a();` and `const h = make(); h.a();` leave the calls to `a` unresolved and emit `ts.call_unresolved`. `ts.calls_or_refs_reach` can still traverse `ts.fn_ref` edges for closures created or referenced inside `make()`; reachability through a reference does not prove that a closure runs.
+Runtime call resolution does not follow interprocedural return values or perform points-to analysis. For example, given a factory `make()` that returns an object containing a closure, both `const { a } = make(); a();` and `const h = make(); h.a();` leave the calls to `a` unresolved and emit `ts.call_unresolved`. `ts.calls_or_refs_reach` can still traverse `ts.fn_ref` edges for closures created or referenced inside `make()`; reachability through a reference does not prove that a closure runs. `call_arg`, `param_ref` and `fn_owner` are syntactic and lexical evidence. They do not follow values through variables, properties, returns or calls. A nested function is not proof of execution.
 
 `ts.call_declaration` joined with `ts.declaration_fn` describes declaration provenance, not sound runtime target resolution. A conditional return can cause the checker to select only one branch, and the declaration cannot account for mutation of an object's properties after it is created.
 
@@ -386,6 +395,8 @@ Runtime call resolution does not follow interprocedural return values or perform
 | `ts.declaration_type/3` | `Declaration:E?, Space:N, Type:E?` | Known type association for a declaration-type subject. |
 | `ts.declaration_type_incomplete/3` | `Declaration:E?, Space:N, Reason:N` | Subject-specific /unresolved, /unsupported or /conflict evidence. |
 | `ts.declaration_fn/2` | `Declaration:E?, Fn:E!` | Observed direct correspondence to a collected implementation. |
+| `ts.declaration_initializer_fn/2` | `Declaration:E?, Fn:E!` | Variable declaration in a primary file whose binding is `const`-like and whose initializer, without parentheses and `satisfies`, is the collected function Fn. |
+| `ts.declaration_initializer_fn_incomplete/2` | `Declaration:E?, Reason:N` | Variable declaration in a primary file that can hold a function value that is not linked: /call, /reference, /assertion, /mutable or /unsupported. |
 
 ### A.7 Export evidence
 
@@ -439,6 +450,8 @@ These helpers derive from base facts and inherit their reporting support. They d
 | `ts.site_in_fn(Site, Fn)` | `site_owner` whose owner is in `fn`. |
 | `ts.site_at_module(Site, Module)` | `site_owner` whose owner is in `module`. |
 | `ts.site_attribution_unknown(Site)` | Has a `site_attribution_unsupported` reason. |
+| `ts.fn_nested(Inner, Outer)` | Inner is created inside Outer, directly or through other functions; the chain stops at a module owner and at unsupported attribution. |
+| `ts.site_within_fn(Site, Fn)` | Fn owns Site, or owns a function that owns Site, at any depth. Lexical, not proof of execution. |
 | `ts.fn_awaits(Fn)` | Function owns an ordinary `/await` site. |
 | `ts.fn_suspends(Fn)` | Function owns any supported suspension kind. |
 | `ts.module_has_suspension(File)` | File contains a suspension site at any ownership scope. |

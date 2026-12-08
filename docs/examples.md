@@ -1850,3 +1850,197 @@ export default rule("arch.owner-adjustment-strict")
 	.report("violation")
 	.message(() => "This module's owner required a compiler option adaptation");
 ```
+
+## 52. Confirm each mint parameter
+
+Require a function with a `Mint` parameter to pass that parameter as argument 0 of `confirm` or `covers`. `ts.param_ref` names the function that declares the parameter, so a confirmation in a nested callback counts for the outer function. `ts.site_within_fn` limits the unknown evidence to calls inside the function. The fixture reports a function that confirms only one of two mints and a function that confirms a different value. An alias argument, a reassigned parameter and a spread call are indeterminate.
+
+```ts
+import { dl, rule } from "@lintai/sdk";
+
+// A function with a mint parameter must pass that parameter to confirm or covers.
+export default rule("semantic.mint-confirmed")
+	.version(2)
+	.program(dl`
+		Decl mint_type(Type).
+		mint_type(Type) :- ts.type_named(Type, "semantic-values", "Mint").
+
+		Decl check_member(Member).
+		check_member(Member) :- ts.declaration_member(Member, Owner, "confirm"),
+			ts.declaration_origin(Owner, /package, "semantic-values").
+		check_member(Member) :- ts.declaration_member(Member, Owner, "covers"),
+			ts.declaration_origin(Owner, /package, "semantic-values").
+		Decl check_call(Site).
+		check_call(Site) :- ts.call_declaration(Site, Member), check_member(Member).
+
+		Decl mint_param(Fn, File, Name, Position).
+		mint_param(Fn, File, Name, Position) :- ts.fn(Fn, File, Name), ts.fn_signature(Fn, Signature),
+			ts.signature_param(Signature, Position, Type), mint_type(Type).
+
+		Decl confirmed(Fn, Position).
+		confirmed(Fn, Position) :- check_call(Site), ts.call_arg(Site, 0, Arg), ts.param_ref(Arg, Fn, Position).
+
+		Decl unknown_check(Fn).
+		unknown_check(Fn) :- check_call(Site), ts.site_within_fn(Site, Fn), ts.call_arg(Site, 0, Arg),
+			ts.param_ref_unsupported(Arg, _).
+		unknown_check(Fn) :- check_call(Site), ts.site_within_fn(Site, Fn), ts.call_args_incomplete(Site, _).
+
+		Decl violation(Fn, File, Name, Position).
+		violation(Fn, File, Name, Position) :- mint_param(Fn, File, Name, Position),
+			!confirmed(Fn, Position), !ts.param_assigned(Fn, Position), !unknown_check(Fn).
+		Decl indeterminate(Fn, File, Name, Position).
+		indeterminate(Fn, File, Name, Position) :- mint_param(Fn, File, Name, Position),
+			!confirmed(Fn, Position), unknown_check(Fn).
+		indeterminate(Fn, File, Name, Position) :- mint_param(Fn, File, Name, Position),
+			ts.param_assigned(Fn, Position).
+	`)
+	.report("violation", "indeterminate")
+	.message((row, ctx) =>
+		ctx.assertion_id === "violation"
+			? `${row.Name} in ${row.File} never confirms the mint in parameter ${row.Position}`
+			: `Cannot tell if ${row.Name} in ${row.File} confirms the mint in parameter ${row.Position}`,
+	);
+```
+
+Credit is lexical. A confirmation in a closure counts although the closure may never run. A parameter whose type is an object that contains a mint is not a mint parameter.
+
+## 53. Strict own-actor authorization
+
+Require each `authorize` call inside an exported operation to pass the operation's own `Actor` parameter as argument 0. A module constant, a property of another object and a value from a call are violations. An alias, a reassigned actor and a spread call are indeterminate. A call in a callback of the operation is checked against the operation's parameter.
+
+```ts
+import { dl, rule } from "@lintai/sdk";
+
+// An operation authorizes with the actor that called it, not with another value.
+export default rule("arch.authorize-own-actor-strict")
+	.version(1)
+	.program(dl`
+		Decl operation(Fn).
+		operation(Fn) :- ts.fn(Fn, File, _), ts.fn_exported(Fn), lintai.glob(File, "src/operations/**").
+		Decl actor_type(Type).
+		actor_type(T) :- ts.type_named(T, Origin, "Actor"), ts.type_origin_kind(T, /source_file),
+			lintai.glob(Origin, "src/auth/**").
+		Decl actor_param(Fn, Position).
+		actor_param(Fn, P) :- operation(Fn), ts.fn_signature(Fn, Signature),
+			ts.signature_param(Signature, P, T), actor_type(T).
+
+		Decl authorize_call(Site, Op).
+		authorize_call(Site, Op) :- ts.call_edge(Site, Callee), ts.fn(Callee, "src/auth/authorize.ts", "authorize"),
+			ts.site_within_fn(Site, Op), actor_param(Op, _).
+
+		Decl own_actor(Site).
+		own_actor(Site) :- authorize_call(Site, Op), ts.call_arg(Site, 0, Arg), ts.param_ref(Arg, Op, P),
+			actor_param(Op, P), !ts.param_assigned(Op, P).
+		Decl unknown_actor(Site).
+		unknown_actor(Site) :- authorize_call(Site, _), ts.call_arg(Site, 0, Arg), ts.param_ref_unsupported(Arg, _).
+		unknown_actor(Site) :- authorize_call(Site, _), ts.call_args_incomplete(Site, _).
+		unknown_actor(Site) :- authorize_call(Site, Op), ts.call_arg(Site, 0, Arg), ts.param_ref(Arg, Op, P),
+			actor_param(Op, P), ts.param_assigned(Op, P).
+
+		Decl violation(Site).
+		violation(Site) :- authorize_call(Site, _), !own_actor(Site), !unknown_actor(Site).
+		Decl indeterminate(Site).
+		indeterminate(Site) :- unknown_actor(Site), !own_actor(Site).
+	`)
+	.report("violation", "indeterminate")
+	.expectNonEmpty("actor_type")
+	.message((_row, ctx) =>
+		ctx.assertion_id === "violation"
+			? "Pass the operation's own actor parameter to authorize"
+			: "Cannot tell which actor this authorize call uses",
+	);
+```
+
+`param_ref` is a binding, not a value claim: the rule joins `ts.param_assigned` so that a reassigned parameter is not treated as the original actor. An operation whose actor is destructured from a request object has no `Actor` parameter and is not checked.
+
+## 54. Writes through operations, with arrow exports
+
+Accept a configured write that is an exported `const` variable initialized with an arrow function or function expression. `ts.declaration_initializer_fn` links the variable to its function. Calls are found through `ts.call_declaration` with `ts.declaration_fn`, or through `ts.call_edge` when a type annotation makes `call_declaration` select the signature of the annotation. A variable that can hold a function that is not linked, such as `memo(fn)`, is reported as unresolved.
+
+```ts
+import { dl, rule } from "@lintai/sdk";
+import { resolveExportedDecl } from "@lintai/sdk/ts";
+
+const program = dl`
+	Decl write_decl(File, Name) descr [extensional()].
+	Decl write_owner_decl(File, Type) descr [extensional()].
+	Decl write_member(Type, Member) descr [extensional()].
+	Decl operation_glob(Pattern) descr [extensional()].
+	Decl allowed(File).
+	allowed(File) :- ts.site(_, File), operation_glob(Pattern), lintai.glob(File, Pattern).
+	${resolveExportedDecl({
+		entries: "write_decl",
+		space: dl.name("value"),
+		kinds: [dl.name("function"), dl.name("variable")],
+		target: "write_target",
+		issue: "write_issue",
+		uncertain: "write_uncertain",
+	})}
+	${resolveExportedDecl({
+		entries: "write_owner_decl",
+		space: dl.name("type"),
+		kinds: [dl.name("interface"), dl.name("class")],
+		target: "write_owner",
+		issue: "write_owner_issue",
+		uncertain: "write_owner_uncertain",
+	})}
+	write_target(Member) :-
+		write_owner(Owner), ts.declaration(Owner, Type, _), write_member(Type, Name),
+		ts.declaration_member(Member, Owner, Name).
+	Decl write_member_found(Type, Name).
+	write_member_found(Type, Name) :-
+		write_owner(Owner), ts.declaration(Owner, Type, _), write_member(Type, Name), ts.declaration_member(_, Owner, Name).
+
+	Decl write_variable(Declaration).
+	write_variable(D) :- write_target(D), ts.declaration(D, _, /variable).
+	Decl write_variable_module(Declaration, Module).
+	write_variable_module(D, M) :- write_decl(File, Name), ts.module_path(M, File),
+		ts.module_export(X, M, Name, /value), ts.export_target(X, D), write_variable(D).
+	Decl write_fn(Fn).
+	write_fn(Fn) :- write_variable(D), ts.declaration_initializer_fn(D, Fn).
+	Decl write_variable_classified(Declaration).
+	write_variable_classified(D) :- write_variable(D), ts.declaration_initializer_fn(D, _).
+	write_variable_classified(D) :- write_variable(D), ts.declaration_initializer_fn_incomplete(D, _).
+
+	Decl violation(Site, File).
+	violation(Site, File) :-
+		ts.call_declaration(Site, Target), write_target(Target), ts.site(Site, File), !allowed(File).
+	violation(Site, File) :-
+		ts.call_declaration(Site, Target), ts.declaration_fn(Target, Fn), write_fn(Fn),
+		ts.site(Site, File), !allowed(File).
+	violation(Site, File) :-
+		ts.call_edge(Site, Fn), write_fn(Fn), ts.site(Site, File), !allowed(File).
+	Decl unresolved(Module, Reason).
+	unresolved(M, Reason) :- write_decl(File, _), ts.module_path(M, File), write_issue(Reason).
+	unresolved(M, Reason) :- write_owner_decl(File, _), ts.module_path(M, File), write_owner_issue(Reason).
+	unresolved(M, "missing member") :- write_owner_decl(File, Type), ts.module_path(M, File),
+		write_owner(Owner), ts.declaration(Owner, Type, _), write_member(Type, Name), !write_member_found(Type, Name).
+	unresolved(M, "unsupported variable initializer") :- write_variable_module(D, M), ts.declaration_initializer_fn_incomplete(D, _).
+	unresolved(M, "variable is not a function") :- write_variable_module(D, M), !write_variable_classified(D).
+`;
+
+// Configured writes, including const arrow and function-expression exports, are called only from operations.
+export default rule("semantic.writes-through-operations")
+	.version(4)
+	.facts(() => ({
+		write_decl: [
+			["src/store.ts", "insert"],
+			["src/store.ts", "insertExpression"],
+			["src/store.ts", "insertSatisfies"],
+			["src/store.ts", "insertAnnotated"],
+			["src/store.ts", "insertMemo"],
+		],
+		write_owner_decl: [],
+		write_member: [],
+		operation_glob: [["src/operations/**"]],
+	}))
+	.program(program)
+	.report("violation", "unresolved")
+	.message((row) =>
+		"Reason" in row
+			? `A configured write could not be resolved to an exported function, function variable, interface or class declaration: ${row.Reason}`
+			: `${row.File} calls a configured write outside the operation modules`,
+	);
+```
+
+The program is bound to a `const` because it interpolates helper fragments. The `.facts()` callback lists one `write_decl` row for each export of `src/store.ts`. A variable whose checked type is not callable has no initializer row and is reported as "variable is not a function".

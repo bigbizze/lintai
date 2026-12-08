@@ -1,6 +1,7 @@
 package lintaiapi
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -103,6 +105,34 @@ type FunctionEscape struct {
 	Unknown      bool
 }
 
+// CallArgument is one argument of a call site at a known position.
+type CallArgument struct {
+	Call     string
+	Position int
+	Site     string
+}
+
+type CallArgumentsIncomplete struct{ Call, Reason string }
+
+// ParameterReference is an argument identifier bound to a parameter.
+type ParameterReference struct {
+	Site     string
+	Function string
+	Position int
+}
+
+type ParameterReferenceUnsupported struct{ Site, Reason string }
+
+type ParameterAssignment struct {
+	Function string
+	Position int
+}
+
+// FunctionOwner is the lexical owner of the creation of a collected function.
+type FunctionOwner struct {
+	Function, Owner, UnsupportedReason string
+}
+
 type FunctionSignatureObservation struct {
 	ParameterTypes []string
 	ParameterMarks []string
@@ -124,6 +154,10 @@ type DeclarationFact struct {
 	TypeSubjects     []string
 	TypeIncomplete   []DeclarationTypeUncertainty
 	Location         SourceLocation
+
+	// Initializer is the collected function of a direct variable initializer.
+	Initializer           string
+	InitializerIncomplete string
 }
 
 // SourceEndpointFact is metadata in the separate correspondence domain.
@@ -369,6 +403,14 @@ type Snapshot struct {
 	AmbientUses               []AmbientUse
 	GlobalRefs                []GlobalRef
 	FunctionEscapes           []FunctionEscape
+
+	CallArguments                  []CallArgument
+	CallArgumentsIncomplete        []CallArgumentsIncomplete
+	ParameterReferences            []ParameterReference
+	ParameterReferencesUnsupported []ParameterReferenceUnsupported
+	ParameterAssignments           []ParameterAssignment
+	FunctionOwners                 []FunctionOwner
+
 	// Raw per-program evidence, compared before public facts are flattened.
 	callDeclarationObservations []callDeclarationObservation
 	Directives                  []ModuleDirective
@@ -461,6 +503,12 @@ type extractor struct {
 	opaque                      []ImportOpaque
 	refs                        []FnRef
 	functionEscapes             []FunctionEscape
+	callArguments               []CallArgument
+	callArgumentsIncomplete     []CallArgumentsIncomplete
+	parameterReferences         []ParameterReference
+	parameterUnsupported        []ParameterReferenceUnsupported
+	parameterAssignments        []ParameterAssignment
+	functionOwners              []FunctionOwner
 	suspensionSites             []SuspensionSite
 	accesses                    []Access
 	typeRefs                    []TypeRef
@@ -510,6 +558,14 @@ type semanticOperations struct {
 	declarationTypes bool
 	typeStructure    bool
 	sourceRecovery   bool
+
+	// arguments registers argument sites; parameterBindings resolves
+	// argument identifiers and parameter assignments with the checker.
+	arguments               bool
+	parameterBindings       bool
+	functionOwners          bool
+	declarationInitializers bool
+
 	trackingCache    map[string]TrackingSupport
 	trackingPrevious map[string]TrackingSupport
 	moduleFiles      map[string]bool
@@ -522,6 +578,8 @@ type semanticOperations struct {
 // traversal entry points are actually skipped for a given demand.
 type semanticOperationVisits struct {
 	walkFacts, matchFnRef, semanticExports, callDeclarations int
+
+	parameterBindings, functionOwners, declarationInitializers int
 }
 
 // snapshotExtraction belongs to one BuildSnapshot call, so concurrent
@@ -855,7 +913,33 @@ func keepModuleFiles(snap *Snapshot) {
 		if !hasFunction(snap.Declarations[index].Function) {
 			snap.Declarations[index].Function = ""
 		}
+		// The initializer population stays closed when its link is removed.
+		if item := &snap.Declarations[index]; item.Initializer != "" && !hasFunction(item.Initializer) {
+			item.Initializer, item.InitializerIncomplete = "", "unsupported"
+		}
 	}
+	callSites := make(map[string]bool)
+	for _, item := range snap.CallEdges {
+		callSites[item.SemanticKey] = true
+	}
+	for _, item := range snap.ExternalCalls {
+		callSites[item.SemanticKey] = true
+	}
+	for _, item := range snap.CallsUnresolved {
+		callSites[item.SemanticKey] = true
+	}
+	snap.CallArguments = slices.DeleteFunc(snap.CallArguments, func(item CallArgument) bool { return !callSites[item.Call] })
+	snap.CallArgumentsIncomplete = slices.DeleteFunc(snap.CallArgumentsIncomplete, func(item CallArgumentsIncomplete) bool { return !callSites[item.Call] })
+	arguments := make(map[string]bool, len(snap.CallArguments))
+	for _, item := range snap.CallArguments {
+		arguments[item.Site] = true
+	}
+	snap.ParameterReferences = slices.DeleteFunc(snap.ParameterReferences, func(item ParameterReference) bool {
+		return !arguments[item.Site] || !hasFunction(item.Function)
+	})
+	snap.ParameterReferencesUnsupported = slices.DeleteFunc(snap.ParameterReferencesUnsupported, func(item ParameterReferenceUnsupported) bool { return !arguments[item.Site] })
+	snap.ParameterAssignments = slices.DeleteFunc(snap.ParameterAssignments, func(item ParameterAssignment) bool { return !hasFunction(item.Function) })
+	snap.FunctionOwners = slices.DeleteFunc(snap.FunctionOwners, func(item FunctionOwner) bool { return !hasFunction(item.Function) })
 }
 
 // Retain ordinary declarations independently from correspondence endpoints.
@@ -1138,6 +1222,14 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 		ImportsOpaque:               ex.opaque,
 		FnRefs:                      ex.refs,
 		FunctionEscapes:             ex.functionEscapes,
+
+		CallArguments:                  ex.callArguments,
+		CallArgumentsIncomplete:        ex.callArgumentsIncomplete,
+		ParameterReferences:            ex.parameterReferences,
+		ParameterReferencesUnsupported: ex.parameterUnsupported,
+		ParameterAssignments:           ex.parameterAssignments,
+		FunctionOwners:                 ex.functionOwners,
+
 		SuspensionSites:             ex.suspensionSites,
 		Accesses:                    ex.accesses,
 		TypeRefs:                    ex.typeRefs,
@@ -1470,6 +1562,18 @@ func mergeSnapshot(into *Snapshot, contribution *validatedContribution) error {
 	into.FunctionEscapes = mergeByEntityID(into.FunctionEscapes, partial.FunctionEscapes, func(item FunctionEscape) string {
 		return fmt.Sprintf("%s\x00%s\x00%t", item.Site, item.Target, item.Unknown)
 	})
+	into.CallArguments = mergeByEntityID(into.CallArguments, partial.CallArguments, func(item CallArgument) string {
+		return item.Call + "\x00" + strconv.Itoa(item.Position)
+	})
+	into.CallArgumentsIncomplete = mergeByEntityID(into.CallArgumentsIncomplete, partial.CallArgumentsIncomplete, func(item CallArgumentsIncomplete) string {
+		return item.Call + "\x00" + item.Reason
+	})
+	into.ParameterReferences = mergeByEntityID(into.ParameterReferences, partial.ParameterReferences, func(item ParameterReference) string { return item.Site })
+	into.ParameterReferencesUnsupported = mergeByEntityID(into.ParameterReferencesUnsupported, partial.ParameterReferencesUnsupported, func(item ParameterReferenceUnsupported) string { return item.Site })
+	into.ParameterAssignments = mergeByEntityID(into.ParameterAssignments, partial.ParameterAssignments, func(item ParameterAssignment) string {
+		return item.Function + "\x00" + strconv.Itoa(item.Position)
+	})
+	into.FunctionOwners = mergeByEntityID(into.FunctionOwners, partial.FunctionOwners, func(item FunctionOwner) string { return item.Function })
 	into.SuspensionSites = mergeByEntityID(into.SuspensionSites, partial.SuspensionSites, func(item SuspensionSite) string { return item.EntityID })
 	into.Accesses = mergeByEntityID(into.Accesses, partial.Accesses, func(item Access) string { return item.EntityID })
 	into.TypeRefs = mergeByEntityID(into.TypeRefs, partial.TypeRefs, func(item TypeRef) string { return item.EntityID })
@@ -1511,6 +1615,18 @@ func sortSnapshot(snapshot *Snapshot) {
 	slices.SortFunc(snapshot.CallsUnresolved, func(a, b CallUnresolved) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
 	slices.SortFunc(snapshot.ImportsOpaque, func(a, b ImportOpaque) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
 	slices.SortFunc(snapshot.FnRefs, func(a, b FnRef) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
+	slices.SortFunc(snapshot.CallArguments, func(a, b CallArgument) int {
+		return cmp.Or(strings.Compare(a.Call, b.Call), cmp.Compare(a.Position, b.Position))
+	})
+	slices.SortFunc(snapshot.CallArgumentsIncomplete, func(a, b CallArgumentsIncomplete) int {
+		return cmp.Or(strings.Compare(a.Call, b.Call), strings.Compare(a.Reason, b.Reason))
+	})
+	slices.SortFunc(snapshot.ParameterReferences, func(a, b ParameterReference) int { return strings.Compare(a.Site, b.Site) })
+	slices.SortFunc(snapshot.ParameterReferencesUnsupported, func(a, b ParameterReferenceUnsupported) int { return strings.Compare(a.Site, b.Site) })
+	slices.SortFunc(snapshot.ParameterAssignments, func(a, b ParameterAssignment) int {
+		return cmp.Or(strings.Compare(a.Function, b.Function), cmp.Compare(a.Position, b.Position))
+	})
+	slices.SortFunc(snapshot.FunctionOwners, func(a, b FunctionOwner) int { return strings.Compare(a.Function, b.Function) })
 	slices.SortFunc(snapshot.SuspensionSites, func(a, b SuspensionSite) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
 	slices.SortFunc(snapshot.Accesses, func(a, b Access) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
 	slices.SortFunc(snapshot.TypeRefs, func(a, b TypeRef) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
@@ -1682,10 +1798,16 @@ func (e *extractor) walkFacts(node *ast.Node, currentFunction *functionState, or
 	if e.operations.functionRefs && ast.IsIdentifier(node) {
 		e.matchFnRef(node, currentFunction, origin)
 	}
+	if e.operations.parameterBindings && ast.IsIdentifier(node) {
+		e.collectParameterAssignment(node, origin)
+	}
 
 	var functionOwner *functionState
 	if ast.IsFunctionLike(node) {
 		record := e.functionNodes[node]
+		if e.operations.functionOwners && record != nil && node.Body() != nil {
+			e.collectFunctionOwner(record, e.callSourceFor(node, currentFunction), node, origin)
+		}
 		functionOwner = &functionState{record: record, decoratorOwner: currentFunction}
 		if record == nil || node.Body() == nil {
 			functionOwner.reason = "unsupported_context"
@@ -2118,6 +2240,9 @@ func (e *extractor) collectCall(source callSource, node *ast.Node, origin observ
 		return
 	}
 	site := e.recordRuntimeCall(source, node)
+	if e.operations.arguments && site != "" {
+		e.collectCallArguments(source, site, node, origin)
+	}
 	if e.operations.callDeclarations && site != "" {
 		e.collectCallDeclaration(node, site, origin)
 	}

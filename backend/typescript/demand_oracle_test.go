@@ -43,8 +43,22 @@ export async function run<T extends string>(value: Shape<T>, tuple: Tuple, callb
   require(key);
   return value;
 }
-export class Container { field = missing(); method() { return helper; } }
+export class Container { field = missing(); handler = () => helper(); method() { return helper; } }
 export const anonymous = [1].map(value => value + 1);
+export function bindings(input: string, { part }: { part: string }, ...items: string[]) {
+  const alias = input;
+  accept(alias);
+  accept(part);
+  accept(absentName);
+  accept(...items);
+  accept`+"`tag ${input}`"+`;
+  accept(import("./other"));
+  accept(require("./other"));
+  input = "changed";
+}
+export const arrowExport = (value: number) => value;
+export const wrappedExport = makeHandler();
+function makeHandler() { return (value: number) => value; }
 export function unknown(value: MissingType): MissingType { return value; }
 export function literal(value: true | "ready"): true | "ready" { return value; }
 `)
