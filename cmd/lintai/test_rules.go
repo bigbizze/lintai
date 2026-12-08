@@ -28,6 +28,7 @@ import (
 	"github.com/bigbizze/lintai/internal/rulepack"
 	"github.com/bigbizze/lintai/internal/workspace"
 	"github.com/bigbizze/lintai/runtime"
+	"github.com/bigbizze/lintai/server"
 	"github.com/bigbizze/lintai/suppressions"
 	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
@@ -284,6 +285,8 @@ func runRuleCase(ctx context.Context, tempParent string, settings []typescript.O
 			actual[findingKey{found.RuleID, found.AssertionID, found.SourceLocation.File}]++
 		case diagnostics.KindRuleExecutionError:
 			report.errors = append(report.errors, fmt.Sprintf("rule %s failed in phase %s: %s", found.RuleID, found.Phase, found.Message))
+		case diagnostics.KindRuleConfigurationError:
+			report.errors = append(report.errors, fmt.Sprintf("rule %s/%s reported a configuration error: %s%s", found.RuleID, found.AssertionID, found.Message, server.ConfigEntrySuffix(found)))
 		default:
 			report.errors = append(report.errors, fmt.Sprintf("unexpected diagnostic kind %q from rule %s: %s", found.DiagnosticKind, found.RuleID, found.Message))
 		}

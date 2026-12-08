@@ -127,7 +127,7 @@ export default rule<{ layers: string[] }>("arch.layer-globs-match")
 	.message((row) => `The layer glob ${row.Pattern} matches no module`);
 ```
 
-With `layers = ["src/domain/**", "src/domian/**"]`, the second glob is reported at `lintai.toml` with the entry `/layers/1`. [Example 52](examples.md#52-report-a-configuration-entry-that-cannot-be-resolved) resolves configured exports with `resolveExportedDecl` and reports the entries that cannot be resolved.
+With `layers = ["src/domain/**", "src/domian/**"]`, the second glob is reported at `lintai.toml` with the entry `/layers/1`. [Example 57](examples.md#57-report-a-configuration-entry-that-cannot-be-resolved) resolves configured exports with `resolveExportedDecl` and reports the entries that cannot be resolved.
 
 - **The entry.** The first argument of a configuration predicate is a string in JSON Pointer syntax (RFC 6901) into the rule's raw options object: the value of `options` in `[rule."<id>"]`. `""` is the whole options object, `"/writes/1"` is the second element of `writes`, and `"/writes/1/member"` is its `member` key. `optionPointer("writes", 1)` from `@lintai/sdk` builds `"/writes/1"`. It escapes `~` as `~0` and `/` as `~1` in a string segment, accepts a non-negative safe integer as an index, and throws a `TypeError` for any other segment. A first argument that is not a string fails the rule with phase `report` ("entry ... is not an option pointer string"). A string that is not `""`, does not start with `/`, or has a `~` that is not followed by `0` or `1` fails the rule with phase `report` ("entry ... is not a valid option pointer"). The pointer does not need to name a value that exists.
 - **No anchor support.** The entry is not looked up in the producer anchor index, so a configuration predicate does not need a located producer entity. `message(row, ctx)` runs for each row with `ctx.assertion_id` set to the predicate name, and `--explain` attaches the proof, as for violations.
@@ -956,7 +956,7 @@ FAIL "new-shell-file"
   unexpected 1: arch.github-write-capability/indeterminate src/shell/new-adapter.ts
 ```
 
-A rule execution error, including a failed `expectNonEmpty`, makes the case an `ERROR` and prints the rule ID, phase and message. An error never satisfies an expectation, also in a case with `"expect": []`. Warnings and producer messages go to stderr with the case name. The command does not run `tsc`; a passing case does not prove that the fixture type-checks.
+A rule execution error, including a failed `expectNonEmpty`, makes the case an `ERROR` and prints the rule ID, phase and message. A `rule_configuration_error`, for example a configured export that the fixture does not declare, also makes the case an `ERROR` with exit code 3 and prints the rule ID, assertion ID, message and the failing option, for example `(option /writes/1)`. An error never satisfies an expectation, also in a case with `"expect": []`. Warnings and producer messages go to stderr with the case name. The command does not run `tsc`; a passing case does not prove that the fixture type-checks.
 
 | Code | Meaning |
 |---|---|
@@ -1290,7 +1290,7 @@ Fields:
 - `phase`: for execution errors, one of `load`, `config`, `integrity`, `program`, `program_parse`, `program_analysis`, `evaluation`, `premise`, `report`, `message`; absent for a `rule_configuration_error`
 - `explanation`: with `--explain`, the proof of the violation or configuration finding as ground atoms in depth-first order; `!atom` marks a negated premise that holds because the atom is absent
 
-A configuration finding of [example 52](examples.md#52-report-a-configuration-entry-that-cannot-be-resolved):
+A configuration finding of [example 57](examples.md#57-report-a-configuration-entry-that-cannot-be-resolved):
 
 ```json
 {

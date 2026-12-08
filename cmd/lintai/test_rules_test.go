@@ -25,6 +25,22 @@ indeterminate(S, F, R) :- scoped(S, F), ts.call_declaration_incomplete(S, R).
  messageFn:(row, ctx) => ctx.assertion_id};
 `
 
+// configuredFilesRule is capabilityRule with an option that lists files that
+// the workspace must contain. It reports the pointer of each missing file as a
+// configuration error.
+const configuredFilesRule = `export const config = {parse(v) { return {files: v.files || []} }};
+export default {id:"arch.write", versionValue:1, reportPredicates:["forbidden","unresolved"], reportConfigPredicates:["unresolved"],
+ programValue:({env}) => ({__lintaiKind:"fragment",text:` + "`" + `
+Decl forbidden(Site, File).
+forbidden(S, F) :- ts.site(S, F), lintai.glob(F, "src/shell/**"), ts.call_site(S), ts.call_declaration(S, D), ts.declaration_member(D, _, "write").
+Decl present(File).
+present(F) :- ts.module_path(_, F).
+Decl unresolved(Entry).
+${env.files.map((file, index) => ` + "`" + `unresolved("/files/${index}") :- ts.module_path(_, _), !present(${JSON.stringify(file)}).` + "`" + `).join("\n")}
+` + "`" + `}),
+ messageFn:(row, ctx) => ctx.assertion_id};
+`
+
 const writeSuite = `{"entry":"lintai-rules/write.ts","rule_id":"arch.write","base":"base","cases":[
  {"name":"clean","analyze":["src/shell/reader.ts"],"expect":[]},
  {"name":"plant","overlay":"plants/write","analyze":["src/shell/new-adapter.ts"],"expect":[{"assertion_id":"forbidden","file":"src/shell/new-adapter.ts"}]}
@@ -130,6 +146,17 @@ func TestTestRulesComparesExactFindings(t *testing.T) {
 		if !strings.Contains(stdout, "  error: rule arch.write failed in phase premise: ") {
 			t.Fatalf("output lacks the premise error:\n%s", stdout)
 		}
+	})
+	t.Run("configuration error names the option", func(t *testing.T) {
+		root := ruleFixtureWorkspace(t, writeEntries+"[rule.\"arch.write\"]\noptions = { files = [\"src/capability.ts\", \"src/missing.ts\"] }\n", map[string]string{
+			"lintai-rules/write.ts": configuredFilesRule,
+		})
+		code, stdout, stderr := testRules(t, root, "tests/write/suite.json")
+		if code != exitRuleError {
+			t.Fatalf("exit %d, want %d\n%s%s", code, exitRuleError, stdout, stderr)
+		}
+		requireOutput(t, stdout, `ERROR "clean"`, `ERROR "plant"`,
+			"  error: rule arch.write/unresolved reported a configuration error: unresolved (option /files/1)")
 	})
 }
 
