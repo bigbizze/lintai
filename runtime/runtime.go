@@ -28,7 +28,6 @@ type LoadedRule struct {
 	detach       goja.Callable
 	env          goja.Value
 	strictRowFn  goja.Callable
-	configIssues goja.Callable
 }
 
 // SuppressionDeclaration is raw rule metadata. Its option shape is validated
@@ -222,18 +221,22 @@ func decodeRuleMetadata(vm *goja.Runtime, decoded *decodedRule) (err error) {
 
 // checkReportConfig requires every configuration predicate to be reported
 // once. The SDK concatenates the report() and reportConfig() lists, so a
-// predicate passed to both appears twice in report.
+// predicate passed to both appears twice in report. Duplicates in
+// reportConfig are checked first, because each one also adds to the report
+// count.
 func checkReportConfig(report, reportConfig []string) error {
-	reported := make(map[string]int, len(report))
-	for _, predicate := range report {
-		reported[predicate]++
-	}
 	seen := make(map[string]struct{}, len(reportConfig))
 	for _, predicate := range reportConfig {
 		if _, duplicate := seen[predicate]; duplicate {
 			return fmt.Errorf("reportConfig() predicate %q is listed twice", predicate)
 		}
 		seen[predicate] = struct{}{}
+	}
+	reported := make(map[string]int, len(report))
+	for _, predicate := range report {
+		reported[predicate]++
+	}
+	for _, predicate := range reportConfig {
 		switch reported[predicate] {
 		case 0:
 			return fmt.Errorf("reportConfig() predicate %q is not reported", predicate)
@@ -277,30 +280,6 @@ func Inspect(ctx context.Context, code string) (RuleInspection, error) {
 				return freeze(out);
 			}
 		})();
-		const lintaiConfigIssues = (() => {
-			const {isArray} = Array, {isSafeInteger} = Number;
-			return function issues(thrown) {
-				if (thrown === null || typeof thrown !== "object") return null;
-				const list = thrown.issues;
-				if (!isArray(list) || list.length === 0) return null;
-				const out = [];
-				for (let i = 0; i < list.length; i++) {
-					const item = list[i];
-					if (item === null || typeof item !== "object") return null;
-					const message = item.message, path = item.path;
-					if (typeof message !== "string" || !isArray(path)) return null;
-					const segments = [];
-					for (let j = 0; j < path.length; j++) {
-						const segment = path[j];
-						if (typeof segment === "number" && isSafeInteger(segment) && segment >= 0) segments[j] = segment === 0 ? 0 : segment;
-						else if (typeof segment === "string") segments[j] = segment;
-						else return null;
-					}
-					out[i] = [segments, message];
-				}
-				return out;
-			};
-		})();
 		function lintaiStrictRow(row) {
 			return new Proxy(row, {
 				get(target, key) {
@@ -316,7 +295,6 @@ func Inspect(ctx context.Context, code string) (RuleInspection, error) {
 	}
 	detach, _ := goja.AssertFunction(vm.Get("lintaiDetach"))
 	strictRowFn, _ := goja.AssertFunction(vm.Get("lintaiStrictRow"))
-	configIssues, _ := goja.AssertFunction(vm.Get("lintaiConfigIssues"))
 	var decoded decodedRule
 	err := inVM(vm, func() error {
 		if _, err := vm.RunString(code); err != nil {
@@ -338,7 +316,6 @@ func Inspect(ctx context.Context, code string) (RuleInspection, error) {
 		detach:       detach,
 		stop:         stop,
 		strictRowFn:  strictRowFn,
-		configIssues: configIssues,
 	}
 	keepRuntime = true
 	return result, nil
@@ -468,11 +445,7 @@ func (r *LoadedRule) Configure(options map[string]any) error {
 			input, err = r.parseConfig(r.config, input)
 			if err != nil {
 				if ex, ok := err.(*goja.Exception); ok {
-					issuesErr, readErr := r.configIssuesError(ex)
-					if readErr != nil {
-						return readErr
-					}
-					if issuesErr != nil {
+					if issuesErr := r.configIssuesError(ex); issuesErr != nil {
 						return issuesErr
 					}
 				}
@@ -485,43 +458,58 @@ func (r *LoadedRule) Configure(options map[string]any) error {
 }
 
 // configIssuesError reads the issue list of a thrown value. It runs inside
-// inVM, because reading the issues can run rule getters. It returns nil when
-// the value is not an issue list with at least one issue.
-func (r *LoadedRule) configIssuesError(ex *goja.Exception) (*ConfigIssuesError, error) {
-	result, err := r.configIssues(goja.Undefined(), ex.Value())
-	if err != nil {
-		return nil, err
+// inVM, because reading the issues can run rule getters, and a getter that
+// throws unwinds to inVM. It returns nil when the value is not an issue list
+// with at least one issue.
+func (r *LoadedRule) configIssuesError(ex *goja.Exception) *ConfigIssuesError {
+	thrown, ok := ex.Value().(*goja.Object)
+	if !ok {
+		return nil
 	}
-	items, ok := result.Export().([]any)
-	if !ok || len(items) == 0 {
-		return nil, nil
+	list, ok := thrown.Get("issues").(*goja.Object)
+	if !ok || list.ClassName() != "Array" {
+		return nil
 	}
-	issues := make([]ConfigIssue, 0, len(items))
-	for _, item := range items {
-		pair := item.([]any)
-		segments := pair[0].([]any)
+	length := list.Get("length").ToInteger()
+	if length == 0 {
+		return nil
+	}
+	var issues []ConfigIssue
+	for i := range length {
+		item, ok := list.Get(strconv.FormatInt(i, 10)).(*goja.Object)
+		if !ok {
+			return nil
+		}
+		message, path := item.Get("message"), item.Get("path")
+		pathObject, ok := path.(*goja.Object)
+		if !goja.IsString(message) || !ok || pathObject.ClassName() != "Array" {
+			return nil
+		}
 		var pointer strings.Builder
-		for _, segment := range segments {
+		for j := range pathObject.Get("length").ToInteger() {
+			segment := pathObject.Get(strconv.FormatInt(j, 10))
 			pointer.WriteByte('/')
-			switch typed := segment.(type) {
-			case string:
-				pointer.WriteString(strings.ReplaceAll(strings.ReplaceAll(typed, "~", "~0"), "/", "~1"))
-			case int64:
-				pointer.WriteString(strconv.FormatInt(typed, 10))
-			case float64:
-				pointer.WriteString(strconv.FormatInt(int64(typed), 10))
+			switch {
+			case goja.IsString(segment):
+				pointer.WriteString(strings.ReplaceAll(strings.ReplaceAll(segment.String(), "~", "~0"), "/", "~1"))
+			case goja.IsNumber(segment):
+				index := segment.ToFloat()
+				if index < 0 || index > 9007199254740991 || math.Trunc(index) != index {
+					return nil
+				}
+				pointer.WriteString(strconv.FormatInt(int64(index), 10))
 			default:
-				return nil, nil
+				return nil
 			}
 		}
-		issues = append(issues, ConfigIssue{Pointer: pointer.String(), Message: pair[1].(string)})
+		issues = append(issues, ConfigIssue{Pointer: pointer.String(), Message: message.String()})
 	}
 	slices.SortFunc(issues, func(a, b ConfigIssue) int {
 		return cmp.Or(cmp.Compare(a.Pointer, b.Pointer), cmp.Compare(a.Message, b.Message))
 	})
-	message := "rule threw an exception whose message could not be read"
-	r.runtime.Try(func() { message = ex.Error() })
-	return &ConfigIssuesError{Message: message, Issues: slices.Compact(issues)}, nil
+	errorMessage := "rule threw an exception whose message could not be read"
+	r.runtime.Try(func() { errorMessage = ex.Error() })
+	return &ConfigIssuesError{Message: errorMessage, Issues: slices.Compact(issues)}
 }
 
 func fragmentText(vm *goja.Runtime, value goja.Value) (string, bool) {

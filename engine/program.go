@@ -189,12 +189,16 @@ func prepareProgram(catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym
 		return nil, failPhase("program_analysis", "%v", err)
 	}
 	reportDecls := make([]ast.Decl, 0, len(report))
+	configSyms := make(map[ast.PredicateSym]struct{}, len(reportConfig))
 	for _, name := range report {
 		decl, ok := findDecl(unit.Decls, name)
 		if !ok {
 			return nil, failPhase("program_analysis", "reported predicate %q has no Decl in the program", name)
 		}
 		reportDecls = append(reportDecls, decl)
+		if slices.Contains(reportConfig, name) {
+			configSyms[decl.DeclaredAtom.Predicate] = struct{}{}
+		}
 	}
 	sort.Slice(reportDecls, func(i, j int) bool {
 		if reportDecls[i].DeclaredAtom.Predicate.Symbol != reportDecls[j].DeclaredAtom.Predicate.Symbol {
@@ -202,14 +206,6 @@ func prepareProgram(catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym
 		}
 		return reportDecls[i].DeclaredAtom.Predicate.Arity < reportDecls[j].DeclaredAtom.Predicate.Arity
 	})
-	configSyms := make(map[ast.PredicateSym]struct{}, len(reportConfig))
-	for _, name := range reportConfig {
-		decl, ok := findDecl(unit.Decls, name)
-		if !ok {
-			return nil, failPhase("program_analysis", "reported predicate %q has no Decl in the program", name)
-		}
-		configSyms[decl.DeclaredAtom.Predicate] = struct{}{}
-	}
 	policies, perr := validateSuppressionPolicies(suppressionDeclarations, reportDecls, configSyms)
 	if perr != nil {
 		return nil, perr

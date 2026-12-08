@@ -20,6 +20,11 @@ import (
 
 type RulePolicy = workspace.RulePolicy
 
+// ConfigLocations locates rule tables, options and entries in the workspace
+// configuration file. Only the configuration loader of this module builds a
+// non-zero value.
+type ConfigLocations = workspace.ConfigLocations
+
 // Config is the analysis policy bound to one session. Open normalizes and
 // detaches it; a caller evaluating a different policy opens another session.
 type Config struct {
@@ -46,6 +51,19 @@ type Config struct {
 	// configuration file. The zero value locates nothing; findings are then
 	// reported without a location.
 	ConfigLocations ConfigLocations
+}
+
+// configLocation turns a range found in ConfigLocations into a diagnostic
+// location named relative to the workspace root.
+func (options Config) configLocation(found workspace.Range, ok bool) *diagnostics.SourceLocation {
+	if !ok || options.ConfigLocations.File == "" {
+		return nil
+	}
+	return &diagnostics.SourceLocation{
+		File:      reportingName(options.WorkspaceRoot, options.ConfigLocations.File),
+		StartLine: found.StartLine, StartColumn: found.StartColumn,
+		EndLine: found.EndLine, EndColumn: found.EndColumn,
+	}
 }
 
 // SuppressionUpdate is a one-shot write request for UpdateSuppressions.
@@ -462,8 +480,8 @@ func (e *Session) analyzeWithEvidence(ctx context.Context, mode observe.Mode, st
 	if err := ruleCatalog.loadMetadata(ctx, true); err != nil {
 		return Result{}, run, evidence, err
 	}
-	knownRules, loaded := classifyRuleIDs(ruleCatalog, config.locator())
-	generateRulePrograms(ruleCatalog, config, config.locator())
+	knownRules, loaded := classifyRuleIDs(ruleCatalog, config)
+	generateRulePrograms(ruleCatalog, config)
 	for _, rule := range ruleCatalog.rules {
 		if rule.loadError != nil {
 			run.complete = false
@@ -679,11 +697,12 @@ func runPreparedRule(rule *ruleRecord, assembled composedFacts, options Config, 
 			finding := diagnostics.Diagnostic{
 				RuleID: rule.metadata.ID, AssertionID: item.predicate,
 				DiagnosticKind: diagnostics.KindRuleConfigurationError, Severity: diagnostics.SeverityError,
-				Message:     message,
-				Provenance:  diagnostics.Provenance{RuleVersion: rule.metadata.Version},
-				Explanation: append([]string(nil), item.explanation...),
+				Message:        message,
+				Provenance:     diagnostics.Provenance{RuleVersion: rule.metadata.Version},
+				Explanation:    append([]string(nil), item.explanation...),
+				SourceLocation: options.configLocation(options.ConfigLocations.Option(rule.metadata.ID, item.pointer)),
+				ConfigEntry:    &diagnostics.ConfigEntry{Pointer: item.pointer},
 			}
-			options.locator().option(rule.metadata.ID, item.pointer).apply(&finding)
 			provisional = append(provisional, finding)
 			outcome.configFindings++
 			continue
@@ -751,7 +770,6 @@ func severityOf(options Config, id string) diagnostics.Severity {
 }
 
 func unknownPolicyRules(options Config, known map[string]struct{}) []diagnostics.Diagnostic {
-	locator := options.locator()
 	ids := make([]string, 0)
 	for id := range options.Rule {
 		if _, ok := known[id]; !ok {
@@ -762,7 +780,7 @@ func unknownPolicyRules(options Config, known map[string]struct{}) []diagnostics
 	result := make([]diagnostics.Diagnostic, 0, len(ids))
 	for _, id := range ids {
 		item := errorDiagnostic(id, "config", 0, "", nil, fmt.Sprintf("policy is configured for rule %q, but no loaded rule has this id", id))
-		locator.ruleTable(id).apply(&item)
+		item.SourceLocation = options.configLocation(options.ConfigLocations.RuleTable(id))
 		result = append(result, item)
 	}
 	return result

@@ -42,6 +42,7 @@ func TestInspectPureBundle(t *testing.T) {
 		{name: "non-string list item", script: `base.reportPredicates = [1]; globalThis.LintAIPureModule = {default: base};`, wantError: "item 0 must be a string", knownID: true},
 		{name: "unreported configuration predicate", script: `base.reportPredicates = ["v"]; base.reportConfigPredicates = ["c"]; globalThis.LintAIPureModule = {default: base};`, wantError: "is not reported", knownID: true},
 		{name: "configuration predicate also reported", script: `base.reportPredicates = ["a", "a"]; base.reportConfigPredicates = ["a"]; globalThis.LintAIPureModule = {default: base};`, wantError: "is passed to both report() and reportConfig()", knownID: true},
+		{name: "configuration predicate listed twice", script: `base.reportPredicates = ["a", "a"]; base.reportConfigPredicates = ["a", "a"]; globalThis.LintAIPureModule = {default: base};`, wantError: `reportConfig() predicate "a" is listed twice`, knownID: true},
 		{name: "invalid expectation", script: `base.expectNonEmptyPredicates = {}; globalThis.LintAIPureModule = {default: base};`, wantError: "expectNonEmpty()", knownID: true},
 		{name: "invalid suppression", script: `base.suppressionDeclarations = "bad"; globalThis.LintAIPureModule = {default: base};`, wantError: "suppression()", knownID: true},
 		{name: "invalid suppression item", script: `base.suppressionDeclarations = [null]; globalThis.LintAIPureModule = {default: base};`, wantError: "assertion string", knownID: true},
