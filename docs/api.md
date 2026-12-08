@@ -254,7 +254,7 @@ Initialization, parsing and callbacks for a rule share state during its executio
 
 `lintai schema` reads the configured producer descriptions without collecting source facts. Rule programs use qualified names such as `ts.fn` or `app.fn`, according to the producer's configured namespace; `lintai.glob` belongs to the engine. Entity IDs are producer-owned strings and are distinct from file paths. A module ID is `ts:module:<file>`, not the file path. Location and tracking support are supplied by the producer for eligible anchors.
 
-Source syntax has one `ts.site` identity and either one `ts.site_owner` or unsupported-attribution evidence. A call's classification is evidence about that site. Each call argument before the first spread argument uses its own site. A direct callback argument is not an invocation. Each function has at most one whole signature from its file’s owner; join through `ts.fn_signature` before reading parameters and returns. The `fn_signature_unresolved` helper follows signature incompleteness. Different owned roots can still expose conflicting views of a shared type or declaration type.
+Source syntax has one `ts.site` identity and either one `ts.site_owner` or unsupported-attribution evidence. Type assertion expressions are sites. A call's classification is evidence about that site. Each call argument before the first spread argument uses its own site. A direct callback argument is not an invocation. Each function has at most one whole signature from its file’s owner; join through `ts.fn_signature` before reading parameters and returns. The `fn_signature_unresolved` helper follows signature incompleteness. Different owned roots can still expose conflicting views of a shared type or declaration type.
 
 The tables below are the Appendix A base contract. `E!` and `E?` are owned entities with required or optional location support; `E` is query-only, `P` is a path, `S` a string, `N` a name constant, `I` an integer and `L` a literal value. The owner-context contract in [the implementation specification](../specs/lintai-owner-context-implementation.md) defines populations and cardinalities.
 
@@ -285,7 +285,7 @@ The `declaration_fn` relation is a direct link to a retained implementation. Its
 | `ts.fn_async/1` | `Fn:E!` | Function has the async modifier; this is not a statement about every promise-returning function. |
 | `ts.fn_owner/2` | `Fn:E!, Owner:E!` | Unique representable lexical/execution owner of the function's creation: collected function or primary module. Same attribution as `site_owner`. |
 | `ts.fn_attribution_unsupported/2` | `Fn:E!, Reason:N` | No representable owner for the function's creation; /instance_construction or /unsupported_context. |
-| `ts.site/2` | `Site:E!, File:P` | Primary syntax-event population defined in section 7.2. |
+| `ts.site/2` | `Site:E!, File:P` | Primary syntax-event population defined in section 7.2, including type assertion expressions. |
 | `ts.site_owner/2` | `Site:E!, Owner:E!` | Unique representable lexical/execution owner: collected function or primary module. |
 | `ts.site_attribution_unsupported/2` | `Site:E!, Reason:N` | No representable owner; /instance_construction or /unsupported_context. |
 | `ts.suspension_site/2` | `Site:E!, Kind:N` | Ordinary /await, /for_await or /await_using syntax; not proof of execution. |
@@ -341,8 +341,20 @@ For imports resolved into `node_modules`, `import_package` uses the directory na
 | `ts.fn_value_escape/2` | `Site:E!, Kind:N` | Supported direct function-valued argument to external/unresolved invocation; only /argument exists. |
 | `ts.fn_value_escape_target/2` | `Site:E!, Target:E!` | Definite collected implementation identified in a transfer observation. |
 | `ts.fn_value_escape_unknown/1` | `Site:E!` | At least one transfer observation could not establish a definite collected implementation. |
+| `ts.fn_encloses/2` | `Outer:E!, Inner:E!` | Inner is a collected function whose nearest enclosing execution context is the collected function Outer. Decorators and computed member names belong to the surrounding context. No row when that context is not collected. |
+| `ts.param_call/3` | `Site:E!, Fn:E!, Index:I` | Unresolved invocation whose callee is eligible parameter Index of Fn. The site keeps its `call_unresolved` row. Index excludes a `this` parameter. |
+| `ts.param_escape/3` | `Site:E!, Fn:E!, Index:I` | Function-valued argument transfer (`fn_value_escape`) whose value is eligible parameter Index of Fn. |
+| `ts.call_arg_fn/3` | `Site:E!, Index:I, Ref:E!` | At `call_edge` Site, runtime argument Index is a definite collected function. Ref is the `fn_ref` site of that argument, with the attribution of Site. |
+| `ts.call_arg_param/4` | `Site:E!, Index:I, Fn:E!, ParamIndex:I` | At `call_edge` Site, runtime argument Index is eligible parameter ParamIndex of Fn, which encloses the call. |
+| `ts.call_arg_none/2` | `Site:E!, Index:I` | At `call_edge` Site, runtime argument Index is absent, `null`, `void <expression>` or the global `undefined`. |
 
 Runtime call resolution does not follow interprocedural return values or perform points-to analysis. For example, given a factory `make()` that returns an object containing a closure, both `const { a } = make(); a();` and `const h = make(); h.a();` leave the calls to `a` unresolved and emit `ts.call_unresolved`. `ts.calls_or_refs_reach` can still traverse `ts.fn_ref` edges for closures created or referenced inside `make()`; reachability through a reference does not prove that a closure runs. `call_arg`, `param_ref` and `fn_owner` are syntactic and lexical evidence. They do not follow values through variables, properties, returns or calls. A nested function is not proof of execution.
+
+A parameter is eligible when it is a plain identifier with no default value, is not a rest or `this` parameter, has exactly one declaration, and its function and nested functions do not assign it, use `arguments` or `with`, or call `eval`. A parameter used inside a nested closure is eligible only when every closure between the use and the parameter's function is a function literal that is invoked or passed as an argument where it is created. A method of a returned object therefore keeps only its `call_unresolved` row. Calls through a property of a parameter (`opts.onDone()`), through `.call`, `.apply` or `.bind`, with `new` or as a tag have no `param_call` row.
+
+Argument rows describe each fixed parameter slot of the `call_edge` target, before any rest parameter. A slot with a default value, a slot at or after a spread argument, and an argument that is not one of the three forms above have no row. Tagged template calls have no argument rows.
+
+> If `good()` calls `apply(pure)` and `bad()` calls `apply(Date.now)`, the unknown argument affects `bad`, not `good`. A forwarded parameter transfers the obligation to its caller. `apply` itself remains conditional.
 
 `ts.call_declaration` joined with `ts.declaration_fn` describes declaration provenance, not sound runtime target resolution. A conditional return can cause the checker to select only one branch, and the declaration cannot account for mutation of an object's properties after it is created.
 
@@ -436,12 +448,24 @@ Runtime call resolution does not follow interprocedural return values or perform
 |---|---|---|
 | `ts.location/6` | `Entity:E!, File:P, StartLine:I, StartColumn:I, EndLine:I, EndColumn:I` | Physically locatable ordinary entities in the full configured TypeScript domain. Source-only correspondence endpoints use independent optional anchors, not this relation. No implicit request during reporting. |
 
+### A.10 Type assertions
 
-Types are rooted in function-signature observations and exported-declaration type subjects. Structural limits appear in `ts.type_incomplete`; display text is for review, not semantic matching. Declaration metadata, declaration-type associations, direct function links and source-map outcomes have separate uncertainty relations. Source associations preserve checked and source identities rather than asserting build freshness.
+| Predicate | Ordered arguments | Meaning |
+|---|---|---|
+| `ts.type_assertion/2` | `Site:E!, Form:N` | One row per assertion expression in a primary file. Form is /as, /angle_bracket, /non_null, /satisfies, /jsdoc_type or /jsdoc_satisfies. |
+| `ts.type_assertion_const/1` | `Site:E!` | The assertion is a const assertion (`as const`, `<const>`, JSDoc `@type {const}`). It has no type rows. |
+| `ts.type_assertion_target/2` | `Site:E!, Type:E?` | Known asserted type: the written type, the `satisfies` constraint, or the non-null result type. |
+| `ts.type_assertion_source/2` | `Site:E!, Type:E?` | Known type of the operand at that location, before the assertion. |
+| `ts.type_assertion_incomplete/3` | `Site:E!, Part:N, Reason:N` | Part /target or /source is /unresolved or /unsupported. A known target row can remain when only part of the written type is unresolved. |
+| `ts.type_assertion_operand/2` | `Site:E!, Inner:E!` | The operand of Site, after parentheses are removed, is the assertion site Inner. |
+
+An assertion is `x as T`, `<T>x`, `x!`, `x satisfies T`, or a JSDoc `@type` or `@satisfies` cast in a JavaScript file. A declaration annotation such as `/** @type {T} */ const x = y;` is not an assertion. A JSDoc cast is located at the range of its operand. Its site ID is still distinct from the operand's site ID. Target and source rows join the `ts.type_*` graph by type ID. An unresolved target or source has no type row; it has a `ts.type_assertion_incomplete` row instead, so `x as Missing` is not published as `/any`. Structural limits of a known target or source type are in `ts.type_incomplete`. The operand link does not follow variables: in `const u = x as unknown; u as T` the two assertions have no `ts.type_assertion_operand` row.
+
+Types are rooted in function-signature observations, exported-declaration type subjects and type assertion targets and sources. Structural limits appear in `ts.type_incomplete`; display text is for review, not semantic matching. Declaration metadata, declaration-type associations, direct function links and source-map outcomes have separate uncertainty relations. Source associations preserve checked and source identities rather than asserting build freshness.
 
 ## Prelude and caveats
 
-These helpers derive from base facts and inherit their reporting support. They do not turn unknown callback transfer into an unresolved invocation.
+These helpers derive from base facts and inherit their reporting support. Except for the unbound-call helpers, they do not turn unknown callback transfer into an unresolved invocation.
 
 | Helper | Meaning |
 |---|---|
@@ -473,16 +497,33 @@ These helpers derive from base facts and inherit their reporting support. They d
 | `ts.owner_has_unresolved_call(Owner)` | Owner of an actual unresolved invocation, not of a callback event alone. |
 | `ts.owner_reaches_unresolved(Owner)` | Direct unresolved invocation or propagation backward over calls and references. |
 | `ts.module_has_unresolved_call(File)` | File of an unresolved invocation, using `site`, not the broad `location` relation. |
+| `ts.fn_within(Inner, Outer)` | Inner is Outer or is nested in Outer through `fn_encloses`. |
+| `ts.call_arg_bound(Site, Index)` | Argument Index at Site has a `call_arg_fn`, `call_arg_param` or `call_arg_none` row. |
+| `ts.param_call_site(Site)` | Site has a `param_call` row. |
+| `ts.param_escape_site(Site)` | Site has a `param_escape` row. |
+| `ts.param_obligation(Owner, Fn, Index)` | Running Owner, within an invocation of Fn, may call whatever was passed to Fn as argument Index. It comes from a parameter call or transfer, propagates through calls and references to closures nested in Fn, and moves to a caller that forwards its own parameter. |
+| `ts.owner_has_unbound_call(Owner)` | Owner contains an invocation or transfer whose function cannot be established: an unresolved call that is not a parameter call; an unknown function-value transfer that is not a parameter transfer; a call that leaves an obligated argument unbound; a call or reference to a closure carrying Fn's obligation from outside Fn; or any value use of a function with its own obligation, including passing it as a callback and a function referencing itself. |
+| `ts.owner_reaches_unbound_call(Owner)` | `owner_has_unbound_call` or propagation backward over calls and references. |
+| `ts.owner_has_param_obligation(Owner)` | Owner has a `param_obligation`: its result depends on an argument. |
 | `ts.owner_calls_package(Owner, Package)` | Direct external invocation with origin kind `/package` and a represented owner. |
 | `ts.module_calls_package(File, Package)` | File of a direct `/package` external invocation. |
 | `ts.type_child(Type, Child)` | Union of represented type argument/member/property/function-signature child edges. |
 | `ts.type_contains(Type, Inner)` | One-or-more-step closure of type_child; respects the producer's explicit structural limits. |
 | `ts.type_reaches_incomplete(Type)` | The type itself or a represented descendant has type-incomplete evidence. |
+| `ts.type_assertion_cast(Site)` | Non-const `/as`, `/angle_bracket` or `/jsdoc_type` assertion: the forms that replace the operand type with a written type without an assignability check. |
 | `ts.type_is_promise(Type)` | Named `Promise` with origin kind `/lib`, not a same-spelled ambient module/type. |
 | `ts.signature_returns_awaited(Signature, Type)` | One library-Promise layer removed from that signature's return, otherwise that return itself. |
 
 
 All-pairs closures may be quadratic; target-oriented helpers propagate backward instead.
+
+`owner_reaches_unbound_call` is the per-caller form of `owner_reaches_unresolved`. A parameter call is unresolved inside its function, but a caller that binds the argument at a `call_edge` does not inherit it: the binding guarantees an `fn_ref` from the caller to the bound function, so strict helpers that follow references, such as `owner_reaches_ambient_strict`, attribute what that function reaches to the caller.
+
+> If `good()` calls `apply(pure)` and `bad()` calls `apply(Date.now)`, the unknown argument affects `bad`, not `good`. A forwarded parameter transfers the obligation to its caller. `apply` itself remains conditional.
+
+`owner_reaches_unbound_call` also reports unknown function values passed to external code (`fn_value_escape_unknown`), which `owner_reaches_unresolved` does not. Existing helpers, including `owner_reaches_unresolved`, are unchanged.
+
+A strict rule that required `!ts.owner_reaches_unresolved(O)` should require `!ts.owner_reaches_unbound_call(O)` instead. For an unconditional claim about the function itself, also require `!ts.owner_has_param_obligation(O)` or report a separate conditional finding. This applies to internal functions too when their callers are outside the files the rule selects. A binding assumes lintai's static call target model; it does not account for method replacement or overrides at runtime. An absent or nullish argument discharges only the callback dependency: the call can still throw, and a `void` operand can still have effects.
 
 ## Ambient sources and caveats
 
@@ -603,6 +644,7 @@ lintai facts [--workspace-root <dir>] [--config <file>] [--exclude <glob>]... [-
 lintai scope --explain [--json] [--workspace-root <dir>] [--config <file>] [--exclude <glob>]... [--source <file>]... [--files tsconfig|walk] [--source-links <file>]
 lintai lock [--workspace-root <dir>] [--lock-file <path>] [--suppressions-location <path>]
 lintai rules [--workspace-root <dir>] [--rules-lock <path>] [--json]
+lintai test-rules --suite <suite.json> [--workspace-root <dir>]
 lintai serve
 ```
 
@@ -783,6 +825,204 @@ Exit codes:
 | 1 | At least one error-severity violation or unused suppression remains, and no execution failure took priority. |
 | 2 | Invalid arguments, configuration, saved format or suppression policy, including `suppression_policy_mismatch`. |
 | 3 | Integrity or rule execution failure, producer failure or cancellation. Violations from other rules may still be in the output. |
+
+### Rule fixture tests
+
+```sh
+lintai test-rules --suite <suite.json> [--workspace-root <dir>]
+```
+
+`lintai test-rules` runs one real rule on small example workspaces that you declare: a clean example and one or more planted violations. A case passes only when the rule reports exactly the expected findings. Use it to prove that a rule finds a violation in a new file, and that an ill-typed call does not give `indeterminate` instead of the finding that you intended.
+
+The command does not change your source tree, publish a pack, or read or update the rules lock or suppressions. It tests the rule on the declared examples only. It is not an audit of the workspace and does not replace a locked `check` in CI.
+
+- `--suite`: the suite manifest, relative to the invocation directory. It is required.
+- `--workspace-root`: the workspace that contains `lintai.toml` and the rule entry. The default is the invocation directory.
+
+One invocation tests one rule entry. Use a separate suite for each rule. There is no discovery, no snapshot update and no lock flag, and `check` flags are not accepted.
+
+#### Suite manifest
+
+The manifest is one JSON object. The command rejects unknown fields, duplicate keys, keys in a different letter case, `null` values, invalid UTF-8 and data after the object.
+
+| Field | Meaning |
+|---|---|
+| `entry` | The rule entry, exactly as it appears in `[rules].entries`. |
+| `rule_id` | The ID that the entry declares. |
+| `base` | The directory of base fixture files, relative to the manifest. |
+| `cases` | A nonempty array of cases. |
+| `cases[].name` | A nonempty name, unique in the suite. |
+| `cases[].overlay` | Optional. A directory of fixture files that the case adds to the base, relative to the manifest. |
+| `cases[].analyze` | A nonempty list of distinct files that the run must analyze as primary files. |
+| `cases[].expect` | The expected findings: objects with `assertion_id` and `file`. An empty array means no findings. Repeat an object to require that many findings. |
+
+At least one case in the suite must expect a finding, so that a rule that reports nothing cannot pass. Paths in `analyze` and `file` are relative to the case root and use `/`, for example `src/shell/new-adapter.ts`. The `base` and overlay directories must be different directories under the manifest's directory, and one must not contain another. The command resolves the manifest through links to its physical file and uses that file's directory.
+
+`analyze` is a check of the result, not a way to add files. The run uses the production scope from `lintai.toml`. A listed file that the run does not analyze is a failure, also in a clean case. This catches a fixture that the production scope does not select. A selected file can still be outside the rule's own glob; the planted case tests that.
+
+#### Fixture files
+
+A base or overlay directory contains only directories and regular files. Each file name ends in `.fixture`. The command copies the bytes of each file into the case and removes one `.fixture` from its name, so `plants/write/src/shell/new-adapter.ts.fixture` becomes `src/shell/new-adapter.ts`. The live TypeScript checks of your repository do not see the plant, and the case path matches the production globs.
+
+Include everything that the case needs: the sources, `tsconfig.json.fixture`, and local declarations or package stubs that the compiler needs to resolve the calls. The command does not copy application files, install dependencies or link to your `node_modules`. Stubs describe the fixture, not the current interfaces of the application.
+
+A package stub is a `node_modules` directory inside the fixture. A typical `.gitignore` ignores every `node_modules` directory. Add a negation after that line, for example `!rule-tests/**/node_modules/`, and check it with `git check-ignore -v <path>`. Alternatively, add the files with `git add -f`.
+
+Each case starts from the base. The overlay adds files or replaces a base file at the exact same path. It cannot delete a file or put a file where the base has a directory. The command rejects these before it runs any case:
+
+- a link, a special file, or a file name without `.fixture`;
+- a destination name that is empty, `.` or `..`, or that contains `\`;
+- a path that is a file in one place and a directory in another;
+- two spellings of a path that are equal after NFC normalization and Unicode case folding, also across the base and the overlay;
+- a fixture `lintai.toml`, `lintai-suppressions.json`, `lintai-rules.lock.json` or `.lintai` at the case root, compared in the same way;
+- a directory name with `..`, or a directory that is not inside the manifest's directory.
+
+#### How a case runs
+
+1. The command reads the workspace-root `lintai.toml`. The file must exist and `[rules].entries` must list `entry`. It compiles only that entry, once, in memory, against the workspace so that its imports resolve. It writes nothing under `.lintai` and never uses a published pack. The entry must declare `rule_id`, and its severity must not be `off`.
+2. For each case, it writes the base and the overlay into a new private directory in the system temporary directory. `TMPDIR` must not be inside the workspace or the suite directory. The command removes the directory after the case, also after a failure or an interrupt. A process that is killed can leave the directory, but never changes the repository.
+3. It analyzes the case root with the production settings: the options and severity of the tested rule, producers, file modes and `[workspace]` scope. It passes only the tested rule's `[rule."<id>"]` table, so the tables of other rules do not apply. It does not copy or apply suppressions.
+4. It opens a new analysis session for each case and closes it after the case.
+
+`[workspace].sources` and `source_links` must be relative paths without `\` or `..`. Each case must supply the exact sources, the source-links file and each `sourceTsconfig` that it names, also when the rule does not use them. The error names the case and the missing file.
+
+Compiler resolution is not hermetic. TypeScript can read packages in a parent directory of the temporary directory, and a tsconfig can name an explicit path. Use a clean temporary directory in CI, provide local stubs, and set `compilerOptions.types` to `[]` when the fixture needs no ambient packages. Run only fixtures that you trust: the temporary directory is not a sandbox for the compiler.
+
+#### Results
+
+The command compares the `architecture_violation` findings of each case with its `expect` list. It compares `(rule_id, assertion_id, file)` as a multiset over the full result: a duplicate finding counts, warning-severity findings count, and findings in files that the case does not name count. Messages, proof text, lines and fact revisions do not count. When two causes give `indeterminate` at the same file, they are not different unless the rule reports different assertion IDs.
+
+The command prints one line per case in manifest order: `PASS`, `FAIL` or `ERROR` and the case name. For a failure, it prints each file that the run did not analyze and the sorted missing and unexpected findings with their counts. A rule that reports `indeterminate` instead of `forbidden` prints both lines:
+
+```text
+FAIL "new-shell-file"
+  missing 1: arch.github-write-capability/forbidden src/shell/new-adapter.ts
+  unexpected 1: arch.github-write-capability/indeterminate src/shell/new-adapter.ts
+```
+
+A rule execution error, including a failed `expectNonEmpty`, makes the case an `ERROR` and prints the rule ID, phase and message. An error never satisfies an expectation, also in a case with `"expect": []`. Warnings and producer messages go to stderr with the case name. The command does not run `tsc`; a passing case does not prove that the fixture type-checks.
+
+| Code | Meaning |
+|---|---|
+| 0 | Every case passed. |
+| 1 | A case did not analyze a listed file, or has missing or unexpected findings. |
+| 2 | Invalid arguments, manifest, `lintai.toml` or fixture files. The command checks these before it runs a case. |
+| 3 | The entry does not compile, its metadata does not load, an analysis or rule fails, the result contains a diagnostic kind or suppression that a test cannot use, or the run was cancelled. |
+
+After a failed or broken case the command continues with the next case. Code 3 takes precedence over code 1.
+
+#### Example
+
+This rule forbids calls to a `write` member from `src/shell`.
+
+`lintai-rules/github-write-capability.ts`:
+
+```ts
+import { dl, rule } from "@lintai/sdk";
+
+export default rule("arch.github-write-capability")
+	.version(1)
+	.program(dl`
+		Decl shell_call(Site, File).
+		shell_call(Site, File) :- ts.site(Site, File), lintai.glob(File, "src/shell/**"), ts.call_site(Site).
+		Decl forbidden(Site, File).
+		forbidden(Site, File) :- shell_call(Site, File), ts.call_declaration(Site, Declaration),
+			ts.declaration_member(Declaration, _, "write").
+		Decl indeterminate(Site, File, Reason).
+		indeterminate(Site, File, Reason) :- shell_call(Site, File),
+			ts.call_declaration_incomplete(Site, Reason).
+	`)
+	.report("forbidden", "indeterminate")
+	.expectNonEmpty("shell_call")
+	.message((_row, ctx) =>
+		ctx.assertion_id === "forbidden"
+			? "Shell code must not call write on the GitHub capability"
+			: "Cannot determine the declared member of this shell call",
+	);
+```
+
+`lintai.toml`:
+
+```toml
+[rules]
+entries = ["lintai-rules/github-write-capability.ts"]
+```
+
+`rule-tests/github-write/suite.json`:
+
+```json
+{
+	"entry": "lintai-rules/github-write-capability.ts",
+	"rule_id": "arch.github-write-capability",
+	"base": "base",
+	"cases": [
+		{ "name": "read-only", "analyze": ["src/shell/reader.ts"], "expect": [] },
+		{
+			"name": "new-shell-file",
+			"overlay": "plants/write",
+			"analyze": ["src/shell/new-adapter.ts"],
+			"expect": [{ "assertion_id": "forbidden", "file": "src/shell/new-adapter.ts" }]
+		}
+	]
+}
+```
+
+`rule-tests/github-write/base/tsconfig.json.fixture`:
+
+```json
+{
+	"compilerOptions": { "strict": true, "module": "preserve", "moduleResolution": "bundler", "types": [] },
+	"include": ["src"]
+}
+```
+
+`rule-tests/github-write/base/src/github.ts.fixture`:
+
+```ts
+export interface GitHub {
+	read(path: string): string;
+	write(path: string, body: string): void;
+}
+```
+
+`rule-tests/github-write/base/src/shell/reader.ts.fixture`:
+
+```ts
+import type { GitHub } from "../github";
+
+export function show(github: GitHub): string {
+	return github.read("README.md");
+}
+```
+
+`rule-tests/github-write/plants/write/src/shell/new-adapter.ts.fixture`:
+
+```ts
+import type { GitHub } from "../github";
+
+export function publish(github: GitHub): void {
+	github.write("CHANGELOG.md", "release");
+}
+```
+
+Run the suite:
+
+```sh
+pnpm exec lintai test-rules --suite rule-tests/github-write/suite.json
+```
+
+```text
+PASS "read-only"
+PASS "new-shell-file"
+lintai test-rules: 2 cases passed
+```
+
+In CI, run the suite and the normal locked check:
+
+```sh
+pnpm exec lintai test-rules --suite rule-tests/github-write/suite.json
+pnpm exec lintai build-rules && pnpm exec lintai check --rules-lock lintai-rules.lock.json
+```
 
 ## Linter rules
 

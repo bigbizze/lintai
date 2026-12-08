@@ -17,8 +17,23 @@ func TestUnknownRelationEnablesAllOperations(t *testing.T) {
 		if !(ops.functions && ops.imports && ops.calls && ops.callDeclarations && ops.functionRefs &&
 			ops.typeRefs && ops.accesses && ops.ambient && ops.suspensions && ops.exports &&
 			ops.signatures && ops.declarationTypes && ops.typeStructure && ops.sourceRecovery &&
-			ops.arguments && ops.parameterBindings && ops.functionOwners && ops.declarationInitializers) {
+			ops.arguments && ops.parameterBindings && ops.functionOwners && ops.declarationInitializers &&
+			ops.assertions && ops.assertionTypes && ops.enclosures && ops.parameterUses &&
+			ops.argumentBindings && ops.argumentFunctions) {
 			t.Fatalf("%v did not enable all operations: %+v", names, ops)
+		}
+	}
+}
+
+// A type request must collect every type root, including assertion roots, and
+// assertion types are resolved only while walking assertion nodes.
+func TestTypeOperationsIncludeAssertionRoots(t *testing.T) {
+	for name, ops := range relationOperations {
+		if ops.typeStructure && !ops.assertionTypes {
+			t.Errorf("%s has typeStructure without assertionTypes", name)
+		}
+		if ops.assertionTypes && !ops.assertions {
+			t.Errorf("%s has assertionTypes without assertions", name)
 		}
 	}
 }
@@ -28,13 +43,15 @@ func TestDemandSkipsCollectors(t *testing.T) {
 	files := writeWorkspace(t, root, map[string]string{"main.ts": `
 import "side-effect";
 export function local() { return 1; }
+function apply(f: () => number) { return f(); }
 export function invoke() {
+  apply(local);
   Date.now();
   const ref = local;
   local();
   [1].map(local);
   [1].map(() => 1);
-  return ref;
+  return ref as unknown;
 }
 export function bind(value: number) {
   value = value + 1;
@@ -63,25 +80,32 @@ export const memoized = memo((value: number) => value);`})
 		visits.parameterBindings == 0 || visits.functionOwners == 0 || visits.declarationInitializers == 0 ||
 		len(full.CallArguments) == 0 || len(full.ParameterReferences) == 0 || len(full.ParameterAssignments) == 0 || len(full.FunctionOwners) == 0 ||
 		!slices.ContainsFunc(full.Declarations, func(item DeclarationFact) bool { return item.Initializer != "" }) ||
-		!slices.ContainsFunc(full.Declarations, func(item DeclarationFact) bool { return item.InitializerIncomplete != "" }) {
+		!slices.ContainsFunc(full.Declarations, func(item DeclarationFact) bool { return item.InitializerIncomplete != "" }) ||
+		visits.assertionTypes == 0 || len(full.TypeAssertions) == 0 ||
+		visits.parameterScans == 0 || visits.argumentBindings == 0 || len(full.ParameterCalls) == 0 || len(full.ArgumentFunctions) == 0 || len(full.FunctionEnclosures) == 0 {
 		t.Fatalf("inadequate full-collection witness: %+v", visits)
 	}
 	// Prove the full site table contains both kinds of syntax in this fixture.
-	hasSite := func(id string) bool {
-		return slices.ContainsFunc(full.Sites, func(site SourceSite) bool { return site.ID == id && site.Owner != "" })
+	hasSite := func(sites []SourceSite, id string) bool {
+		return slices.ContainsFunc(sites, func(site SourceSite) bool { return site.ID == id && site.Owner != "" })
 	}
 	for _, site := range full.ExportSites {
-		if !hasSite(site.ID) {
+		if !hasSite(full.Sites, site.ID) {
 			t.Fatalf("missing owned export site %s", site.ID)
 		}
 	}
 	for _, ref := range full.FnRefs {
-		if !hasSite(ref.SemanticKey) {
+		if !hasSite(full.Sites, ref.SemanticKey) {
 			t.Fatalf("missing owned reference site %s", ref.SemanticKey)
 		}
 	}
+	// Callback bindings are separate work that existing relations never start.
+	enclosures, visits := build([]string{"fn_encloses"})
+	if visits.walkFacts != 0 || !reflect.DeepEqual(enclosures.FunctionEnclosures, full.FunctionEnclosures) {
+		t.Fatalf("isolated enclosures: %+v", visits)
+	}
 	for _, name := range []string{"fn", "import_edge", "fn_ref", "fn_value_escape", "call_edge", "site", "site_owner", "location",
-		"call_arg", "fn_owner", "param_assigned", "declaration", "declaration_fn", "declaration_initializer_fn"} {
+		"call_arg", "fn_owner", "param_assigned", "declaration", "declaration_fn", "declaration_initializer_fn", "type_assertion"} {
 		t.Run(name, func(t *testing.T) {
 			names := []string{name}
 			if name == "fn" {
@@ -90,6 +114,9 @@ export const memoized = memo((value: number) => value);`})
 			snap, visits := build(names)
 			if name != "location" && name != "declaration" && name != "declaration_fn" && visits.callDeclarations != 0 {
 				t.Fatalf("unexpected call declaration visits: %d", visits.callDeclarations)
+			}
+			if visits.parameterScans != 0 || visits.argumentBindings != 0 || len(snap.FunctionEnclosures) != 0 {
+				t.Fatalf("existing relation started callback binding work: %+v", visits)
 			}
 			switch name {
 			case "fn":
@@ -142,6 +169,15 @@ export const memoized = memo((value: number) => value);`})
 			case "site", "site_owner":
 				if !slices.Equal(snap.Sites, full.Sites) {
 					t.Fatal("site population or ownership differs")
+				}
+			case "type_assertion":
+				if visits.assertionTypes != 0 || len(snap.TypeAssertions) != len(full.TypeAssertions) || len(snap.Types) != 0 {
+					t.Fatalf("isolated assertions: %+v", visits)
+				}
+				for _, item := range snap.TypeAssertions {
+					if !hasSite(snap.Sites, item.SemanticKey) || item.Target != "" || item.Source != "" {
+						t.Fatalf("assertion without its site or with types: %+v", item)
+					}
 				}
 			case "location":
 				declarations := slices.Clone(full.Declarations)

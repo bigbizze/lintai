@@ -216,6 +216,18 @@ func TestRelationExamples(t *testing.T) {
 				"arch.selected-source-links-applied-strict unused packages/contracts/src/public.ts:1",
 			},
 		},
+		{
+			name: "a10-type-assertions",
+			want: []string{
+				"semantic.no-brand-casts violation src/app/violation.ts:4",
+				"semantic.no-brand-casts violation src/app/violation.ts:5",
+				"semantic.no-brand-casts indeterminate src/app/incomplete.ts:2",
+				"arch.no-double-cast violation src/app/violation.ts:5",
+				"arch.no-as-any violation src/app/violation.ts:6",
+				"arch.no-as-any violation src/legacy/cast.js:2",
+				"arch.domain-type-casts violation src/app/violation.ts:7",
+			},
+		},
 	}
 	for _, family := range families {
 		t.Run(family.name, func(t *testing.T) {

@@ -129,7 +129,7 @@ Decl fn_attribution_unsupported(Fn, Reason)
 Decl site(Site, File)
   descr [
     extensional(),
-    doc("Primary syntax-event population defined in section 7.2."),
+    doc("Primary syntax-event population defined in section 7.2, including type assertion expressions."),
     arg(Site, "Site"),
     arg_role(Site, "entity"),
     arg_report_support(Site, "required"),
@@ -438,6 +438,85 @@ Decl type_ref_target(Site, TargetFile)
     arg_role(TargetFile, "path")
   ].
 
+Decl type_assertion(Site, Form)
+  descr [
+    extensional(),
+    doc("Assertion expression in a primary file; /as, /angle_bracket, /non_null, /satisfies, /jsdoc_type or /jsdoc_satisfies."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Form, "Form"),
+    arg_representation(Form, "name"),
+    arg_allowed_name(Form, "as"),
+    arg_allowed_name(Form, "angle_bracket"),
+    arg_allowed_name(Form, "non_null"),
+    arg_allowed_name(Form, "satisfies"),
+    arg_allowed_name(Form, "jsdoc_type"),
+    arg_allowed_name(Form, "jsdoc_satisfies")
+  ].
+
+Decl type_assertion_const(Site)
+  descr [
+    extensional(),
+    doc("Const assertion; it has no target, source or incomplete rows."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required")
+  ].
+
+Decl type_assertion_target(Site, Type)
+  descr [
+    extensional(),
+    doc("Known asserted type: written type, satisfies constraint or non-null result."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Type, "Type"),
+    arg_role(Type, "entity"),
+    arg_report_support(Type, "optional")
+  ].
+
+Decl type_assertion_source(Site, Type)
+  descr [
+    extensional(),
+    doc("Known operand type at the assertion, before the assertion applies."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Type, "Type"),
+    arg_role(Type, "entity"),
+    arg_report_support(Type, "optional")
+  ].
+
+Decl type_assertion_incomplete(Site, Part, Reason)
+  descr [
+    extensional(),
+    doc("Target or source type evidence is /unresolved or /unsupported; a known target can remain."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Part, "Part"),
+    arg_representation(Part, "name"),
+    arg_allowed_name(Part, "target"),
+    arg_allowed_name(Part, "source"),
+    arg(Reason, "Reason"),
+    arg_representation(Reason, "name"),
+    arg_allowed_name(Reason, "unresolved"),
+    arg_allowed_name(Reason, "unsupported")
+  ].
+
+Decl type_assertion_operand(Site, Inner)
+  descr [
+    extensional(),
+    doc("The operand of Site, without parentheses, is the assertion site Inner."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Inner, "Inner"),
+    arg_role(Inner, "entity"),
+    arg_report_support(Inner, "required")
+  ].
+
 Decl call_site(Site)
   descr [
     extensional(),
@@ -635,6 +714,87 @@ Decl fn_value_escape_unknown(Site)
     arg(Site, "Site"),
     arg_role(Site, "entity"),
     arg_report_support(Site, "required")
+  ].
+
+Decl fn_encloses(Outer, Inner)
+  descr [
+    extensional(),
+    doc("Inner is a collected function whose nearest enclosing function-like node is the collected function Outer."),
+    arg(Outer, "Outer"),
+    arg_role(Outer, "entity"),
+    arg_report_support(Outer, "required"),
+    arg(Inner, "Inner"),
+    arg_role(Inner, "entity"),
+    arg_report_support(Inner, "required")
+  ].
+
+Decl param_call(Site, Fn, Index)
+  descr [
+    extensional(),
+    doc("Unresolved invocation whose callee is eligible parameter Index of Fn. The site also has call_unresolved. Index excludes a this parameter."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Fn, "Fn"),
+    arg_role(Fn, "entity"),
+    arg_report_support(Fn, "required"),
+    arg(Index, "Index"),
+    arg_representation(Index, "integer")
+  ].
+
+Decl param_escape(Site, Fn, Index)
+  descr [
+    extensional(),
+    doc("Function-valued argument transfer (fn_value_escape) whose value is eligible parameter Index of Fn."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Fn, "Fn"),
+    arg_role(Fn, "entity"),
+    arg_report_support(Fn, "required"),
+    arg(Index, "Index"),
+    arg_representation(Index, "integer")
+  ].
+
+Decl call_arg_fn(Site, Index, Ref)
+  descr [
+    extensional(),
+    doc("At call_edge Site, runtime argument Index is a definite collected function. Ref is the fn_ref site of that argument."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Index, "Index"),
+    arg_representation(Index, "integer"),
+    arg(Ref, "Ref"),
+    arg_role(Ref, "entity"),
+    arg_report_support(Ref, "required")
+  ].
+
+Decl call_arg_param(Site, Index, Fn, ParamIndex)
+  descr [
+    extensional(),
+    doc("At call_edge Site, runtime argument Index is eligible parameter ParamIndex of Fn, which encloses the call."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Index, "Index"),
+    arg_representation(Index, "integer"),
+    arg(Fn, "Fn"),
+    arg_role(Fn, "entity"),
+    arg_report_support(Fn, "required"),
+    arg(ParamIndex, "ParamIndex"),
+    arg_representation(ParamIndex, "integer")
+  ].
+
+Decl call_arg_none(Site, Index)
+  descr [
+    extensional(),
+    doc("At call_edge Site, runtime argument Index is absent, null or undefined."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Index, "Index"),
+    arg_representation(Index, "integer")
   ].
 
 Decl fn_signature(Fn, Signature)

@@ -21,6 +21,8 @@ ts.call_arg("ts:site:569c0e12f9674bfe34f31b714d334746428c3067f655060de3071e19682
 ts.call_arg("ts:site:6375a41615a21f76e301d8f9d7df43f83adbcf490f644ce3de3b04eb97fef8d5",0,"ts:site:dbb47755078d9f5dbacaba7ffb10c89c7251acbc5720c8db3204cd31a6e85a02").
 ts.call_arg("ts:site:f67277e35589ef30e1d1535014d8d88bb86e0aed22930a29e0fe166f8d369cc4",0,"ts:site:a7474ac78e63fa899ab8377f4395499d43cc05c21749ef1fa545dc33e6559499").
 ts.call_arg("ts:site:fe5cef9a6c2cb4db0cab51b4bcf0d19ebda43d28e850fe1e9a7d3b4061a9d63e",0,"ts:site:6b29fb412ad592cbf71bf3df49b95f4747f9e52ce40082af941a027b4c9889fa").
+ts.call_arg_fn("ts:site:f67277e35589ef30e1d1535014d8d88bb86e0aed22930a29e0fe166f8d369cc4",0,"ts:site:a7474ac78e63fa899ab8377f4395499d43cc05c21749ef1fa545dc33e6559499").
+ts.call_arg_param("ts:site:6375a41615a21f76e301d8f9d7df43f83adbcf490f644ce3de3b04eb97fef8d5",0,"ts:fn:2a0440e6810928a512dc834d183e43f67f9df75b1f87bbb8a527797b6f355c60",0).
 ts.call_declaration("ts:site:15767e525fc7dda561b5259060c262d389fab69ef94a19d149e04b33c99a423f","ts:decl:3e0f10190d3259318b7da217211d103cb0aeb0d36259c823a8db72979c3ee0a4").
 ts.call_declaration("ts:site:18c90b55bf2b74a2a21e249e30150432bd70d4a20084967926b4c579462984cf","ts:decl:eee954139200dd4a83a58f9173300482e65ccadc531bc90de7ef3cb2b9fbeeba").
 ts.call_declaration("ts:site:4fb3eeb2020555748bc3b156a7afd33a58c84e82523b51fbc8a608026ea2af91","ts:decl:a75553bced3376904d1192f8036702a5beed5fc18a6e6847ca17a25d9322d55a").
@@ -222,6 +224,7 @@ ts.fn("ts:fn:cd9817a9667535fe104b85b5e18e1a804801c9edd69db6df7e3917b140453df1","
 ts.fn("ts:fn:d8a4cdf2ac4c75456ffdf78b15242865e10a8f4cf8eea0909388bdec7dd27c52","src/pure/time.ts","<anonymous@59>").
 ts.fn_async("ts:fn:0c83656b131f9059c8df214a935214c3d7aa41f4c1b6165171e109abe9c23943").
 ts.fn_async("ts:fn:5da169c91d92a56f115ea7990caf1d05eacbfe015bf073a1607eab1eaf533633").
+ts.fn_encloses("ts:fn:aa234f78c375743203aea90966a67f772997a17b3d2d0e87d0814b5697bba0ef","ts:fn:d8a4cdf2ac4c75456ffdf78b15242865e10a8f4cf8eea0909388bdec7dd27c52").
 ts.fn_exported("ts:fn:0c83656b131f9059c8df214a935214c3d7aa41f4c1b6165171e109abe9c23943").
 ts.fn_exported("ts:fn:17024e38e2626683588078ad03ebea6ba6cb7b37a1726dfb2e1ea24ddde5e7d1").
 ts.fn_exported("ts:fn:2a0440e6810928a512dc834d183e43f67f9df75b1f87bbb8a527797b6f355c60").
@@ -531,6 +534,7 @@ ts.module_path("ts:module:src/services/clock.ts","src/services/clock.ts").
 ts.module_path("ts:module:src/services/fetch-data.ts","src/services/fetch-data.ts").
 ts.module_path("ts:module:src/ui/broken.ts","src/ui/broken.ts").
 ts.module_path("ts:module:src/ui/label.ts","src/ui/label.ts").
+ts.param_call("ts:site:18c90b55bf2b74a2a21e249e30150432bd70d4a20084967926b4c579462984cf","ts:fn:51f70d9d4e73ff706e4bbb4c7bc93e6bf19fbaa974efd779e7c46d88abc05169",0).
 ts.param_ref("ts:site:dbb47755078d9f5dbacaba7ffb10c89c7251acbc5720c8db3204cd31a6e85a02","ts:fn:2a0440e6810928a512dc834d183e43f67f9df75b1f87bbb8a527797b6f355c60",0).
 ts.signature_arity("ts:signature:0f3927cdbec701fec9314dd7d5acb3f58e3b71350d725b27eef002035a211e99",0).
 ts.signature_arity("ts:signature:114d635492c4760299392b4b024802ccd87226ce5fbcfa7719be58b267a6fab7",1).
