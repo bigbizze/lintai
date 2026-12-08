@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,7 +18,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"syscall"
 	"unicode/utf8"
 
@@ -36,22 +37,22 @@ import (
 // the manifest; base and overlay directories are relative to it.
 type ruleSuite struct {
 	dir    string
-	entry  string
-	ruleID string
-	base   string
-	cases  []ruleCase
+	Entry  string     `json:"entry"`
+	RuleID string     `json:"rule_id"`
+	Base   string     `json:"base"`
+	Cases  []ruleCase `json:"cases"`
 }
 
 type ruleCase struct {
-	name    string
-	overlay string
-	analyze []string
-	expect  []expectedFinding
+	Name    string            `json:"name"`
+	Overlay *string           `json:"overlay"`
+	Analyze []string          `json:"analyze"`
+	Expect  []expectedFinding `json:"expect"`
 }
 
 type expectedFinding struct {
-	assertionID string
-	file        string
+	AssertionID string `json:"assertion_id"`
+	File        string `json:"file"`
 }
 
 // findingKey is the identity that a test compares. Messages, proofs, lines
@@ -96,17 +97,21 @@ func runTestRules(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if !slices.Contains(config.Entries, suite.entry) {
-		return fmt.Errorf("suite entry %s is not in [rules].entries of %s", suite.entry, filepath.Join(physical, "lintai.toml"))
+	if !slices.Contains(config.Entries, suite.Entry) {
+		return fmt.Errorf("suite entry %s is not in [rules].entries of %s", suite.Entry, filepath.Join(physical, "lintai.toml"))
 	}
 	var policy map[string]engine.RulePolicy
-	if rulePolicy, ok := config.Rule[suite.ruleID]; ok {
+	if rulePolicy, ok := config.Rule[suite.RuleID]; ok {
 		if rulePolicy.Severity == string(diagnostics.SeverityOff) {
-			return fmt.Errorf("rule %s has severity off in lintai.toml; a disabled rule cannot be tested", suite.ruleID)
+			return fmt.Errorf("rule %s has severity off in lintai.toml; a disabled rule cannot be tested", suite.RuleID)
 		}
-		policy = map[string]engine.RulePolicy{suite.ruleID: rulePolicy}
+		policy = map[string]engine.RulePolicy{suite.RuleID: rulePolicy}
 	}
-	if err := validateInheritedInputPaths(config); err != nil {
+	if err := workspace.ValidatePatterns(workspace.ScopeOptions{Exclude: config.Exclude, Include: config.Include}); err != nil {
+		return err
+	}
+	settings, err := typeScriptSettings(config, "", "", "", false, "", false, nil, nil)
+	if err != nil {
 		return err
 	}
 	tempParent, err := testRulesTempParent(physical, suite.dir)
@@ -118,9 +123,9 @@ func runTestRules(ctx context.Context, args []string, stdout io.Writer) error {
 		return err
 	}
 
-	pack, err := rulepack.Compile(ctx, physical, []string{suite.entry})
+	pack, err := rulepack.Compile(ctx, physical, []string{suite.Entry})
 	if err != nil {
-		return &exitError{code: exitRuleError, message: "lintai test-rules: cannot compile " + suite.entry + ": " + err.Error()}
+		return &exitError{code: exitRuleError, message: "lintai test-rules: cannot compile " + suite.Entry + ": " + err.Error()}
 	}
 	packCtx := rulepack.WithOperationPack(ctx, pack)
 	list, err := engine.ListRules(packCtx, physical)
@@ -134,20 +139,20 @@ func runTestRules(ctx context.Context, args []string, stdout io.Writer) error {
 		}
 		return &exitError{code: exitRuleError, message: strings.Join(lines, "\n")}
 	}
-	if len(list.Rules) != 1 || list.Rules[0].ID != suite.ruleID {
+	if len(list.Rules) != 1 || list.Rules[0].ID != suite.RuleID {
 		ids := make([]string, 0, len(list.Rules))
 		for _, item := range list.Rules {
 			ids = append(ids, item.ID)
 		}
-		return fmt.Errorf("entry %s declares rule %s, not %s", suite.entry, strings.Join(ids, ", "), suite.ruleID)
+		return fmt.Errorf("entry %s declares rule %s, not %s", suite.Entry, strings.Join(ids, ", "), suite.RuleID)
 	}
 
 	failed, errored := 0, 0
-	for index, item := range suite.cases {
+	for index, item := range suite.Cases {
 		if err := ctx.Err(); err != nil {
 			return &exitError{code: exitRuleError, message: "lintai test-rules: cancelled"}
 		}
-		report := runRuleCase(packCtx, tempParent, config, policy, suite.ruleID, item, trees[index])
+		report := runRuleCase(packCtx, tempParent, settings, policy, suite.RuleID, item, trees[index])
 		report.print(stdout)
 		switch {
 		case len(report.errors) > 0:
@@ -159,7 +164,7 @@ func runTestRules(ctx context.Context, args []string, stdout io.Writer) error {
 	if err := ctx.Err(); err != nil {
 		return &exitError{code: exitRuleError, message: "lintai test-rules: cancelled"}
 	}
-	total := len(suite.cases)
+	total := len(suite.Cases)
 	switch {
 	case errored > 0:
 		return &exitError{code: exitRuleError, message: fmt.Sprintf("lintai test-rules: %d of %d cases could not run, %d failed", errored, total, failed)}
@@ -222,8 +227,8 @@ func (r caseReport) print(stdout io.Writer) {
 
 // runRuleCase materializes the case, checks it in a fresh session and removes
 // the case directory again.
-func runRuleCase(ctx context.Context, tempParent string, config workspace.WorkspaceConfig, policy map[string]engine.RulePolicy, ruleID string, item ruleCase, tree *fixtureTree) caseReport {
-	report := caseReport{name: item.name}
+func runRuleCase(ctx context.Context, tempParent string, settings []typescript.Options, policy map[string]engine.RulePolicy, ruleID string, item ruleCase, tree *fixtureTree) caseReport {
+	report := caseReport{name: item.Name}
 	fail := func(format string, args ...any) caseReport {
 		report.errors = append(report.errors, fmt.Sprintf(format, args...))
 		return report
@@ -237,15 +242,11 @@ func runRuleCase(ctx context.Context, tempParent string, config workspace.Worksp
 	if err != nil {
 		return fail("materialize the case: %v", err)
 	}
-	settings, err := typeScriptSettings(config, caseRoot, caseRoot, "", false, "", false, nil, nil)
-	if err != nil {
-		return fail("%v", err)
-	}
-	log := &caseLog{}
+	var log bytes.Buffer
 	producers := make([]backend.Producer, 0, len(settings))
 	for _, setting := range settings {
 		producer := typescript.New(setting)
-		producer.Log = log
+		producer.Log = &log
 		producers = append(producers, producer)
 	}
 	session, err := openSession(engine.Config{WorkspaceRoot: caseRoot, Rule: policy, FactLimit: engine.DefaultFactLimit}, producers...)
@@ -254,7 +255,9 @@ func runRuleCase(ctx context.Context, tempParent string, config workspace.Worksp
 	}
 	result, err := session.Check(ctx)
 	closeErr := session.Close()
-	report.logLines = log.lines()
+	if text := strings.TrimRight(log.String(), "\n"); text != "" {
+		report.logLines = strings.Split(text, "\n")
+	}
 	if err != nil {
 		return fail("analysis failed: %v", err)
 	}
@@ -265,7 +268,7 @@ func runRuleCase(ctx context.Context, tempParent string, config workspace.Worksp
 	if len(result.Suppressed) > 0 || len(result.UnusedSuppressions) > 0 {
 		report.errors = append(report.errors, "the run applied suppressions; a case must not have any")
 	}
-	for _, file := range item.analyze {
+	for _, file := range item.Analyze {
 		if !slices.Contains(result.AnalyzedFiles, file) {
 			report.missingAnalyzed = append(report.missingAnalyzed, file)
 		}
@@ -286,8 +289,8 @@ func runRuleCase(ctx context.Context, tempParent string, config workspace.Worksp
 		}
 	}
 	expected := make(map[findingKey]int)
-	for _, finding := range item.expect {
-		expected[findingKey{ruleID, finding.assertionID, finding.file}]++
+	for _, finding := range item.Expect {
+		expected[findingKey{ruleID, finding.AssertionID, finding.File}]++
 	}
 	report.missing = findingDifference(expected, actual)
 	report.unexpected = findingDifference(actual, expected)
@@ -309,67 +312,41 @@ func findingDifference(want, got map[findingKey]int) []countedFinding {
 	return difference
 }
 
-// caseLog collects producer log output so that it can be attributed to its case.
-type caseLog struct {
-	mu   sync.Mutex
-	data bytes.Buffer
-}
-
-func (l *caseLog) Write(p []byte) (int, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.data.Write(p)
-}
-
-func (l *caseLog) lines() []string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	text := strings.TrimRight(l.data.String(), "\n")
-	if text == "" {
-		return nil
-	}
-	return strings.Split(text, "\n")
-}
-
 // testRulesTempParent returns the physical temporary directory, which must be
 // outside the author workspace and the suite directory.
 func testRulesTempParent(workspaceRoot, suiteDir string) (string, error) {
-	parent, err := workspace.PhysicalPath(os.TempDir())
+	absolute, err := filepath.Abs(os.TempDir())
 	if err != nil {
 		return "", fmt.Errorf("temporary directory %s: %w", os.TempDir(), err)
 	}
+	parent, err := workspace.PhysicalPath(absolute)
+	if err != nil {
+		return "", fmt.Errorf("temporary directory %s: %w", os.TempDir(), err)
+	}
+	info, err := os.Stat(parent)
+	if err != nil {
+		return "", fmt.Errorf("temporary directory %s: %w", parent, err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("the temporary directory %s is not a directory", parent)
+	}
 	for _, root := range []string{workspaceRoot, suiteDir} {
-		if relative, err := filepath.Rel(root, parent); err == nil && filepath.IsLocal(relative) {
+		relative, err := filepath.Rel(root, parent)
+		if err != nil {
+			return "", fmt.Errorf("compare the temporary directory %s with %s: %w", parent, root, err)
+		}
+		if filepath.IsLocal(relative) {
 			return "", fmt.Errorf("the temporary directory %s is inside %s; set TMPDIR to a directory outside the workspace and the suite", parent, root)
 		}
 	}
 	return parent, nil
 }
 
-// validateInheritedInputPaths rejects configured exact sources and source-link
-// files that a case root cannot supply under the same name.
-func validateInheritedInputPaths(config workspace.WorkspaceConfig) error {
-	for _, source := range config.Sources {
-		if _, err := inheritedInputPath(source); err != nil {
-			return fmt.Errorf("[workspace].sources entry %q: %w", source, err)
-		}
-	}
-	for namespace, producer := range config.Producers {
-		if producer.SourceLinks == "" {
-			continue
-		}
-		if _, err := inheritedInputPath(producer.SourceLinks); err != nil {
-			return fmt.Errorf("[producers.%s].source_links %q: %w", namespace, producer.SourceLinks, err)
-		}
-	}
-	return nil
-}
-
 func inheritedInputPath(value string) (string, error) {
 	switch {
 	case value == "":
 		return "", errors.New("the path is empty")
-	case filepath.IsAbs(value) || strings.HasPrefix(value, "/") || filepath.VolumeName(value) != "":
+	case filepath.IsAbs(value) || strings.HasPrefix(value, "/") || filepath.VolumeName(value) != "" || strings.Contains(value, ":"):
 		return "", errors.New("test-rules requires a path relative to the workspace root")
 	case strings.Contains(value, `\`):
 		return "", errors.New("the path must use / separators")
@@ -413,136 +390,83 @@ func loadRuleSuite(name string) (ruleSuite, error) {
 }
 
 // parseRuleSuite accepts exactly one JSON object with the manifest fields.
+// encoding/json/v2 rejects invalid UTF-8, duplicate keys, keys in another
+// letter case and data after the object; null is rejected before decoding.
 func parseRuleSuite(data []byte) (ruleSuite, error) {
-	if !utf8.Valid(data) {
-		return ruleSuite{}, errors.New("the manifest is not valid UTF-8")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.UseNumber()
-	value, err := decodeStrictJSON(decoder)
-	if err != nil {
-		return ruleSuite{}, fmt.Errorf("invalid JSON: %w", err)
-	}
-	if _, err := decoder.Token(); err != io.EOF {
-		return ruleSuite{}, errors.New("invalid JSON: unexpected data after the manifest object")
-	}
-	top, err := jsonFields(value, "the manifest", []string{"entry", "rule_id", "base", "cases"}, nil)
-	if err != nil {
-		return ruleSuite{}, err
+	decoder := jsontext.NewDecoder(bytes.NewReader(data))
+	for {
+		token, err := decoder.ReadToken()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return ruleSuite{}, fmt.Errorf("invalid JSON: %w", err)
+		}
+		if token.Kind() == 'n' {
+			return ruleSuite{}, fmt.Errorf("invalid JSON: null at %s", decoder.StackPointer())
+		}
 	}
 	var suite ruleSuite
-	if suite.entry, err = jsonString(top, "entry", "the manifest"); err != nil {
-		return ruleSuite{}, err
+	if err := jsonv2.Unmarshal(data, &suite, jsonv2.RejectUnknownMembers(true)); err != nil {
+		return ruleSuite{}, fmt.Errorf("invalid JSON: %w", err)
 	}
-	if suite.entry == "" {
+	if suite.Entry == "" {
 		return ruleSuite{}, errors.New(`"entry" must not be empty`)
 	}
-	if suite.ruleID, err = jsonString(top, "rule_id", "the manifest"); err != nil {
-		return ruleSuite{}, err
-	}
-	if err := runtime.ValidateRuleID(suite.ruleID); err != nil {
+	if err := runtime.ValidateRuleID(suite.RuleID); err != nil {
 		return ruleSuite{}, fmt.Errorf(`"rule_id": %w`, err)
 	}
-	if suite.base, err = jsonString(top, "base", "the manifest"); err != nil {
-		return ruleSuite{}, err
+	if err := checkCasePath(suite.Base); err != nil {
+		return ruleSuite{}, fmt.Errorf(`"base" %q: %w`, suite.Base, err)
 	}
-	if err := checkCasePath(suite.base); err != nil {
-		return ruleSuite{}, fmt.Errorf(`"base" %q: %w`, suite.base, err)
-	}
-	list, ok := top["cases"].([]any)
-	if !ok {
-		return ruleSuite{}, errors.New(`"cases" must be an array`)
-	}
-	if len(list) == 0 {
+	if len(suite.Cases) == 0 {
 		return ruleSuite{}, errors.New(`"cases" must not be empty`)
 	}
-	names := make(map[string]struct{}, len(list))
+	names := make(map[string]struct{}, len(suite.Cases))
 	positive := false
-	for index, raw := range list {
+	for index, item := range suite.Cases {
 		where := fmt.Sprintf("cases[%d]", index)
-		item, err := parseRuleCase(raw, where)
-		if err != nil {
-			return ruleSuite{}, err
+		if item.Name == "" {
+			return ruleSuite{}, fmt.Errorf(`%s: "name" must not be empty`, where)
 		}
-		if _, duplicate := names[item.name]; duplicate {
-			return ruleSuite{}, fmt.Errorf("%s: duplicate case name %q", where, item.name)
+		if _, duplicate := names[item.Name]; duplicate {
+			return ruleSuite{}, fmt.Errorf("%s: duplicate case name %q", where, item.Name)
 		}
-		names[item.name] = struct{}{}
-		positive = positive || len(item.expect) > 0
-		suite.cases = append(suite.cases, item)
+		names[item.Name] = struct{}{}
+		if item.Overlay != nil {
+			if err := checkCasePath(*item.Overlay); err != nil {
+				return ruleSuite{}, fmt.Errorf(`%s: "overlay" %q: %w`, where, *item.Overlay, err)
+			}
+		}
+		if len(item.Analyze) == 0 {
+			return ruleSuite{}, fmt.Errorf(`%s: "analyze" must not be empty`, where)
+		}
+		for i, file := range item.Analyze {
+			if err := checkCasePath(file); err != nil {
+				return ruleSuite{}, fmt.Errorf(`%s: "analyze"[%d] %q: %w`, where, i, file, err)
+			}
+			if slices.Contains(item.Analyze[:i], file) {
+				return ruleSuite{}, fmt.Errorf(`%s: "analyze" lists %s twice`, where, file)
+			}
+		}
+		if item.Expect == nil {
+			return ruleSuite{}, fmt.Errorf(`%s: missing field "expect"`, where)
+		}
+		for i, finding := range item.Expect {
+			at := fmt.Sprintf(`%s: "expect"[%d]`, where, i)
+			if finding.AssertionID == "" {
+				return ruleSuite{}, fmt.Errorf(`%s: "assertion_id" must not be empty`, at)
+			}
+			if err := checkCasePath(finding.File); err != nil {
+				return ruleSuite{}, fmt.Errorf(`%s: "file" %q: %w`, at, finding.File, err)
+			}
+		}
+		positive = positive || len(item.Expect) > 0
 	}
 	if !positive {
 		return ruleSuite{}, errors.New("the suite has no positive expectation; at least one case must expect a finding")
 	}
 	return suite, nil
-}
-
-func parseRuleCase(raw any, where string) (ruleCase, error) {
-	fields, err := jsonFields(raw, where, []string{"name", "analyze", "expect"}, []string{"overlay"})
-	if err != nil {
-		return ruleCase{}, err
-	}
-	var item ruleCase
-	if item.name, err = jsonString(fields, "name", where); err != nil {
-		return ruleCase{}, err
-	}
-	if item.name == "" {
-		return ruleCase{}, fmt.Errorf(`%s: "name" must not be empty`, where)
-	}
-	if _, present := fields["overlay"]; present {
-		if item.overlay, err = jsonString(fields, "overlay", where); err != nil {
-			return ruleCase{}, err
-		}
-		if err := checkCasePath(item.overlay); err != nil {
-			return ruleCase{}, fmt.Errorf(`%s: "overlay" %q: %w`, where, item.overlay, err)
-		}
-	}
-	analyze, ok := fields["analyze"].([]any)
-	if !ok {
-		return ruleCase{}, fmt.Errorf(`%s: "analyze" must be an array of paths`, where)
-	}
-	if len(analyze) == 0 {
-		return ruleCase{}, fmt.Errorf(`%s: "analyze" must not be empty`, where)
-	}
-	for index, value := range analyze {
-		file, ok := value.(string)
-		if !ok {
-			return ruleCase{}, fmt.Errorf(`%s: "analyze"[%d] must be a string`, where, index)
-		}
-		if err := checkCasePath(file); err != nil {
-			return ruleCase{}, fmt.Errorf(`%s: "analyze"[%d] %q: %w`, where, index, file, err)
-		}
-		if slices.Contains(item.analyze, file) {
-			return ruleCase{}, fmt.Errorf(`%s: "analyze" lists %s twice`, where, file)
-		}
-		item.analyze = append(item.analyze, file)
-	}
-	expect, ok := fields["expect"].([]any)
-	if !ok {
-		return ruleCase{}, fmt.Errorf(`%s: "expect" must be an array`, where)
-	}
-	for index, value := range expect {
-		at := fmt.Sprintf(`%s: "expect"[%d]`, where, index)
-		finding, err := jsonFields(value, at, []string{"assertion_id", "file"}, nil)
-		if err != nil {
-			return ruleCase{}, err
-		}
-		var expected expectedFinding
-		if expected.assertionID, err = jsonString(finding, "assertion_id", at); err != nil {
-			return ruleCase{}, err
-		}
-		if expected.assertionID == "" {
-			return ruleCase{}, fmt.Errorf(`%s: "assertion_id" must not be empty`, at)
-		}
-		if expected.file, err = jsonString(finding, "file", at); err != nil {
-			return ruleCase{}, err
-		}
-		if err := checkCasePath(expected.file); err != nil {
-			return ruleCase{}, fmt.Errorf(`%s: "file" %q: %w`, at, expected.file, err)
-		}
-		item.expect = append(item.expect, expected)
-	}
-	return item, nil
 }
 
 // checkCasePath accepts a canonical, slash-separated relative path with no
@@ -558,77 +482,6 @@ func checkCasePath(value string) error {
 		return err
 	}
 	return nil
-}
-
-// decodeStrictJSON decodes one value and rejects duplicate object keys.
-func decodeStrictJSON(decoder *json.Decoder) (any, error) {
-	token, err := decoder.Token()
-	if err != nil {
-		return nil, err
-	}
-	delim, ok := token.(json.Delim)
-	if !ok {
-		return token, nil
-	}
-	switch delim {
-	case '{':
-		object := make(map[string]any)
-		for decoder.More() {
-			keyToken, err := decoder.Token()
-			if err != nil {
-				return nil, err
-			}
-			key := keyToken.(string)
-			if _, duplicate := object[key]; duplicate {
-				return nil, fmt.Errorf("duplicate key %q", key)
-			}
-			if object[key], err = decodeStrictJSON(decoder); err != nil {
-				return nil, err
-			}
-		}
-		_, err = decoder.Token()
-		return object, err
-	case '[':
-		list := []any{}
-		for decoder.More() {
-			value, err := decodeStrictJSON(decoder)
-			if err != nil {
-				return nil, err
-			}
-			list = append(list, value)
-		}
-		_, err = decoder.Token()
-		return list, err
-	}
-	return nil, fmt.Errorf("unexpected %v", delim)
-}
-
-// jsonFields returns the members of an object that has every required key,
-// optionally the optional keys, and no other key. Keys match exactly.
-func jsonFields(value any, where string, required, optional []string) (map[string]any, error) {
-	object, ok := value.(map[string]any)
-	if !ok {
-		return nil, fmt.Errorf("%s must be a JSON object", where)
-	}
-	for key := range object {
-		if !slices.Contains(required, key) && !slices.Contains(optional, key) {
-			return nil, fmt.Errorf("%s: unknown field %q", where, key)
-		}
-	}
-	for _, key := range required {
-		if _, ok := object[key]; !ok {
-			return nil, fmt.Errorf("%s: missing field %q", where, key)
-		}
-	}
-	return object, nil
-}
-
-func jsonString(object map[string]any, key, where string) (string, error) {
-	value, ok := object[key].(string)
-	if !ok {
-		return "", fmt.Errorf("%s: %q must be a string", where, key)
-	}
-	return value, nil
 }
 
 // fixtureLayer is the content of a base or overlay directory under its
@@ -651,7 +504,6 @@ type fixtureTree struct {
 type fixtureEntry struct {
 	spelling string
 	dir      bool
-	layer    int
 }
 
 var reservedRootNames = []string{"lintai.toml", suppressions.DefaultFile, engine.DefaultRulesLockFile, ".lintai"}
@@ -668,13 +520,16 @@ func buildCaseTrees(suite ruleSuite, config workspace.WorkspaceConfig) ([]*fixtu
 		return nil, fmt.Errorf("suite directory %s: %w", suite.dir, err)
 	}
 	defer root.Close()
-	layerNames := []string{suite.base}
-	for _, item := range suite.cases {
-		if item.overlay == suite.base {
-			return nil, fmt.Errorf("case %q: the overlay is the base directory %s", item.name, item.overlay)
+	layerNames := []string{suite.Base}
+	for _, item := range suite.Cases {
+		if item.Overlay == nil {
+			continue
 		}
-		if item.overlay != "" && !slices.Contains(layerNames, item.overlay) {
-			layerNames = append(layerNames, item.overlay)
+		if *item.Overlay == suite.Base {
+			return nil, fmt.Errorf("case %q: the overlay is the base directory %s", item.Name, *item.Overlay)
+		}
+		if !slices.Contains(layerNames, *item.Overlay) {
+			layerNames = append(layerNames, *item.Overlay)
 		}
 	}
 	for i, first := range layerNames {
@@ -690,19 +545,19 @@ func buildCaseTrees(suite ruleSuite, config workspace.WorkspaceConfig) ([]*fixtu
 			return nil, err
 		}
 	}
-	trees := make([]*fixtureTree, 0, len(suite.cases))
-	for _, item := range suite.cases {
+	trees := make([]*fixtureTree, 0, len(suite.Cases))
+	for _, item := range suite.Cases {
 		tree := &fixtureTree{entries: make(map[string]fixtureEntry), files: make(map[string][]byte)}
-		if err := tree.add(layers[suite.base], 0); err != nil {
-			return nil, fmt.Errorf("case %q: base %s: %w", item.name, suite.base, err)
+		if err := tree.add(layers[suite.Base]); err != nil {
+			return nil, fmt.Errorf("case %q: base %s: %w", item.Name, suite.Base, err)
 		}
-		if item.overlay != "" {
-			if err := tree.add(layers[item.overlay], 1); err != nil {
-				return nil, fmt.Errorf("case %q: overlay %s: %w", item.name, item.overlay, err)
+		if item.Overlay != nil {
+			if err := tree.add(layers[*item.Overlay]); err != nil {
+				return nil, fmt.Errorf("case %q: overlay %s: %w", item.Name, *item.Overlay, err)
 			}
 		}
 		if err := tree.requireInherited(config); err != nil {
-			return nil, fmt.Errorf("case %q: %w", item.name, err)
+			return nil, fmt.Errorf("case %q: %w", item.Name, err)
 		}
 		trees = append(trees, tree)
 	}
@@ -763,12 +618,9 @@ func (l *fixtureLayer) read(root *os.Root, source, destination string) error {
 	for _, entry := range entries {
 		name := entry.Name()
 		sourceName := path.Join(source, name)
-		info, err := root.Lstat(filepath.FromSlash(sourceName))
-		if err != nil {
-			return err
-		}
+		mode := entry.Type()
 		switch {
-		case info.IsDir():
+		case mode.IsDir():
 			if err := checkDestinationName(name); err != nil {
 				return fmt.Errorf("%s: %w", sourceName, err)
 			}
@@ -777,7 +629,7 @@ func (l *fixtureLayer) read(root *os.Root, source, destination string) error {
 			if err := l.read(root, sourceName, target); err != nil {
 				return err
 			}
-		case info.Mode().IsRegular():
+		case mode.IsRegular():
 			target, ok := strings.CutSuffix(name, ".fixture")
 			if !ok {
 				return fmt.Errorf("%s: a fixture file name must end in .fixture", sourceName)
@@ -785,36 +637,18 @@ func (l *fixtureLayer) read(root *os.Root, source, destination string) error {
 			if err := checkDestinationName(target); err != nil {
 				return fmt.Errorf("%s: %w", sourceName, err)
 			}
-			data, err := readFixtureFile(root, sourceName, info)
+			data, err := root.ReadFile(filepath.FromSlash(sourceName))
 			if err != nil {
 				return err
 			}
 			l.files[path.Join(destination, target)] = data
-		case info.Mode()&fs.ModeSymlink != 0:
+		case mode&fs.ModeSymlink != 0:
 			return fmt.Errorf("%s is a symbolic link; fixtures may contain only directories and regular files", sourceName)
 		default:
 			return fmt.Errorf("%s is not a regular file or directory", sourceName)
 		}
 	}
 	return nil
-}
-
-// readFixtureFile reads the file that Lstat described, refusing a file that
-// was replaced in between.
-func readFixtureFile(root *os.Root, name string, described fs.FileInfo) ([]byte, error) {
-	file, err := root.Open(filepath.FromSlash(name))
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() || !os.SameFile(info, described) {
-		return nil, fmt.Errorf("%s changed while it was read", name)
-	}
-	return io.ReadAll(file)
 }
 
 func checkDestinationName(name string) error {
@@ -829,14 +663,14 @@ func checkDestinationName(name string) error {
 
 // add places a layer in the tree. A later layer can replace a file of an
 // earlier layer only under the exact same path.
-func (t *fixtureTree) add(layer *fixtureLayer, index int) error {
+func (t *fixtureTree) add(layer *fixtureLayer) error {
 	for _, dir := range layer.dirs {
-		if err := t.place(dir, true, index); err != nil {
+		if err := t.place(dir, true); err != nil {
 			return err
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(layer.files)) {
-		if err := t.place(name, false, index); err != nil {
+		if err := t.place(name, false); err != nil {
 			return err
 		}
 		t.files[name] = layer.files[name]
@@ -844,7 +678,7 @@ func (t *fixtureTree) add(layer *fixtureLayer, index int) error {
 	return nil
 }
 
-func (t *fixtureTree) place(name string, dir bool, layer int) error {
+func (t *fixtureTree) place(name string, dir bool) error {
 	parts := strings.Split(name, "/")
 	if folded := foldName(parts[0]); slices.ContainsFunc(reservedRootNames, func(reserved string) bool { return foldName(reserved) == folded }) {
 		return fmt.Errorf("%s: %s is reserved at the workspace root", name, parts[0])
@@ -856,7 +690,7 @@ func (t *fixtureTree) place(name string, dir bool, layer int) error {
 		existing, found := t.entries[key]
 		switch {
 		case !found:
-			t.entries[key] = fixtureEntry{spelling: prefix, dir: isDir, layer: layer}
+			t.entries[key] = fixtureEntry{spelling: prefix, dir: isDir}
 			if isDir {
 				t.dirs = append(t.dirs, prefix)
 			}
@@ -864,10 +698,6 @@ func (t *fixtureTree) place(name string, dir bool, layer int) error {
 			return fmt.Errorf("%s collides with %s", prefix, existing.spelling)
 		case existing.dir != isDir:
 			return fmt.Errorf("%s is both a file and a directory", prefix)
-		case !isDir && existing.layer == layer:
-			return fmt.Errorf("%s is supplied twice", prefix)
-		case !isDir:
-			t.entries[key] = fixtureEntry{spelling: prefix, layer: layer}
 		}
 	}
 	return nil
@@ -877,7 +707,10 @@ func (t *fixtureTree) place(name string, dir bool, layer int) error {
 // source-link files and their source configurations that lintai.toml names.
 func (t *fixtureTree) requireInherited(config workspace.WorkspaceConfig) error {
 	for _, source := range config.Sources {
-		name, _ := inheritedInputPath(source)
+		name, err := inheritedInputPath(source)
+		if err != nil {
+			return fmt.Errorf("[workspace].sources entry %q: %w", source, err)
+		}
 		if _, ok := t.files[name]; !ok {
 			return fmt.Errorf("the case does not supply %s, an exact source in [workspace].sources", name)
 		}
@@ -887,7 +720,10 @@ func (t *fixtureTree) requireInherited(config workspace.WorkspaceConfig) error {
 		if links == "" {
 			continue
 		}
-		name, _ := inheritedInputPath(links)
+		name, err := inheritedInputPath(links)
+		if err != nil {
+			return fmt.Errorf("[producers.%s].source_links %q: %w", namespace, links, err)
+		}
 		data, ok := t.files[name]
 		if !ok {
 			return fmt.Errorf("the case does not supply %s, the source links of producer %s", name, namespace)

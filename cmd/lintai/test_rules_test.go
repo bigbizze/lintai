@@ -147,6 +147,27 @@ func TestTestRulesBindsOnlyTheTestedPolicy(t *testing.T) {
 	}
 }
 
+func TestTestRulesRejectsInvalidProducerConfigBeforeAnyCase(t *testing.T) {
+	root := ruleFixtureWorkspace(t, writeEntries+"[producers.ts]\nfiles = \"bogus\"\n", nil)
+	code, stdout, stderr := testRules(t, root, "tests/write/suite.json")
+	if code != exitUsage || stdout != "" || !strings.Contains(stderr, `invalid file scope "bogus"`) {
+		t.Fatalf("exit %d, want %d with no case output\n%s%s", code, exitUsage, stdout, stderr)
+	}
+}
+
+func TestTestRulesRejectsATemporaryDirectoryThatIsAFile(t *testing.T) {
+	root := ruleFixtureWorkspace(t, writeEntries, nil)
+	file := filepath.Join(t.TempDir(), "tmpdir")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", file)
+	code, stdout, stderr := testRules(t, root, "tests/write/suite.json")
+	if code != exitUsage || stdout != "" || !strings.Contains(stderr, "is not a directory") {
+		t.Fatalf("exit %d, want %d with no case output\n%s%s", code, exitUsage, stdout, stderr)
+	}
+}
+
 // analyze asserts what the production scope analyzes; it never adds a file.
 func TestTestRulesAnalyzeAssertion(t *testing.T) {
 	root := ruleFixtureWorkspace(t, writeEntries+"[workspace]\nexclude = [\"src/shell/reader.ts\"]\n", nil)
