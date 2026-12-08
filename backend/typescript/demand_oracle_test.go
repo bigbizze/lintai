@@ -47,6 +47,9 @@ export class Container { field = missing(); method() { return helper; } }
 export const anonymous = [1].map(value => value + 1);
 export function unknown(value: MissingType): MissingType { return value; }
 export function literal(value: true | "ready"): true | "ready" { return value; }
+export function apply(f: () => number, g?: () => number) { return f() + (g ? g() : 0); }
+export function forward(f: () => number) { return apply(f, helper); }
+export const bound = apply(helper);
 `)
 	writeWorkspaceFile(t, root, "src/other.ts", `export interface Widget { id: string }; export function helper(): number { return 1; }`)
 	writeWorkspaceFile(t, root, "src/globals.d.ts", `declare var process: { env: Record<string, string> }; declare function require(value: string): any; declare module "node:fs" { export function readFileSync(path: string): string; }`)

@@ -6,6 +6,7 @@ func allSemanticOperations() semanticOperations {
 		functionRefs: true, typeRefs: true, accesses: true, ambient: true,
 		suspensions: true, exports: true, signatures: true, declarationTypes: true,
 		typeStructure: true, sourceRecovery: true,
+		enclosures: true, parameterUses: true, argumentBindings: true, argumentFunctions: true,
 	}
 }
 
@@ -40,6 +41,12 @@ var (
 		typeRefs: true, accesses: true, ambient: true, suspensions: true, exports: true,
 		signatures: true, declarationTypes: true, typeStructure: true,
 	}
+	// Each callback binding family has its own flag, so existing relations
+	// never start it. Function arguments are validated against their fn_ref.
+	enclosureOperations        = semanticOperations{functions: true, enclosures: true}
+	parameterUseOperations     = semanticOperations{functions: true, calls: true, parameterUses: true}
+	argumentBindingOperations  = semanticOperations{functions: true, calls: true, argumentBindings: true}
+	argumentFunctionOperations = semanticOperations{functions: true, calls: true, functionRefs: true, argumentFunctions: true}
 	// Maps may start at ordinary call declarations as well as export targets.
 	correspondenceOperations = semanticOperations{
 		functions: true, calls: true, callDeclarations: true, exports: true, sourceRecovery: true,
@@ -97,6 +104,12 @@ var relationOperations = map[string]semanticOperations{
 	"fn_value_escape":                 callOperations,
 	"fn_value_escape_target":          callOperations,
 	"fn_value_escape_unknown":         callOperations,
+	"fn_encloses":                     enclosureOperations,
+	"param_call":                      parameterUseOperations,
+	"param_escape":                    parameterUseOperations,
+	"call_arg_fn":                     argumentFunctionOperations,
+	"call_arg_param":                  argumentBindingOperations,
+	"call_arg_none":                   argumentBindingOperations,
 	"fn_signature":                    signatureOperations,
 	"signature_arity":                 signatureOperations,
 	"signature_param":                 typeOperations,
@@ -182,6 +195,10 @@ func operationsForRelations(relations []string) semanticOperations {
 		operations.declarationTypes = operations.declarationTypes || demand.declarationTypes
 		operations.typeStructure = operations.typeStructure || demand.typeStructure
 		operations.sourceRecovery = operations.sourceRecovery || demand.sourceRecovery
+		operations.enclosures = operations.enclosures || demand.enclosures
+		operations.parameterUses = operations.parameterUses || demand.parameterUses
+		operations.argumentBindings = operations.argumentBindings || demand.argumentBindings
+		operations.argumentFunctions = operations.argumentFunctions || demand.argumentFunctions
 	}
 	return operations
 }

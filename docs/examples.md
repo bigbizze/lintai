@@ -1850,3 +1850,74 @@ export default rule("arch.owner-adjustment-strict")
 	.report("violation")
 	.message(() => "This module's owner required a compiler option adaptation");
 ```
+
+## 52. Strict purity with callback bindings
+
+The strict purity rule in section 12 reports every caller of a function that calls a parameter, because the parameter call is `call_unresolved`. `owner_reaches_unbound_call` checks each call site instead: a caller that passes a known function, or no function, does not inherit the parameter call. `owner_reaches_ambient_strict` follows the reference to the bound function, so an effect in that function is still reported at the caller.
+
+```ts
+import { dl, rule } from "@lintai/sdk";
+
+export default rule("arch.pure-no-effects-bound")
+	.version(1)
+	.program(dl`
+		Decl pure_fn(Fn, Name).
+		pure_fn(Fn, Name) :- ts.fn(Fn, File, Name), lintai.glob(File, "src/pure/**").
+
+		Decl reaches_effect(Fn, Name).
+		reaches_effect(Fn, Name) :- pure_fn(Fn, Name), ts.owner_reaches_ambient_strict(Fn, _).
+
+		Decl leaves_analysis(Fn, Name).
+		leaves_analysis(Fn, Name) :- pure_fn(Fn, Name), ts.owner_reaches_unbound_call(Fn).
+
+		Decl conditional(Fn, Name).
+		conditional(Fn, Name) :- pure_fn(Fn, Name), ts.fn_exported(Fn), ts.owner_has_param_obligation(Fn).
+	`)
+	.report("reaches_effect", "leaves_analysis", "conditional")
+	.message((row, ctx) =>
+		ctx.assertion_id === "reaches_effect"
+			? `Pure function ${row.Name} depends on an ambient source through calls or function values`
+			: ctx.assertion_id === "leaves_analysis"
+				? `Pure function ${row.Name} calls or passes a function value that lintai cannot establish`
+				: `Pure function ${row.Name} is pure only if its callback arguments are pure`,
+	);
+```
+
+Planted violations:
+
+```ts
+// src/services/clock.ts
+export function now(): number {
+	return Date.now();
+}
+
+// src/pure/apply.ts
+export function apply(read: () => number): number {
+	return read() + 1;
+}
+
+// src/pure/callers.ts
+import { apply } from "./apply";
+import { now } from "../services/clock";
+let current = () => 1;
+export function good(): number {
+	return apply(() => 1);
+}
+export function stamped(): number {
+	return apply(now);
+}
+export function unknown(): number {
+	return apply(current);
+}
+export function retry(read: () => number): number {
+	return apply(read);
+}
+```
+
+The rule reports `stamped` with `reaches_effect`, `unknown` with `leaves_analysis`, and `apply` and `retry` with `conditional`. It reports nothing for `good`. `retry` forwards its own parameter, so the obligation moves to the callers of `retry`. The section 12 rule reports all four callers of `apply` with `leaves_analysis`.
+
+Caveats:
+
+- `owner_reaches_unbound_call` is stricter than `owner_reaches_unresolved` in one respect: it also reports an unknown function value passed to external code, such as `xs.forEach(current)`.
+- A `conditional` finding is a claim about the function alone. Keep it when callers can be outside the selected files, including for internal functions.
+- Only plain identifier parameters without defaults are bound. A callback read from an object (`opts.onDone()`), a rest or destructured parameter, or a function returned from a call stays unbound.

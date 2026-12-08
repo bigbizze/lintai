@@ -63,6 +63,36 @@ owner_reaches_unresolved(Owner) :- calls(Owner, Callee), owner_reaches_unresolve
 owner_reaches_unresolved(Owner) :- references(Owner, Target), owner_reaches_unresolved(Target).
 Decl module_has_unresolved_call(File).
 module_has_unresolved_call(File) :- site(Site, File), call_unresolved(Site).
+Decl fn_within(Inner, Outer).
+fn_within(F, F) :- fn(F, _, _).
+fn_within(I, O) :- fn_encloses(M, I), fn_within(M, O).
+Decl call_arg_bound(Site, Index).
+call_arg_bound(S, I) :- call_arg_fn(S, I, _).
+call_arg_bound(S, I) :- call_arg_param(S, I, _, _).
+call_arg_bound(S, I) :- call_arg_none(S, I).
+Decl param_call_site(Site).
+param_call_site(S) :- param_call(S, _, _).
+Decl param_escape_site(Site).
+param_escape_site(S) :- param_escape(S, _, _).
+Decl param_obligation(Owner, Fn, Index).
+param_obligation(O, F, I) :- param_call(S, F, I), site_owner(S, O).
+param_obligation(O, F, I) :- param_escape(S, F, I), site_owner(S, O).
+param_obligation(O, F, I) :- param_obligation(T, F, I), T != F, call_edge(S, T), site_owner(S, O), fn_within(O, F).
+param_obligation(O, F, I) :- param_obligation(T, F, I), T != F, fn_ref(S, T), site_owner(S, O), fn_within(O, F).
+param_obligation(O, P, J) :- param_obligation(F, F, I), call_edge(S, F), call_arg_param(S, I, P, J), site_owner(S, O).
+Decl owner_has_unbound_call(Owner).
+owner_has_unbound_call(O) :- call_unresolved(S), !param_call_site(S), site_owner(S, O).
+owner_has_unbound_call(O) :- fn_value_escape_unknown(S), !param_escape_site(S), site_owner(S, O).
+owner_has_unbound_call(O) :- param_obligation(F, F, I), call_edge(S, F), !call_arg_bound(S, I), site_owner(S, O).
+owner_has_unbound_call(O) :- param_obligation(T, F, _), T != F, call_edge(S, T), site_owner(S, O), !fn_within(O, F).
+owner_has_unbound_call(O) :- param_obligation(T, F, _), T != F, fn_ref(S, T), site_owner(S, O), !fn_within(O, F).
+owner_has_unbound_call(O) :- param_obligation(F, F, _), fn_ref(S, F), site_owner(S, O).
+Decl owner_reaches_unbound_call(Owner).
+owner_reaches_unbound_call(O) :- owner_has_unbound_call(O).
+owner_reaches_unbound_call(O) :- calls(O, T), owner_reaches_unbound_call(T).
+owner_reaches_unbound_call(O) :- references(O, T), owner_reaches_unbound_call(T).
+Decl owner_has_param_obligation(Owner).
+owner_has_param_obligation(O) :- param_obligation(O, _, _).
 Decl owner_calls_package(Owner, Pkg).
 owner_calls_package(Owner, Pkg) :- site_owner(Site, Owner), external_call(Site, /package, Pkg, _).
 Decl module_calls_package(File, Pkg).

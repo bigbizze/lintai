@@ -581,6 +581,17 @@ export function passing() { effect(kept); }
 		if owner == "" && after["site_attribution_unsupported"][site].Values[1].String != "instance_construction" {
 			t.Errorf("lost unsupported owner: %v", after["site_attribution_unsupported"][site])
 		}
+		// Argument bindings belong to the call edge and leave with it.
+		_, none := before["call_arg_none"][site]
+		_, function := before["call_arg_fn"][site]
+		if !none && !function {
+			t.Errorf("local call has no argument binding: %v", location)
+		}
+		for _, relation := range []string{"call_arg_none", "call_arg_fn", "call_arg_param"} {
+			if _, ok := after[relation][site]; ok {
+				t.Errorf("unresolved call kept %s: %v", relation, location)
+			}
+		}
 	}
 	if len(want) != 0 {
 		t.Errorf("missing original calls: %v", want)

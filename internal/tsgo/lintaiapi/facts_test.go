@@ -757,3 +757,221 @@ async function factory() {
 		t.Fatalf("zero return type is not void: %+v", zero)
 	}
 }
+
+// Callback evidence names its parameter, and each call edge binds the runtime
+// argument slots of its target. A binding never claims more than the syntax
+// at the call site proves.
+func TestCallbackParameterBindings(t *testing.T) {
+	const apply = "function apply(f?: (() => number) | null) { return f ? f() : 0; }\nfunction pure() { return 1; }\n"
+	for _, item := range []struct {
+		name  string
+		files map[string]string
+		want  []string
+	}{
+		{"known functions", map[string]string{"src/a.ts": apply + `const obj = { method() { return 2; } };
+class K { method() { return 3; } }
+export function a() { return apply(pure); }
+export function b() { return apply(() => 1); }
+export function c() { return apply(obj.method); }
+export function d(k: K) { return apply(k.method); }
+class Holder { value = apply(pure); }
+`}, []string{
+			"arg_fn src/a.ts:5 a #0 pure",
+			"arg_fn src/a.ts:6 b #0 anon:6",
+			"arg_fn src/a.ts:7 c #0 obj.method",
+			"arg_fn src/a.ts:8 d #0 K.method",
+			"arg_fn src/a.ts:9 instance_construction #0 pure",
+			"encloses b > anon:6",
+			"param_call src/a.ts:1 apply apply#0",
+			"unresolved src/a.ts:1 apply",
+		}},
+		{"absent values", map[string]string{"src/a.ts": apply + `export function a() { return apply(); }
+export function b() { return apply(undefined); }
+export function c() { return apply(null); }
+export function d() { return apply(void 0); }
+`}, []string{
+			"arg_none src/a.ts:3 a #0",
+			"arg_none src/a.ts:4 b #0",
+			"arg_none src/a.ts:5 c #0",
+			"arg_none src/a.ts:6 d #0",
+			"param_call src/a.ts:1 apply apply#0",
+			"unresolved src/a.ts:1 apply",
+		}},
+		{"unknown values", map[string]string{"src/a.ts": apply + `let letBound = () => 1;
+function make() { return pure; }
+function two(f: () => number, g: () => number) { return f() + g(); }
+declare const fns: [() => number, () => number];
+export function a(cond: boolean) {
+  apply(Date.now);
+  apply(letBound);
+  apply(cond ? pure : make);
+  apply(make());
+  apply(...[pure]);
+  two(...fns);
+  two(...[pure], pure);
+}
+`}, []string{
+			"param_call src/a.ts:1 apply apply#0",
+			"param_call src/a.ts:5 two two#0",
+			"param_call src/a.ts:5 two two#1",
+			"unresolved src/a.ts:1 apply",
+			"unresolved src/a.ts:5 two",
+			"unresolved src/a.ts:5 two",
+		}},
+		{"forwarding", map[string]string{"src/a.ts": apply + `export function retry(fn: () => number) { return apply(fn); }
+`}, []string{
+			"arg_param src/a.ts:3 retry #0 retry#0",
+			"param_call src/a.ts:1 apply apply#0",
+			"unresolved src/a.ts:1 apply",
+		}},
+		{"ineligible parameters", map[string]string{"src/a.ts": `export function assigned(f: () => number) { f = () => 2; return f(); }
+export function closure(f: () => number) { const reset = () => { f = () => 2; }; reset(); return f(); }
+export function destructured(f: () => number, g: () => number) { [f] = [g]; return f(); }
+export function update(f: any) { f++; return f(); }
+export function loop(f: () => number, fs: (() => number)[]) { for (f of fs) {} return f(); }
+export function defaulted(f = () => 1) { return f(); }
+export function pattern({ f }: { f: () => number }) { return f(); }
+export function rest(...f: any) { return f(); }
+export function args(f: () => number) { void arguments; return f(); }
+export function evaluated(f: () => number) { eval(""); return f(); }
+`}, []string{
+			"encloses assigned > anon:1",
+			"encloses closure > closure.reset",
+			"encloses closure.reset > anon:2",
+			"encloses defaulted > anon:6",
+			"unresolved src/a.ts:1 assigned",
+			"unresolved src/a.ts:10 evaluated",
+			"unresolved src/a.ts:2 closure",
+			"unresolved src/a.ts:3 destructured",
+			"unresolved src/a.ts:4 update",
+			"unresolved src/a.ts:5 loop",
+			"unresolved src/a.ts:6 defaulted",
+			"unresolved src/a.ts:7 pattern",
+			"unresolved src/a.ts:8 rest",
+			"unresolved src/a.ts:9 args",
+		}},
+		{"this parameter", map[string]string{"src/a.ts": `interface X { n: number }
+export function g(this: X, f: () => void) { f(); }
+`}, []string{"param_call src/a.ts:2 g g#0", "unresolved src/a.ts:2 g"}},
+		{"nested closure", map[string]string{"src/a.ts": `export function F(f: (x: number) => number, xs: number[]) { return xs.map(x => f(x)); }
+`}, []string{"encloses F > anon:1", "param_call src/a.ts:1 anon:1 F#0", "unresolved src/a.ts:1 anon:1"}},
+		{"escapes", map[string]string{"src/a.ts": `export function E(f: () => void, xs: number[], p: Promise<number>) {
+  xs.forEach(f);
+  p.then(f);
+  setTimeout(f);
+}
+`}, []string{"param_escape src/a.ts:2 E E#0", "param_escape src/a.ts:3 E E#0", "param_escape src/a.ts:4 E E#0"}},
+		{"not parameter calls", map[string]string{"src/a.ts": `export function N(f: any, opts: { cb(): void }) {
+  new f();
+  f` + "`x`" + `;
+  f.call(null);
+  opts.cb();
+}
+`}, []string{"unresolved src/a.ts:2 N", "unresolved src/a.ts:3 N", "unresolved src/a.ts:4 N", "unresolved src/a.ts:5 N"}},
+		{"tagged template", map[string]string{"src/a.ts": `function tag(strings: TemplateStringsArray, f?: () => void) { return strings[0]; }
+export function T() { return tag` + "`x`" + `; }
+`}, nil},
+		{"execution contexts", map[string]string{"src/a.ts": `export function C(f: () => string) {
+  return class { [(() => f())()]() { return 1; } };
+}
+export function make(f: () => void, other: { run(): void }) {
+  return { run() { f(); }, go() { other.run(); } };
+}
+`}, []string{
+			"encloses C > C.[(() => f())()]",
+			"encloses C > anon:2",
+			"encloses make > make.go",
+			"encloses make > make.run",
+			"param_call src/a.ts:2 anon:2 C#0",
+			"unresolved src/a.ts:2 anon:2",
+			"unresolved src/a.ts:5 make.go",
+			"unresolved src/a.ts:5 make.run",
+		}},
+		{"conservative cases", map[string]string{
+			"tsconfig.json": `{"compilerOptions":{"target":"es2022","module":"preserve","moduleResolution":"bundler","strict":true,"allowJs":true,"noEmit":true},"include":["src/**/*"]}`,
+			"src/a.ts": apply + `export function shorthand(f: () => number, o: { f: () => number }) { ({ f } = o); return f(); }
+export function restWrite(f: any, o: object) { ({ ...f } = o); return f(); }
+export function wrapped(f: () => number) { (eval as any)(""); return f(); }
+export function shadowed() { let undefined = Date.now; return apply(undefined); }
+function variadic(...fs: (() => number)[]) { return fs.length; }
+export function omitted() { return variadic(); }
+`,
+			"src/sloppy.js": `function withScope(f, o) { with (o) { f(); } }
+withScope(() => 1, {});
+`}, []string{
+			"arg_fn src/sloppy.js:2 module:src/sloppy.js #0 anon:2",
+			"param_call src/a.ts:1 apply apply#0",
+			"unresolved src/a.ts:1 apply",
+			"unresolved src/a.ts:3 shorthand",
+			"unresolved src/a.ts:4 restWrite",
+			"unresolved src/a.ts:5 wrapped",
+			"unresolved src/sloppy.js:1 withScope",
+		}},
+	} {
+		t.Run(item.name, func(t *testing.T) {
+			snapshot := buildTestSnapshot(t, item.files)
+			got := describeCallbackBindings(t, snapshot)
+			if !slices.Equal(got, item.want) {
+				t.Errorf("callback rows differ:\ngot:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(item.want, "\n"))
+			}
+		})
+	}
+}
+
+// describeCallbackBindings renders the callback rows by line and function
+// name, and checks that each function binding has the matching fn_ref with
+// the attribution of its call.
+func describeCallbackBindings(t *testing.T, snapshot *Snapshot) []string {
+	t.Helper()
+	names := make(map[string]string)
+	for _, fn := range snapshot.Functions {
+		names[fn.SemanticKey] = fn.Name
+		if strings.HasPrefix(fn.Name, "<anonymous@") {
+			names[fn.SemanticKey] = fmt.Sprintf("anon:%d", fn.Range.StartLine)
+		}
+	}
+	sites := make(map[string]SourceSite)
+	for _, site := range snapshot.Sites {
+		sites[site.ID] = site
+	}
+	at := func(id string) string {
+		site := sites[id]
+		owner := names[site.Owner]
+		if site.UnsupportedReason != "" {
+			owner = site.UnsupportedReason
+		} else if owner == "" {
+			owner = site.Owner
+		}
+		return fmt.Sprintf("%s:%d %s", site.File, site.Range.StartLine, owner)
+	}
+	var rows []string
+	for _, item := range snapshot.CallsUnresolved {
+		rows = append(rows, fmt.Sprintf("unresolved %s", at(item.SemanticKey)))
+	}
+	for _, item := range snapshot.FunctionEnclosures {
+		rows = append(rows, fmt.Sprintf("encloses %s > %s", names[item.Outer], names[item.Inner]))
+	}
+	for _, item := range snapshot.ParameterCalls {
+		rows = append(rows, fmt.Sprintf("param_call %s %s#%d", at(item.Site), names[item.Function], item.Index))
+	}
+	for _, item := range snapshot.ParameterEscapes {
+		rows = append(rows, fmt.Sprintf("param_escape %s %s#%d", at(item.Site), names[item.Function], item.Index))
+	}
+	for _, item := range snapshot.ArgumentNone {
+		rows = append(rows, fmt.Sprintf("arg_none %s #%d", at(item.Site), item.Index))
+	}
+	for _, item := range snapshot.ArgumentParameters {
+		rows = append(rows, fmt.Sprintf("arg_param %s #%d %s#%d", at(item.Site), item.Index, names[item.Function], item.ParamIndex))
+	}
+	for _, item := range snapshot.ArgumentFunctions {
+		rows = append(rows, fmt.Sprintf("arg_fn %s #%d %s", at(item.Site), item.Index, names[item.Target]))
+		call, ref := sites[item.Site], sites[item.Ref]
+		if !slices.ContainsFunc(snapshot.FnRefs, func(fnRef FnRef) bool {
+			return fnRef.SemanticKey == item.Ref && fnRef.ToSemanticKey == item.Target
+		}) || call.Owner != ref.Owner || call.UnsupportedReason != ref.UnsupportedReason {
+			t.Errorf("function binding without a matching reference: %+v", item)
+		}
+	}
+	slices.Sort(rows)
+	return rows
+}
