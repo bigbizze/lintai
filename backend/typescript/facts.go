@@ -472,6 +472,9 @@ func (b *projection) typeFacts(item lintaiapi.TypeFact) error {
 		if prop.Readonly {
 			b.output.Add(b.relations["type_prop_readonly"], id, str(prop.Name))
 		}
+		if prop.Visibility != "" {
+			b.output.Add(b.relations["type_prop_visibility"], id, str(prop.Name), facts.Name(prop.Visibility))
+		}
 	}
 	for index, param := range item.SigParams {
 		b.output.Add(b.relations["type_sig_param"], id, facts.Number(int64(index)), str(param))

@@ -763,8 +763,8 @@ func TestTypeFactsNamedMembers(t *testing.T) {
 export interface SubmitRequest { approval: Approved }
 export interface Envelope<T> { approval: Approved; payload: T }
 export class Box<T> { constructor(public value: T) {} }
-export class Base<T> { inherited: T = null!; }
-export class Derived extends Base<Approved> {}
+export class Base<T> { private baseSecret: T = null!; protected baseGuarded: T = null!; inherited: T = null!; }
+export class Derived extends Base<Approved> { constructor(private ctorSecret: string, protected ctorGuarded: number, public ctorPublic: boolean) { super(); } }
 export class Derived2<T> extends Base<Approved> { other: T = null!; }
 export class Mixed {
 	private secret: Approved = null!;
@@ -871,11 +871,21 @@ export function unresolved(x: ExtendsMissing, y: ExtendsMissingClass, a: Leaf, b
 	}
 	expect("Envelope<string>", x.param("envelope", 0), nil, IncompleteMembersOmitted)
 
-	// 4. Inherited members have the base's type arguments applied.
+	// 4. Inherited members have the base's type arguments applied, and keep
+	// non-public visibility from both inherited and parameter properties.
 	derived := x.param("derived", 0)
-	expect("Derived", derived, []string{"inherited"})
-	if derived.Props[0].Type != approved.ID {
-		t.Errorf("Derived.inherited %+v", derived.Props[0])
+	expect("Derived", derived, []string{"baseGuarded", "baseSecret", "ctorGuarded", "ctorPublic", "ctorSecret", "inherited"})
+	if props(derived)["inherited"].Type != approved.ID || props(derived)["baseSecret"].Type != approved.ID {
+		t.Errorf("Derived inherited props %+v", derived.Props)
+	}
+	for name, wantVis := range map[string]string{
+		"baseSecret": VisibilityPrivate, "baseGuarded": VisibilityProtected,
+		"ctorSecret": VisibilityPrivate, "ctorGuarded": VisibilityProtected,
+		"ctorPublic": "", "inherited": "",
+	} {
+		if prop := props(derived)[name]; prop.Visibility != wantVis {
+			t.Errorf("Derived.%s visibility = %q, want %q", name, prop.Visibility, wantVis)
+		}
 	}
 	expect("Derived2<string>", x.param("derived", 1), nil, IncompleteMembersOmitted)
 
@@ -884,13 +894,23 @@ export function unresolved(x: ExtendsMissing, y: ExtendsMissingClass, a: Leaf, b
 	// name is a data omission even when methods are skipped too.
 	mixed := x.param("mixed", 0)
 	expect("Mixed", mixed, []string{"callback", "computed", "fixed", "guarded", "optional", "pair", "secret"}, IncompleteMethodsOmitted)
-	for name, want := range map[string][2]bool{
-		"callback": {false, false}, "computed": {false, true}, "fixed": {false, true}, "guarded": {false, false},
-		"optional": {true, false}, "pair": {false, false}, "secret": {false, false},
+	for name, want := range map[string]struct {
+		optional, readonly bool
+		visibility         string
+	}{
+		"callback": {false, false, ""}, "computed": {false, true, ""}, "fixed": {false, true, ""},
+		"guarded": {false, false, VisibilityProtected}, "optional": {true, false, ""},
+		"pair": {false, false, ""}, "secret": {false, false, VisibilityPrivate},
 	} {
-		if prop := props(mixed)[name]; prop.Optional != want[0] || prop.Readonly != want[1] {
-			t.Errorf("Mixed.%s marks %+v, want optional=%t readonly=%t", name, prop, want[0], want[1])
+		if prop := props(mixed)[name]; prop.Optional != want.optional || prop.Readonly != want.readonly || prop.Visibility != want.visibility {
+			t.Errorf("Mixed.%s marks %+v, want optional=%t readonly=%t visibility=%q", name, prop, want.optional, want.readonly, want.visibility)
 		}
+	}
+	if prop := props(request)["approval"]; prop.Visibility != "" {
+		t.Errorf("interface SubmitRequest.approval visibility = %q, want empty", prop.Visibility)
+	}
+	if prop := props(x.param("c", 0))["approval"]; prop.Visibility != "" {
+		t.Errorf("anonymous object approval visibility = %q, want empty", prop.Visibility)
 	}
 	if callback := x.get(props(mixed)["callback"].Type); callback.Kind != TypeKindFunction || callback.SigReturns != approved.ID {
 		t.Errorf("Mixed.callback %+v", callback)
@@ -1448,6 +1468,8 @@ export interface CycBadB extends CycBadA { b: string }
 export class ExtNull extends null { ok = 1; }
 export class ExtNullParen extends (null) { ok = 1; }
 export class SubExtNull extends ExtNull { y = 2; }
+export interface MergedDup extends GoodBase { x: number }
+export interface MergedDup extends GoodBase { y: string }
 export function use(
 	a: SubOmit,
 	b: SubReadonly,
@@ -1461,7 +1483,8 @@ export function use(
 	j: CycBadB,
 	k: ExtNull,
 	l: ExtNullParen,
-	m: SubExtNull
+	m: SubExtNull,
+	n: MergedDup
 ): void {}
 `,
 	})
@@ -1496,6 +1519,7 @@ export function use(
 	expect("ExtNull", 10, []string{"ok"})
 	expect("ExtNullParen", 11, []string{"ok"})
 	expect("SubExtNull", 12, []string{"ok", "y"})
+	expect("MergedDup", 13, []string{"ok", "x", "y"})
 }
 func TestSameIDDistinctPointersOrderIndependent(t *testing.T) {
 	const header = `type Wrap<F> = { ctx: ThisParameterType<F> };
@@ -1545,6 +1569,108 @@ export function inspectB(p: Inspect<(x: unknown) => boolean>): void {}
 			return len(item.Props) == 1 && item.Props[0].Name == propName
 		}) {
 			t.Fatalf("missing child object type with property %q", propName)
+		}
+	}
+
+	const outerA = `Outer<(this: { a: number }, x: string) => void>`
+	const outerB = `Outer<(this: { b: boolean }, x: string) => void>`
+	tupleForward := buildTestSnapshot(t, map[string]string{
+		"src/same_id.ts": header + "export function both(p: [ " + outerA + ", " + outerB + " ]): void {}\n",
+	})
+	tupleReversed := buildTestSnapshot(t, map[string]string{
+		"src/same_id.ts": header + "export function both(p: [ " + outerB + ", " + outerA + " ]): void {}\n",
+	})
+	tx := newTypeIndex(t, tupleForward)
+	tuple := tx.param("both", 0)
+	if len(tuple.Args) != 2 || tuple.Args[0] != tuple.Args[1] {
+		t.Fatalf("both tuple args = %+v, want two identical Outer IDs", tuple.Args)
+	}
+	tupleOuter := tx.get(tuple.Args[0])
+	if len(tupleOuter.Props) != 1 || tupleOuter.Props[0].Name != "w" {
+		t.Fatalf("tuple Outer props = %+v", tupleOuter.Props)
+	}
+	tupleWrap := tx.get(tupleOuter.Props[0].Type)
+	if len(tupleWrap.Props) != 0 || !slices.Equal(tupleWrap.Incomplete, []string{IncompleteConflict}) {
+		t.Fatalf("tuple nested Wrap = %+v, want /conflict with no props", tupleWrap)
+	}
+	var bothFnID string
+	for _, item := range tupleForward.Types {
+		if item.Kind == TypeKindFunction && len(item.SigParams) == 1 && item.SigParams[0] == tuple.ID {
+			bothFnID = item.ID
+			break
+		}
+	}
+	if len(tupleForward.Types) != len(tupleReversed.Types) {
+		t.Fatalf("tuple element order changed type count: forward=%d reversed=%d", len(tupleForward.Types), len(tupleReversed.Types))
+	}
+	for i := range tupleForward.Types {
+		fwd, rev := tupleForward.Types[i], tupleReversed.Types[i]
+		// The tuple and both-function display strings reflect source element order;
+		// every structural field and every nested type fact must be identical.
+		if fwd.ID == tuple.ID || fwd.ID == bothFnID {
+			if !sameStructure(fwd, rev) || !reflect.DeepEqual(fwd.Location, rev.Location) || fwd.Description != rev.Description {
+				t.Fatalf("tuple element order changed structure of %s:\nforward=%+v\nreversed=%+v", fwd.ID, fwd, rev)
+			}
+			continue
+		}
+		if !reflect.DeepEqual(fwd, rev) {
+			t.Fatalf("tuple element order changed nested type %s:\nforward=%+v\nreversed=%+v", fwd.ID, fwd, rev)
+		}
+	}
+
+	const nodeHeader = `type Wrap<F> = { ctx: ThisParameterType<F> };
+declare const nb: Node<(this: { b: boolean }, x: string) => void>;
+type Node<F> = { w: Wrap<F>; next?: typeof nb };
+`
+	const nodeA = `Node<(this: { a: number }, x: string) => void>`
+	const nodeB = `typeof nb`
+	nodeForward := buildTestSnapshot(t, map[string]string{
+		"src/same_id.ts": nodeHeader + "export function both(p: [" + nodeA + ", " + nodeB + "]): void {}\n",
+	})
+	nodeReversed := buildTestSnapshot(t, map[string]string{
+		"src/same_id.ts": nodeHeader + "export function both(p: [" + nodeB + ", " + nodeA + "]): void {}\n",
+	})
+	nx := newTypeIndex(t, nodeForward)
+	nodeTuple := nx.param("both", 0)
+	if len(nodeTuple.Args) != 2 || nodeTuple.Args[0] != nodeTuple.Args[1] {
+		t.Fatalf("node tuple args = %+v, want two identical Node IDs", nodeTuple.Args)
+	}
+	nodeType := nx.get(nodeTuple.Args[0])
+	wIdx := slices.IndexFunc(nodeType.Props, func(p TypeProp) bool { return p.Name == "w" })
+	if wIdx < 0 {
+		t.Fatalf("Node props = %+v, want property w", nodeType.Props)
+	}
+	nodeWrap := nx.get(nodeType.Props[wIdx].Type)
+	if len(nodeWrap.Props) != 0 || !slices.Equal(nodeWrap.Incomplete, []string{IncompleteConflict}) {
+		t.Fatalf("node nested Wrap = %+v, want /conflict with no props", nodeWrap)
+	}
+	for _, propName := range []string{"a", "b"} {
+		if !slices.ContainsFunc(nodeForward.Types, func(item TypeFact) bool {
+			return len(item.Props) == 1 && item.Props[0].Name == propName
+		}) {
+			t.Fatalf("node forward missing child object type with property %q", propName)
+		}
+	}
+	var nodeBothFnID string
+	for _, item := range nodeForward.Types {
+		if item.Kind == TypeKindFunction && len(item.SigParams) == 1 && item.SigParams[0] == nodeTuple.ID {
+			nodeBothFnID = item.ID
+			break
+		}
+	}
+	if len(nodeForward.Types) != len(nodeReversed.Types) {
+		t.Fatalf("node tuple order changed type count: forward=%d reversed=%d", len(nodeForward.Types), len(nodeReversed.Types))
+	}
+	for i := range nodeForward.Types {
+		fwd, rev := nodeForward.Types[i], nodeReversed.Types[i]
+		if fwd.ID == nodeTuple.ID || fwd.ID == nodeBothFnID {
+			if !sameStructure(fwd, rev) || !reflect.DeepEqual(fwd.Location, rev.Location) || fwd.Description != rev.Description {
+				t.Fatalf("node tuple order changed structure of %s:\nforward=%+v\nreversed=%+v", fwd.ID, fwd, rev)
+			}
+			continue
+		}
+		if !reflect.DeepEqual(fwd, rev) {
+			t.Fatalf("node tuple order changed nested type %s:\nforward=%+v\nreversed=%+v", fwd.ID, fwd, rev)
 		}
 	}
 }

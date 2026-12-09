@@ -185,10 +185,20 @@ func (p *parameterIndex) markDynamic() {
 	}
 }
 
+func (p *parameterIndex) markDynamicScope() {
+	for _, fn := range p.stack {
+		for _, parameter := range fn.Parameters() {
+			if !ast.IsThisParameter(parameter) {
+				p.assigned[parameter] = true
+			}
+		}
+	}
+}
+
 func (e *extractor) indexParameterNode(node *ast.Node) {
 	switch {
 	case ast.IsWithStatement(node):
-		e.parameters.markDynamic()
+		e.parameters.markDynamicScope()
 	case ast.IsIdentifier(node):
 		name := node.Text()
 		if name == "arguments" {
@@ -204,7 +214,7 @@ func (e *extractor) indexParameterNode(node *ast.Node) {
 		}
 	case ast.IsCallExpression(node):
 		if callee := ast.SkipOuterExpressions(node.Expression(), ast.OEKAll); ast.IsIdentifier(callee) && callee.Text() == "eval" {
-			e.parameters.markDynamic()
+			e.parameters.markDynamicScope()
 		}
 	}
 }

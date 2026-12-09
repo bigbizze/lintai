@@ -182,6 +182,16 @@ func TestTestRulesRejectsInvalidProducerConfigBeforeAnyCase(t *testing.T) {
 	}
 }
 
+func TestTestRulesRejectsInvalidSourceTsconfigBeforeAnyCase(t *testing.T) {
+	root := ruleFixtureWorkspace(t, writeEntries+"[producers.ts]\nsource_links = \"links.json\"\n", map[string]string{
+		"tests/write/base/links.json.fixture": `{"version":1,"entries":[{"checkedEntry":"src/capability.ts","sourceEntry":"src/capability.ts","sourceTsconfig":"../outside/tsconfig.json"}]}`,
+	})
+	code, stdout, stderr := testRules(t, root, "tests/write/suite.json")
+	if code != exitUsage || stdout != "" || !strings.Contains(stderr, `links.json sourceTsconfig "../outside/tsconfig.json"`) {
+		t.Fatalf("exit %d, want %d with no case output\n%s%s", code, exitUsage, stdout, stderr)
+	}
+}
+
 func TestTestRulesRejectsATemporaryDirectoryThatIsAFile(t *testing.T) {
 	root := ruleFixtureWorkspace(t, writeEntries, nil)
 	file := filepath.Join(t.TempDir(), "tmpdir")

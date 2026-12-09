@@ -34,6 +34,9 @@ var argumentAssignments = []struct {
 	{"var { a } = o;", true},
 	{"for (var a of xs) {}", true},
 	{"function a() {}", true},
+	{"eval(''); use(a);", true},
+	{"xs.forEach(() => { eval(''); }); use(a);", true},
+	{"void arguments; use(a);", false},
 	{"g(a);", false},
 	{"a.k = 1;", false},
 	{"var a;", false},
@@ -135,6 +138,8 @@ function helperDecl() {}
 g(helperDecl);
 `,
 		"src/assignments.ts": assignments.String(),
+		"src/with-scope.js": `export function withScope(a, o) { with (o) { accept(a); } }
+`,
 		"src/function-owners.ts": `declare const items: number[];
 export function o1() { function inner1() {} }
 export function o2() { items.map(x => work(x)); }
@@ -399,6 +404,10 @@ func TestArgumentBindingFacts(t *testing.T) {
 		dup := view.function(t, "src/assignments.ts", "function dup(")
 		if got := references[view.argumentSite(t, "src/assignments.ts:accept(a)", 0)]; got != dup+"/0" || !assigned[dup+"/0"] || !assigned[dup+"/1"] {
 			t.Errorf("dup: param_ref = %q, param_assigned = (%t, %t)", got, assigned[dup+"/0"], assigned[dup+"/1"])
+		}
+		withScope := view.function(t, "src/with-scope.js", "function withScope(")
+		if !assigned[withScope+"/0"] || !assigned[withScope+"/1"] {
+			t.Errorf("withScope: param_assigned = (%t, %t), want (true, true)", assigned[withScope+"/0"], assigned[withScope+"/1"])
 		}
 	})
 

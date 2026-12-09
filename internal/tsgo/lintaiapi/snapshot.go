@@ -1507,10 +1507,18 @@ func mergeSnapshot(into *Snapshot, contribution *validatedContribution) error {
 	into.FunctionEscapes = mergeByEntityID(into.FunctionEscapes, partial.FunctionEscapes, func(item FunctionEscape) string {
 		return fmt.Sprintf("%s\x00%s\x00%t", item.Site, item.Target, item.Unknown)
 	})
-	into.CallArguments = append(into.CallArguments, partial.CallArguments...)
-	into.CallArgumentsIncomplete = append(into.CallArgumentsIncomplete, partial.CallArgumentsIncomplete...)
-	into.ParameterReferences = append(into.ParameterReferences, partial.ParameterReferences...)
-	into.ParameterReferencesUnsupported = append(into.ParameterReferencesUnsupported, partial.ParameterReferencesUnsupported...)
+	into.CallArguments = mergeByEntityID(into.CallArguments, partial.CallArguments, func(item CallArgument) string {
+		return item.Call + "\x00" + strconv.Itoa(item.Position)
+	})
+	into.CallArgumentsIncomplete = mergeByEntityID(into.CallArgumentsIncomplete, partial.CallArgumentsIncomplete, func(item CallArgumentsIncomplete) string {
+		return item.Call + "\x00" + item.Reason
+	})
+	into.ParameterReferences = mergeByEntityID(into.ParameterReferences, partial.ParameterReferences, func(item ParameterReference) string {
+		return item.Site
+	})
+	into.ParameterReferencesUnsupported = mergeByEntityID(into.ParameterReferencesUnsupported, partial.ParameterReferencesUnsupported, func(item ParameterReferenceUnsupported) string {
+		return item.Site
+	})
 	into.ParameterAssignments = mergeByEntityID(into.ParameterAssignments, partial.ParameterAssignments, func(item ParameterAssignment) string {
 		return item.Function + "\x00" + strconv.Itoa(item.Position)
 	})
@@ -3204,7 +3212,7 @@ func (e *extractor) nodeLocation(file *ast.SourceFile, node *ast.Node) SourceLoc
 }
 
 func (e *extractor) location(file *ast.SourceFile, start int, end int) SourceLocation {
-	relative := e.locationFile(file)
+	relative := e.sourceFilePath(file).relative
 	e.sourceDigest(file)
 	if start < 0 || end < 0 {
 		return SourceLocation{
@@ -3262,6 +3270,9 @@ func (e *extractor) sourceFilePath(file *ast.SourceFile) *sourceFilePath {
 		if planned, ok := e.plan.ownedPath(file); ok {
 			name = planned
 			entry.relative = e.relativePath(name)
+		} else {
+			entry.info = e.classifyPath(name, file.IsDeclarationFile, e.program.IsSourceFileDefaultLibrary(file.PathKey()))
+			entry.relative = entry.info.physical
 		}
 		entry.quotedIdentity = jsonQuote(e.canonicalFileIdentity(name))
 		if e.sourceFilePaths == nil {
@@ -3270,15 +3281,6 @@ func (e *extractor) sourceFilePath(file *ast.SourceFile) *sourceFilePath {
 		e.sourceFilePaths[file] = entry
 	}
 	return entry
-}
-
-func (e *extractor) locationFile(file *ast.SourceFile) string {
-	entry := e.sourceFilePath(file)
-	if entry.relative != "" {
-		return entry.relative
-	}
-	entry.relative = e.fileInfo(file).physical
-	return entry.relative
 }
 
 func (e *extractor) fileInfo(file *ast.SourceFile) fileInfo {
