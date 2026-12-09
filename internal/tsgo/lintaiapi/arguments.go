@@ -203,7 +203,7 @@ func (e *extractor) classifyDeclarationInitializer(fact *DeclarationFact, node *
 		return
 	}
 	file := ast.GetSourceFileOfNode(node)
-	if file == nil || !e.operations.moduleFiles[normalizeSlash(file.FileName().AsString())] {
+	if _, ok := e.plan.ownedPath(file); !ok {
 		return
 	}
 	if e.operations.visits != nil {
@@ -290,9 +290,6 @@ func mergeDeclarationInitializer(id, initializer, reason, otherInitializer, othe
 	if initializer == "" && reason == "" {
 		initializer, reason = otherInitializer, otherReason
 	} else if (otherInitializer != "" || otherReason != "") && (initializer != otherInitializer || reason != otherReason) {
-		return "", "", fmt.Errorf("inconsistent initializer classifications for declaration %s", id)
-	}
-	if initializer != "" && reason != "" {
 		return "", "", fmt.Errorf("inconsistent initializer classifications for declaration %s", id)
 	}
 	return initializer, reason, nil

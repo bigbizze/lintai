@@ -49,7 +49,7 @@ A third gap is in declaration facts. The `semantic-values` rule `semantic.writes
 * `backend/typescript/schema.mg`: base relations and reporting roles, in particular `site_owner`, `site_attribution_unsupported`, `signature_param` and `fn_value_escape`.
 * `backend/typescript/prelude.mg`: `site_in_fn`, `calls`, `references`.
 * `backend/typescript/facts.go`: `emitSnapshot`, the function loop (line 74), the site loop (line 115), the call and escape loops (lines 173-197).
-* `internal/tsgo/lintaiapi/snapshot.go`: `semanticOperations` (line 496), `indexFunctions` (line 1589), `walkFacts` (line 1618), `instanceInitializerOwner` (line 1710), `classConstructorOwner` (line 1723), `functionSyntax` (line 1784), `collectFunction` (line 1831), `callSourceFor` (line 2066), `collectCall` (line 2116), `recordRuntimeCall` (line 2126), `collectEscapingCallbacks` (line 2206), `createsFunctionValue` (line 2258), `matchFnRef` (line 2428), `functionTypes` (line 2843), `mergeSnapshot` (line 1423), `sortSnapshot` (line 1504), `mergeByEntityID` (line 1557), `expressionFunctionBinding` (line 3205), and the retained-function filter for `DeclarationFact.Function` (lines 854-857).
+* `internal/tsgo/lintaiapi/snapshot.go`: `semanticOperations` (line 496), `indexFunctions` (line 1589), `walkFacts` (line 1618), `instanceInitializerOwner` (line 1710), `classConstructorOwner` (line 1723), `functionSyntax` (line 1784), `collectFunction` (line 1831), `callSourceFor` (line 2066), `collectCall` (line 2116), `recordRuntimeCall` (line 2126), `collectEscapingCallbacks` (line 2206), `createsFunctionValue` (line 2258), `matchFnRef` (line 2428), `functionTypes` (line 2843), `mergeSnapshot` (line 1423), `sortSnapshot` (line 1504), `mergeByEntityID` (line 1557), and `expressionFunctionBinding` (line 3205).
 * `internal/tsgo/lintaiapi/semantic.go`: `collectSemanticExports` (line 310), `addDeclarationMetadata` (line 625), `addDeclaration` (line 702), `linkDeclarationFunction` (line 759), `declarationKind` (line 1236).
 * `packages/sdk/src/ts.ts`: `resolveExportedDecl` (line 117).
 * `internal/tsgo/lintaiapi/source_sites.go`: `sourceNodeID` (line 19), `registerSite` (line 35).
@@ -474,7 +474,7 @@ Apply the first matching step:
 | 9 | `value` is an `Identifier`, `PropertyAccessExpression` or `ElementAccessExpression` | `= impl`, `= repo.insert` | `/reference` |
 | 10 | Otherwise | `= flag ? a : b`, `= a ?? b` | `/unsupported` |
 
-`Fn` is the `SemanticKey` of the `functionNodes` record of `value`. Apply the retained-function filter of `DeclarationFact.Function` (`snapshot.go:854-857`) to the link. If the filter removes the link, publish `/unsupported` instead, so the population stays closed.
+`Fn` is the `SemanticKey` of the `functionNodes` record of `value`. The function is always collected, because `functionNodes` holds only functions of owned files.
 
 ### 8.3 Decisions
 
@@ -537,7 +537,7 @@ Add two fields to `DeclarationFact` (`snapshot.go:113`):
 	InitializerIncomplete string // one reason of section 8.2
 ```
 
-Declarations already merge by ID. Merge the new fields as `Function` is merged: equal values deduplicate. A different non-empty `Initializer` or `InitializerIncomplete` for one ID, or both fields non-empty, is an internal invariant error, as in `linkDeclarationFunction`.
+Declarations already merge by ID. Merge the new fields as `Function` is merged: equal values deduplicate. A different non-empty `Initializer` or `InitializerIncomplete` for one ID is an internal invariant error, as in `linkDeclarationFunction`.
 
 ### 9.2 Collection
 

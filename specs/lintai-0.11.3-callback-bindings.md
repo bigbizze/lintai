@@ -38,7 +38,7 @@ Everything else is unchanged:
 
 ## 3. Read first
 
-- `internal/tsgo/lintaiapi/snapshot.go`: function indexing, call and reference extraction, `keepModuleFiles`, `mergeSnapshot` and `sortSnapshot`. For `registerSite` and `sourceNodeID`, see `internal/tsgo/lintaiapi/source_sites.go`.
+- `internal/tsgo/lintaiapi/snapshot.go`: function indexing, call and reference extraction, `mergeSnapshot` and `sortSnapshot`. For `registerSite` and `sourceNodeID`, see `internal/tsgo/lintaiapi/source_sites.go`.
 - `internal/tsgo/lintaiapi/relation_operations.go`: `relationOperations` and the operation groups.
 - `backend/typescript/schema.mg`: `call_unresolved`, `fn_ref`, `fn_value_escape*`, `signature_param` (integer argument style).
 - `backend/typescript/prelude.mg`: `calls`, `references`, `owner_has_unresolved_call`, `owner_reaches_unresolved`, `owner_reaches_ambient_strict`.
@@ -106,7 +106,7 @@ Lexical enclosure does not prove two closures share an invocation: `other.run()`
 
 ### 4.6 Snapshot, merge and order
 
-Add the new facts to `Snapshot`, sort by all fields and deduplicate full tuples as for `FunctionEscapes` and `FnRefs`. Do not deduplicate argument rows by site alone. In `keepModuleFiles`, retain enclosure rows only for retained functions; parameter rows only for retained functions and matching unresolved-call or unknown-escape evidence; and argument rows only for surviving call edges and their surviving referenced entities. A demoted edge must lose all bindings. Register no new sites, tracking rows or locations.
+Add the new facts to `Snapshot`, sort by all fields and deduplicate full tuples as for `FunctionEscapes` and `FnRefs`. Do not deduplicate argument rows by site alone. Owner planning is the retention boundary. `indexFunctions` indexes only files that have an owner, and the owner collects every indexed function, so every function that a binding row names is a `ts.fn`. No post-merge filter runs. Register no new sites, tracking rows or locations.
 
 ## 5. Schema (`backend/typescript/schema.mg`)
 
@@ -350,7 +350,7 @@ For each case, assert `owner_reaches_unbound_call`, `owner_has_param_obligation`
 9. A function with two parameter calls, one bound and one absent: clean. One bound and one unknown: unbound.
 10. An unknown function value passed to external code (`xs.forEach(letBound)`): unbound by the new predicate, unchanged for `owner_reaches_unresolved`.
 
-Check that every `call_arg_fn(S, I, Ref)` has a matching `fn_ref(Ref, T)` with the same owner or unsupported attribution reason as `S`. Include an unsupported instance field initializer and a cross-file `TsconfigFiles` case with a demoted call edge.
+Check that every `call_arg_fn(S, I, Ref)` has a matching `fn_ref(Ref, T)` with the same owner or unsupported attribution reason as `S`. Include an unsupported instance field initializer and a cross-file `TsconfigFiles` case calling an unowned file.
 
 ### Demand and parity
 

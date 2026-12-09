@@ -320,45 +320,6 @@ func (e *extractor) keepArgumentFunctions(refs []FnRef) {
 	e.argumentCandidates = e.argumentCandidates[:0]
 }
 
-// keepCallbackBindings retains rows whose functions, call evidence and
-// referenced entities survived keepModuleFiles.
-func keepCallbackBindings(snap *Snapshot, hasFunction func(string) bool) {
-	snap.FunctionEnclosures = slices.DeleteFunc(snap.FunctionEnclosures, func(item FunctionEnclosure) bool {
-		return !hasFunction(item.Outer) || !hasFunction(item.Inner)
-	})
-	unresolved := make(map[string]bool, len(snap.CallsUnresolved))
-	for _, item := range snap.CallsUnresolved {
-		unresolved[item.SemanticKey] = true
-	}
-	unknownEscapes := make(map[string]bool)
-	for _, item := range snap.FunctionEscapes {
-		if item.Unknown {
-			unknownEscapes[item.Site] = true
-		}
-	}
-	snap.ParameterCalls = slices.DeleteFunc(snap.ParameterCalls, func(item ParameterUse) bool {
-		return !hasFunction(item.Function) || !unresolved[item.Site]
-	})
-	snap.ParameterEscapes = slices.DeleteFunc(snap.ParameterEscapes, func(item ParameterUse) bool {
-		return !hasFunction(item.Function) || !unknownEscapes[item.Site]
-	})
-	edges := make(map[string]bool, len(snap.CallEdges))
-	for _, item := range snap.CallEdges {
-		edges[item.SemanticKey] = true
-	}
-	refs := make(map[[2]string]bool, len(snap.FnRefs))
-	for _, item := range snap.FnRefs {
-		refs[[2]string{item.SemanticKey, item.ToSemanticKey}] = true
-	}
-	snap.ArgumentFunctions = slices.DeleteFunc(snap.ArgumentFunctions, func(item ArgumentFunction) bool {
-		return !edges[item.Site] || !refs[[2]string{item.Ref, item.Target}]
-	})
-	snap.ArgumentParameters = slices.DeleteFunc(snap.ArgumentParameters, func(item ArgumentParameter) bool {
-		return !edges[item.Site] || !hasFunction(item.Function)
-	})
-	snap.ArgumentNone = slices.DeleteFunc(snap.ArgumentNone, func(item ArgumentNone) bool { return !edges[item.Site] })
-}
-
 func mergeCallbackBindings(into, partial *Snapshot) {
 	into.FunctionEnclosures = append(into.FunctionEnclosures, partial.FunctionEnclosures...)
 	into.ParameterCalls = append(into.ParameterCalls, partial.ParameterCalls...)
