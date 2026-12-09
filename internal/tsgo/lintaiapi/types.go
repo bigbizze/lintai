@@ -195,6 +195,12 @@ func (e *extractor) emitFunctionType(root *checker.Type, origin observationOrigi
 		if e.isTruncated(t) {
 			return
 		}
+		// Distinct checker instances with one ID still merge above, but their
+		// children share the same keys; descending once breaks instantiation cycles.
+		if _, ok := e.typeFactIDSeen[id]; ok {
+			return
+		}
+		e.typeFactIDSeen[id] = struct{}{}
 		for _, child := range e.typeShapeOf(t).children() {
 			visit(child)
 		}

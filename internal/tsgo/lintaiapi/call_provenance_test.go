@@ -407,7 +407,8 @@ func TestObservationOriginValidation(t *testing.T) {
 		operations: semanticOperations{typeStructure: true},
 		typeFacts:  make(map[string]*TypeFact), typeIDs: make(map[*checker.Type]string),
 		typeKeys: make(map[typeKeyAt]typeKeyResult), typeFactSeen: make(map[*checker.Type]struct{}),
-		typeShapes: make(map[*checker.Type]*typeShape), typeTruncated: make(map[*checker.Type]struct{}),
+		typeFactIDSeen: make(map[string]struct{}),
+		typeShapes:     make(map[*checker.Type]*typeShape), typeTruncated: make(map[*checker.Type]struct{}),
 	}
 	valid := observationOrigin{rootFile: path("a/a.ts"), context: a}
 	wrong := observationOrigin{rootFile: valid.rootFile, context: b}

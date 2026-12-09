@@ -1199,3 +1199,32 @@ func TestJSONQuoteMatchesEncoder(t *testing.T) {
 		}
 	}
 }
+
+func TestRecursiveGenericFunctorTerminates(t *testing.T) {
+	snap := buildTestSnapshot(t, map[string]string{
+		"src/functor.ts": `export type Functor<A> = {
+	"fantasy-land/map"<B>(fn: (a: A) => B): Functor<B>;
+};
+export function use(f: Functor<string>): void {}
+`,
+	})
+	x := newTypeIndex(t, snap)
+	functor := x.param("use", 0)
+	if !functor.Named || functor.Name != "Functor" || len(functor.Args) != 1 || x.get(functor.Args[0]).Kind != TypeKindString {
+		t.Fatalf("Functor<string> = %+v", functor)
+	}
+	if len(functor.Props) != 1 || functor.Props[0].Name != "fantasy-land/map" {
+		t.Fatalf("Functor<string> props = %+v", functor.Props)
+	}
+	mapFn := x.get(functor.Props[0].Type)
+	functorB := x.get(mapFn.SigReturns)
+	if !functorB.Named || functorB.Name != "Functor" || len(functorB.Args) != 1 || x.get(functorB.Args[0]).Kind != TypeKindTypeParam {
+		t.Fatalf("Functor<B> = %+v", functorB)
+	}
+	if len(functorB.Props) != 1 || functorB.Props[0].Name != "fantasy-land/map" {
+		t.Fatalf("Functor<B> props = %+v", functorB.Props)
+	}
+	if got := x.get(functorB.Props[0].Type).SigReturns; got != functorB.ID {
+		t.Fatalf("nested Functor<B> ID = %s, want %s", got, functorB.ID)
+	}
+}
