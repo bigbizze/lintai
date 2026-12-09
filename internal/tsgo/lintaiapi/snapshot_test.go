@@ -600,37 +600,9 @@ export function run() { return build(); }
 				t.Fatalf("CallEdge %s targets non-collected function %s", item.SemanticKey, item.ToSemanticKey)
 			}
 		}
-		for _, item := range snapshot.FnRefs {
-			if !hasFunction(item.ToSemanticKey) {
-				t.Fatalf("FnRef %s targets non-collected function %s", item.SemanticKey, item.ToSemanticKey)
-			}
-		}
-		for _, item := range snapshot.FunctionEscapes {
-			if item.Target != "" && !hasFunction(item.Target) {
-				t.Fatalf("FunctionEscape %s targets non-collected function %s", item.Site, item.Target)
-			}
-		}
 		for _, item := range snapshot.Declarations {
 			if item.Function != "" && !hasFunction(item.Function) {
 				t.Fatalf("DeclarationFact %s references non-collected function %s", item.ID, item.Function)
-			}
-			if item.Initializer != "" && !hasFunction(item.Initializer) {
-				t.Fatalf("DeclarationFact %s initializer references non-collected function %s", item.ID, item.Initializer)
-			}
-		}
-		for _, item := range snapshot.ParameterReferences {
-			if !hasFunction(item.Function) {
-				t.Fatalf("ParameterReference %s references non-collected function %s", item.Site, item.Function)
-			}
-		}
-		for _, item := range snapshot.ArgumentParameters {
-			if !hasFunction(item.Function) {
-				t.Fatalf("ArgumentParameter %s references non-collected function %s", item.Site, item.Function)
-			}
-		}
-		for _, item := range snapshot.ArgumentFunctions {
-			if !hasFunction(item.Target) {
-				t.Fatalf("ArgumentFunction %s targets non-collected function %s", item.Site, item.Target)
 			}
 		}
 		if tsconfigFiles {

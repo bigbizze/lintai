@@ -38,9 +38,6 @@ func (e *extractor) registerSite(node *ast.Node, source callSource) string {
 		return ""
 	}
 	file := ast.GetSourceFileOfNode(node)
-	if _, ok := e.primaryFiles[normalizeSlash(file.FileName().AsString())]; !ok {
-		return id
-	}
 	owner := source.key
 	if source.module {
 		owner = moduleID(source.path)
