@@ -781,7 +781,7 @@ class Holder { value = apply(pure); }
 			"arg_fn src/a.ts:7 c #0 obj.method",
 			"arg_fn src/a.ts:8 d #0 K.method",
 			"arg_fn src/a.ts:9 instance_construction #0 pure",
-			"encloses b > anon:6",
+			"owner anon:6 b",
 			"param_call src/a.ts:1 apply apply#0",
 			"unresolved src/a.ts:1 apply",
 		}},
@@ -835,10 +835,10 @@ export function rest(...f: any) { return f(); }
 export function args(f: () => number) { void arguments; return f(); }
 export function evaluated(f: () => number) { eval(""); return f(); }
 `}, []string{
-			"encloses assigned > anon:1",
-			"encloses closure > closure.reset",
-			"encloses closure.reset > anon:2",
-			"encloses defaulted > anon:6",
+			"owner anon:1 assigned",
+			"owner anon:2 closure.reset",
+			"owner anon:6 defaulted",
+			"owner closure.reset closure",
 			"unresolved src/a.ts:1 assigned",
 			"unresolved src/a.ts:10 evaluated",
 			"unresolved src/a.ts:2 closure",
@@ -852,7 +852,7 @@ export function evaluated(f: () => number) { eval(""); return f(); }
 		}},
 		{"hoisted redeclaration", map[string]string{"src/a.ts": apply + `export function hoisted(f: () => number) { apply(f); return f(); function f() { return 2; } }
 `}, []string{
-			"encloses hoisted > hoisted.f",
+			"owner hoisted.f hoisted",
 			"param_call src/a.ts:1 apply apply#0",
 			"unresolved src/a.ts:1 apply",
 			"unresolved src/a.ts:3 hoisted",
@@ -865,7 +865,7 @@ export function evaluated(f: () => number) { eval(""); return f(); }
 export function g(this: X, f: () => void) { f(); }
 `}, []string{"param_call src/a.ts:2 g g#0", "unresolved src/a.ts:2 g"}},
 		{"nested closure", map[string]string{"src/a.ts": `export function F(f: (x: number) => number, xs: number[]) { return xs.map(x => f(x)); }
-`}, []string{"encloses F > anon:1", "param_call src/a.ts:1 anon:1 F#0", "unresolved src/a.ts:1 anon:1"}},
+`}, []string{"owner anon:1 F", "param_call src/a.ts:1 anon:1 F#0", "unresolved src/a.ts:1 anon:1"}},
 		{"escapes", map[string]string{"src/a.ts": `export function E(f: () => void, xs: number[], p: Promise<number>) {
   xs.forEach(f);
   p.then(f);
@@ -889,10 +889,10 @@ export function make(f: () => void, other: { run(): void }) {
   return { run() { f(); }, go() { other.run(); } };
 }
 `}, []string{
-			"encloses C > C.[(() => f())()]",
-			"encloses C > anon:2",
-			"encloses make > make.go",
-			"encloses make > make.run",
+			"owner C.[(() => f())()] C",
+			"owner anon:2 C",
+			"owner make.go make",
+			"owner make.run make",
 			"param_call src/a.ts:2 anon:2 C#0",
 			"unresolved src/a.ts:2 anon:2",
 			"unresolved src/a.ts:5 make.go",
@@ -959,8 +959,10 @@ func describeCallbackBindings(t *testing.T, snapshot *Snapshot) []string {
 	for _, item := range snapshot.CallsUnresolved {
 		rows = append(rows, fmt.Sprintf("unresolved %s", at(item.SemanticKey)))
 	}
-	for _, item := range snapshot.FunctionEnclosures {
-		rows = append(rows, fmt.Sprintf("encloses %s > %s", names[item.Outer], names[item.Inner]))
+	for _, fn := range snapshot.Functions {
+		if owner, ok := names[fn.Owner]; ok {
+			rows = append(rows, fmt.Sprintf("owner %s %s", names[fn.SemanticKey], owner))
+		}
 	}
 	for _, item := range snapshot.ParameterCalls {
 		rows = append(rows, fmt.Sprintf("param_call %s %s#%d", at(item.Site), names[item.Function], item.Index))

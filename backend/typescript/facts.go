@@ -84,6 +84,15 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 		if fn.IsAsync {
 			b.output.Add(b.relations["fn_async"], id)
 		}
+		if fn.UnsupportedReason != "" {
+			reason, err := name(fn.UnsupportedReason)
+			if err != nil {
+				return err
+			}
+			b.output.Add(b.relations["fn_attribution_unsupported"], id, reason)
+		} else if fn.Owner != "" {
+			b.output.Add(b.relations["fn_owner"], id, str(fn.Owner))
+		}
 		if fn.SignatureOmitted {
 			b.output.Add(b.relations["fn_signature_omitted"], id)
 		}
@@ -111,17 +120,6 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 			b.location(signature, fn.Range)
 		}
 		b.location(fn.SemanticKey, fn.Range)
-	}
-	for _, item := range snapshot.FunctionOwners {
-		if item.UnsupportedReason != "" {
-			reason, err := name(item.UnsupportedReason)
-			if err != nil {
-				return err
-			}
-			b.output.Add(b.relations["fn_attribution_unsupported"], str(item.Function), reason)
-		} else {
-			b.output.Add(b.relations["fn_owner"], str(item.Function), str(item.Owner))
-		}
 	}
 	for _, site := range snapshot.Sites {
 		id := str(site.ID)
@@ -228,9 +226,6 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 	}
 	for _, item := range snapshot.ParameterAssignments {
 		b.output.Add(b.relations["param_assigned"], str(item.Function), facts.Number(int64(item.Position)))
-	}
-	for _, item := range snapshot.FunctionEnclosures {
-		b.output.Add(b.relations["fn_encloses"], str(item.Outer), str(item.Inner))
 	}
 	for _, item := range snapshot.ParameterCalls {
 		b.output.Add(b.relations["param_call"], str(item.Site), str(item.Function), facts.Number(int64(item.Index)))

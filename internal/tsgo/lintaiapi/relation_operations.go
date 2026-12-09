@@ -7,7 +7,7 @@ func allSemanticOperations() semanticOperations {
 		suspensions: true, exports: true, signatures: true, declarationTypes: true,
 		typeStructure: true, sourceRecovery: true, arguments: true, parameterBindings: true,
 		functionOwners: true, declarationInitializers: true, assertions: true, assertionTypes: true,
-		enclosures: true, parameterUses: true, argumentBindings: true, argumentFunctions: true,
+		parameterUses: true, argumentBindings: true, argumentFunctions: true,
 	}
 }
 
@@ -55,7 +55,6 @@ var (
 	assertionTypeOperations          = semanticOperations{functions: true, assertions: true, assertionTypes: true}
 	// Each callback binding family has its own flag, so existing relations
 	// never start it. Function arguments are validated against their fn_ref.
-	enclosureOperations        = semanticOperations{functions: true, enclosures: true}
 	parameterUseOperations     = semanticOperations{functions: true, calls: true, parameterUses: true}
 	argumentBindingOperations  = semanticOperations{functions: true, calls: true, argumentBindings: true}
 	argumentFunctionOperations = semanticOperations{functions: true, calls: true, functionRefs: true, argumentFunctions: true}
@@ -129,7 +128,6 @@ var relationOperations = map[string]semanticOperations{
 	"fn_value_escape":                 callOperations,
 	"fn_value_escape_target":          callOperations,
 	"fn_value_escape_unknown":         callOperations,
-	"fn_encloses":                     enclosureOperations,
 	"param_call":                      parameterUseOperations,
 	"param_escape":                    parameterUseOperations,
 	"call_arg_fn":                     argumentFunctionOperations,
@@ -230,7 +228,6 @@ func operationsForRelations(relations []string) semanticOperations {
 		operations.declarationInitializers = operations.declarationInitializers || demand.declarationInitializers
 		operations.assertions = operations.assertions || demand.assertions
 		operations.assertionTypes = operations.assertionTypes || demand.assertionTypes
-		operations.enclosures = operations.enclosures || demand.enclosures
 		operations.parameterUses = operations.parameterUses || demand.parameterUses
 		operations.argumentBindings = operations.argumentBindings || demand.argumentBindings
 		operations.argumentFunctions = operations.argumentFunctions || demand.argumentFunctions
@@ -241,5 +238,5 @@ func operationsForRelations(relations []string) semanticOperations {
 func (operations semanticOperations) needsWalkFacts() bool {
 	return operations.imports || operations.calls || operations.functionRefs || operations.typeRefs ||
 		operations.accesses || operations.ambient || operations.suspensions || operations.assertions ||
-		operations.arguments || operations.parameterBindings || operations.functionOwners
+		operations.arguments || operations.parameterBindings
 }
