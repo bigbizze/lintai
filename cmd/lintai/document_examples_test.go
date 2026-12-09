@@ -32,7 +32,7 @@ func TestFirstRunDocumentation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write("src/example.ts", "interface Secret { value: string }\nexport async function f(value: Promise<Secret>) { return value; }\nexport function g(value: Promise<string>) { return value; }\n")
+	write("src/example.ts", "interface Secret<T> { value: T }\nexport async function f(value: Promise<Secret<string>>) { return value; }\nexport function g(value: Promise<string>) { return value; }\n")
 	write("rules/quickstart.ts", quickstart+"\n")
 	write("rules/optional-helper.ts", "import { dl, rule } from \"@lintai/sdk\";\n"+
 		"export default rule(\"docs.optional-helper\").version(1).program(dl`\n"+helper+"\n"+

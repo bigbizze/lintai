@@ -582,12 +582,11 @@ export default rule("t.awaited").version(1)
 	if got := byRule["arch.actions-return-action-result"]; !slices.Equal(got, wantActions) {
 		t.Fatalf("actions rule: got %v, want %v", got, wantActions)
 	}
-	// type_contains does not see the Db in a type parameter constraint,
-	// indexed access type, or omitted interface members, so the plain rule
-	// reports only load. The strict rule catches the interface omission and
-	// ordinary Promise/Array library interfaces as well as the two existing
-	// incomplete type forms.
-	if got := byRule["arch.domain-signatures"]; len(got) != 1 || got[0] != "load" {
+	// type_contains sees the Db in the properties of the workspace
+	// interface Hidden, but not in a type parameter constraint or an
+	// indexed access type. The strict rule also catches the omitted methods
+	// of Db and ordinary Promise/Array library interfaces.
+	if got := byRule["arch.domain-signatures"]; strings.Join(got, ",") != "hidden,load" {
 		t.Fatalf("domain rule: %+v", items)
 	}
 	if got := byRule["arch.domain-signatures-strict"]; strings.Join(got, ",") != "constrained,hidden,load,maybe,picked" {
@@ -598,6 +597,90 @@ export default rule("t.awaited").version(1)
 	sort.Strings(want)
 	if got := byRule["t.awaited"]; strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("fn_returns_awaited: got %v, want %v", got, want)
+	}
+}
+
+// type_reaches_unknown_contents ignores only omitted methods. A strict rule
+// reports a positive match first and "cannot tell" only without one.
+func TestTypeReachesUnknownContents(t *testing.T) {
+	repoRoot, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	writeTestFile(t, root, "tsconfig.json", `{"files":[],"references":[{"path":"./strict"},{"path":"./loose"}]}`)
+	writeTestFile(t, root, "strict/tsconfig.json", `{"compilerOptions":{"strict":true},"include":["**/*.ts","../src/**/*.ts","../shared/**/*.ts"]}`)
+	writeTestFile(t, root, "loose/tsconfig.json", `{"compilerOptions":{"strict":false},"include":["**/*.ts","../shared/**/*.ts"]}`)
+	writeTestFile(t, root, "shared/r.ts", "export type R = { a: string | undefined };\n")
+	writeTestFile(t, root, "loose/use.ts", `import type { R } from "../shared/r";
+export function looseUse(x: R): void {}
+`)
+	writeTestFile(t, root, "node_modules/reqpkg/package.json", `{"name":"reqpkg","version":"1.0.0","types":"index.d.ts"}`)
+	writeTestFile(t, root, "node_modules/reqpkg/index.d.ts", "export interface Base {}\nexport interface Request extends Base {}\n")
+	writeTestFile(t, root, "src/legacy.d.ts", "export interface Legacy { name: string }\n")
+	writeTestFile(t, root, "src/model.ts", `export interface Approved { readonly approved: true }
+export interface SubmitRequest { approval: Approved }
+export interface Envelope<T> { approval: Approved; payload: T }
+export class Runner { run(): void {} }
+export class Hidden { #approval: Approved = { approved: true }; }
+export interface App { name: string }
+declare global { interface Window { app: App } }
+declare module "reqpkg" { interface Base { approval: Approved } }
+`)
+	writeTestFile(t, root, "src/use.ts", `import type { Request } from "reqpkg";
+import type { R } from "../shared/r";
+import type { Legacy } from "./legacy";
+import type { Approved, SubmitRequest, Envelope, Runner, Hidden } from "./model";
+export function envelope(x: Envelope<string>): void {}
+export function legacy(x: Legacy): void {}
+export function window(x: Window): void {}
+export function conflicted(x: R): void {}
+export function hidden(x: Hidden): void {}
+export function external(x: Request): void {}
+export function request(x: SubmitRequest): void {}
+export function list(x: Approved[]): void {}
+export function promise(x: Promise<Approved>): void {}
+export function runner(x: Runner): void {}
+`)
+	writeTestFile(t, root, "lintai-rules/unknown.ts", `import { dl, rule } from "@lintai/sdk";
+export default rule("t.unknown").version(1)
+	.program(dl`+"`"+`
+		Decl param(Fn, Name, T).
+		param(Fn, Name, T) :- ts.fn(Fn, File, Name), lintai.glob(File, "src/**"), ts.fn_signature(Fn, Sig), ts.signature_param(Sig, 0, T).
+		Decl approved(T).
+		approved(T) :- ts.type_named(T, _, "Approved").
+		Decl holds(Fn, Name).
+		holds(Fn, Name) :- param(Fn, Name, T), ts.type_contains(T, A), approved(A).
+		Decl unknown(Fn, Name).
+		unknown(Fn, Name) :- param(Fn, Name, T), ts.type_reaches_unknown_contents(T).
+		Decl cannot_tell(Fn, Name).
+		cannot_tell(Fn, Name) :- unknown(Fn, Name), !holds(Fn, Name).
+	`+"`"+`)
+	.report("holds", "unknown", "cannot_tell")
+	.message((row) => row.Name);
+`)
+	result, err := openTestSession(t, Config{
+		WorkspaceRoot: testpack.Build(t, repoRoot, root, "lintai-rules/*.ts"),
+	}, typescript.New()).Check(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string][]string{}
+	for _, item := range result.Diagnostics {
+		if item.RuleID != "t.unknown" {
+			t.Fatalf("unexpected diagnostic: %+v", item)
+		}
+		got[item.AssertionID] = append(got[item.AssertionID], item.Message)
+	}
+	for assertion, want := range map[string]string{
+		"holds":       "list,promise,request",
+		"unknown":     "conflicted,envelope,external,hidden,legacy,list,promise,window",
+		"cannot_tell": "conflicted,envelope,external,hidden,legacy,window",
+	} {
+		sort.Strings(got[assertion])
+		if strings.Join(got[assertion], ",") != want {
+			t.Errorf("%s: got %v, want %s", assertion, got[assertion], want)
+		}
 	}
 }
 

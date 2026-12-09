@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"maps"
 	"math"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
@@ -15,6 +16,7 @@ import (
 	"github.com/bigbizze/lintai/internal/tsgo/internal/ast"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/checker"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/jsnum"
+	"github.com/bigbizze/lintai/internal/tsgo/internal/nativepath"
 )
 
 const (
@@ -42,12 +44,14 @@ const (
 
 // Reasons of type_incomplete.
 const (
-	IncompleteTruncated      = "truncated"
-	IncompleteUnsupported    = "unsupported"
-	IncompleteSignatures     = "signatures"
-	IncompleteConstraint     = "constraint"
-	IncompleteConflict       = "conflict"
-	IncompleteMembersOmitted = "members_omitted"
+	IncompleteTruncated       = "truncated"
+	IncompleteUnsupported     = "unsupported"
+	IncompleteSignatures      = "signatures"
+	IncompleteConstraint      = "constraint"
+	IncompleteConflict        = "conflict"
+	IncompleteMembersOmitted  = "members_omitted"
+	IncompleteMethodsOmitted  = "methods_omitted"
+	IncompleteExternalMembers = "external_members"
 )
 
 // Marks of a tuple element or a signature parameter.
@@ -250,10 +254,12 @@ func (e *extractor) newTypeFact(t *checker.Type, id string, display string) *Typ
 	if e.isTruncated(t) {
 		fact.Kind = TypeKindOther
 		fact.Incomplete = []string{IncompleteTruncated}
-		if slices.Contains(shape.incomplete, IncompleteMembersOmitted) {
-			fact.Incomplete = append(fact.Incomplete, IncompleteMembersOmitted)
-			slices.Sort(fact.Incomplete)
+		for _, reason := range []string{IncompleteMembersOmitted, IncompleteExternalMembers} {
+			if slices.Contains(shape.incomplete, reason) {
+				fact.Incomplete = append(fact.Incomplete, reason)
+			}
 		}
+		slices.Sort(fact.Incomplete)
 		return fact
 	}
 	fact.Kind = shape.kind
@@ -660,26 +666,24 @@ func (e *extractor) structureShape(shape *typeShape, t *checker.Type) {
 		shape.argMarks = marks
 	case flags&checker.TypeFlagsObject != 0 && isClassOrInterface(t):
 		shape.kind = TypeKindObject
-		if shape.named {
-			shape.incomplete = append(shape.incomplete, IncompleteMembersOmitted)
-			return
-		}
 		target := t
 		if objectFlags&checker.ObjectFlagsReference != 0 && t.Target() != nil {
 			target = t.Target()
 		}
-		if !e.nameShape(shape, target.Symbol()) {
-			e.setOther(shape, t)
-			return
-		}
-		shape.incomplete = append(shape.incomplete, IncompleteMembersOmitted)
-		if objectFlags&checker.ObjectFlagsReference != 0 {
-			args := e.checker.GetTypeArguments(t)
-			if declared := len(target.AsInterfaceType().TypeParameters()); len(args) > declared {
-				args = args[:declared]
+		if !shape.named {
+			if !e.nameShape(shape, target.Symbol()) {
+				e.setOther(shape, t)
+				return
 			}
-			shape.args = args
+			if objectFlags&checker.ObjectFlagsReference != 0 {
+				args := e.checker.GetTypeArguments(t)
+				if declared := len(target.AsInterfaceType().TypeParameters()); len(args) > declared {
+					args = args[:declared]
+				}
+				shape.args = args
+			}
 		}
+		e.classOrInterfaceShape(shape, t, target)
 	case flags&checker.TypeFlagsObject != 0 && objectFlags&checker.ObjectFlagsAnonymous != 0 && objectFlags&(checker.ObjectFlagsMapped|checker.ObjectFlagsReverseMapped) == 0:
 		e.anonymousObjectShape(shape, t)
 	default:
@@ -727,24 +731,175 @@ func (e *extractor) anonymousObjectShape(shape *typeShape, t *checker.Type) {
 	}
 	shape.kind = TypeKindObject
 	for _, property := range properties {
-		name := property.Name()
-		if isInternalSymbolName(name) {
+		if isInternalSymbolName(property.Name()) {
 			continue
 		}
-		optional := property.Flags()&ast.SymbolFlagsOptional != 0
-		propertyType := e.checker.GetTypeOfSymbol(property)
-		if optional {
-			propertyType = e.checker.RemoveMissingOrUndefinedType(propertyType)
-		}
-		shape.props = append(shape.props, shapeProp{name: name, t: propertyType, optional: optional, readonly: e.checker.IsReadonlySymbol(property)})
+		shape.props = append(shape.props, e.propertyShape(property))
 	}
-	slices.SortFunc(shape.props, func(a, b shapeProp) int { return strings.Compare(a.name, b.name) })
+	sortProps(shape.props)
 	shape.callSigs = calls
 	shape.ctorSigs = constructs
 	shape.indexInfos = indexInfos
 	if len(calls) > 0 || len(constructs) > 0 || len(indexInfos) > 0 {
 		shape.incomplete = append(shape.incomplete, IncompleteSignatures)
 	}
+}
+
+// classOrInterfaceShape lists the properties of a class or interface that
+// has no type parameters or type arguments and whose declarations are all
+// in workspace source. Methods are not listed. Another class or interface
+// gets /external_members when every declaration is in a default library or
+// dependency file, and /members_omitted otherwise. The properties are not
+// part of the key, so they do not change the type ID.
+func (e *extractor) classOrInterfaceShape(shape *typeShape, t *checker.Type, target *checker.Type) {
+	var declarations []*ast.Node
+	if symbol := target.Symbol(); symbol != nil {
+		declarations = symbol.Declarations()
+	}
+	declared := target.AsInterfaceType()
+	expand := len(declarations) > 0 && len(declared.TypeParameters()) == 0 && len(declared.OuterTypeParameters()) == 0
+	if expand && t.ObjectFlags()&checker.ObjectFlagsReference != 0 {
+		expand = len(e.checker.GetTypeArguments(t)) == 0
+	}
+	external := len(declarations) > 0
+	for _, declaration := range declarations {
+		owner := e.declarationOwner(declaration)
+		expand = expand && owner == ownerWorkspace
+		external = external && owner == ownerExternal
+	}
+	if !expand {
+		if external {
+			shape.incomplete = append(shape.incomplete, IncompleteExternalMembers)
+		} else {
+			shape.incomplete = append(shape.incomplete, IncompleteMembersOmitted)
+		}
+		return
+	}
+	var methods, data bool
+	for _, property := range e.checker.GetPropertiesOfType(t) {
+		switch {
+		case property.Flags()&ast.SymbolFlagsMethod != 0:
+			methods = true
+		case isInternalSymbolName(property.Name()):
+			data = true
+		default:
+			shape.props = append(shape.props, e.propertyShape(property))
+		}
+	}
+	sortProps(shape.props)
+	switch {
+	case data:
+		shape.incomplete = append(shape.incomplete, IncompleteMembersOmitted)
+	case methods:
+		shape.incomplete = append(shape.incomplete, IncompleteMethodsOmitted)
+	}
+	if len(e.checker.GetSignaturesOfType(t, checker.SignatureKindCall)) > 0 ||
+		len(e.checker.GetSignaturesOfType(t, checker.SignatureKindConstruct)) > 0 ||
+		len(e.checker.GetIndexInfosOfType(t)) > 0 {
+		shape.incomplete = append(shape.incomplete, IncompleteSignatures)
+	}
+}
+
+// propertyShape returns the type and marks of an object type property. An
+// optional property has its type without the undefined that optionality adds.
+func (e *extractor) propertyShape(property *ast.Symbol) shapeProp {
+	optional := property.Flags()&ast.SymbolFlagsOptional != 0
+	propertyType := e.checker.GetTypeOfSymbol(property)
+	if optional {
+		propertyType = e.checker.RemoveMissingOrUndefinedType(propertyType)
+	}
+	return shapeProp{name: property.Name(), t: propertyType, optional: optional, readonly: e.checker.IsReadonlySymbol(property)}
+}
+
+func sortProps(props []shapeProp) {
+	slices.SortFunc(props, func(a, b shapeProp) int { return strings.Compare(a.name, b.name) })
+}
+
+// Owners of a declaration, for property expansion.
+const (
+	ownerUnknown = iota
+	// ownerWorkspace is a workspace source file, outside ambient module and
+	// declare global blocks.
+	ownerWorkspace
+	// ownerExternal is a default library file or a file of an installed
+	// dependency.
+	ownerExternal
+	// ownerOther is any other known file, such as a workspace declaration
+	// file, or a workspace declaration in an ambient block.
+	ownerOther
+)
+
+func (e *extractor) declarationOwner(decl *ast.Node) int {
+	owner := e.fileOwner(ast.GetSourceFileOfNode(decl))
+	if owner != ownerWorkspace {
+		return owner
+	}
+	for parent := decl.Parent; parent != nil; parent = parent.Parent {
+		if ast.IsModuleDeclaration(parent) && (ast.IsStringLiteral(parent.Name()) || ast.IsGlobalScopeAugmentation(parent)) {
+			return ownerOther
+		}
+	}
+	return ownerWorkspace
+}
+
+// fileOwner classifies a file by its resolved path, so a dependency link to
+// a workspace package's source is workspace source, and an installed
+// dependency inside the workspace is not.
+func (e *extractor) fileOwner(file *ast.SourceFile) int {
+	if file == nil {
+		return ownerUnknown
+	}
+	if owner, ok := e.fileOwners[file]; ok {
+		return owner
+	}
+	owner := e.resolveFileOwner(file)
+	if e.fileOwners == nil {
+		e.fileOwners = make(map[*ast.SourceFile]int)
+	}
+	e.fileOwners[file] = owner
+	return owner
+}
+
+func (e *extractor) resolveFileOwner(file *ast.SourceFile) int {
+	if e.program.IsSourceFileDefaultLibrary(file.PathKey()) {
+		return ownerExternal
+	}
+	path, err := realAbsolutePath(file.FileName().AsString())
+	if err != nil {
+		return ownerUnknown
+	}
+	if e.realWorkspaceRoot == "" {
+		root, err := realAbsolutePath(e.workspaceRoot)
+		if err != nil {
+			return ownerUnknown
+		}
+		e.realWorkspaceRoot = root
+	}
+	inside := isWithinRoot(e.realWorkspaceRoot, path)
+	rest := path
+	if inside {
+		rest = strings.TrimPrefix(path, strings.TrimSuffix(e.realWorkspaceRoot, "/"))
+	}
+	switch {
+	case strings.Contains(rest+"/", "/node_modules/"):
+		return ownerExternal
+	case inside && !file.IsDeclarationFile:
+		return ownerWorkspace
+	default:
+		return ownerOther
+	}
+}
+
+func realAbsolutePath(path string) (string, error) {
+	real, err := nativepath.Realpath(filepath.FromSlash(path))
+	if err != nil {
+		return "", err
+	}
+	real, err = filepath.Abs(real)
+	if err != nil {
+		return "", err
+	}
+	return normalizeSlash(real), nil
 }
 
 // setOther makes a shape /other. The key has the text of the type and the

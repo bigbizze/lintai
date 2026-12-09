@@ -368,8 +368,8 @@ ts.type_display("ts:type:afee16c6300cb6143c2fc6884441ff5c739bd69abbe5dc8a6d751d0
 ts.type_display("ts:type:b0b6b18a30e7b7fc6c199ef5695e3d78ab78465a69c6097aa0061aae02ba5276","ActionResult<number>").
 ts.type_display("ts:type:c47aecfffdf8e75f3aee92f370238c70cced3349f6981e91e570fa69046deba4","any").
 ts.type_display("ts:type:f3defe0d9a6139df39cdf91a0c4ae8577e7e95c2fa0eb3d814c5c3567a54ff68","Promise<number>").
-ts.type_incomplete("ts:type:769dfe178577ba2663581bd37a3c69d42d94282011f2089d548292ef1e872e7d",/members_omitted).
-ts.type_incomplete("ts:type:f3defe0d9a6139df39cdf91a0c4ae8577e7e95c2fa0eb3d814c5c3567a54ff68",/members_omitted).
+ts.type_incomplete("ts:type:769dfe178577ba2663581bd37a3c69d42d94282011f2089d548292ef1e872e7d",/external_members).
+ts.type_incomplete("ts:type:f3defe0d9a6139df39cdf91a0c4ae8577e7e95c2fa0eb3d814c5c3567a54ff68",/external_members).
 ts.type_kind("ts:type:07375bc54afc99527d12b1f00f0182ba93d41b34a6e068377fa152a60533cb08",/object).
 ts.type_kind("ts:type:0786c5eed2d4b16938f8c5b5d1e61094072e1b374e0c53a64ef2a9d77bc7cd63",/object).
 ts.type_kind("ts:type:14b195f455609428ab039de371167371d1b7fbbe9e5cc80881193c4a33039689",/type_param).

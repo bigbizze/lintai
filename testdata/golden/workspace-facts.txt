@@ -733,11 +733,11 @@ ts.type_display("ts:type:dbea79b0c15eea75e2c1496461db4b73aa84ef86a81b7684a3ccf56
 ts.type_display("ts:type:f135a1ba7fcc90b3bc20aa0da4b2b4460525de43e4ee9a5ab1fc0aa33bff1538","(read: () => number) => number").
 ts.type_display("ts:type:f3defe0d9a6139df39cdf91a0c4ae8577e7e95c2fa0eb3d814c5c3567a54ff68","Promise<number>").
 ts.type_display("ts:type:fea2c440896ba88081a240e3046842aede93f44ae086c3a9a03a444244c61cae","string[]").
-ts.type_incomplete("ts:type:1e07614763103436ad52fd6a026f554fbac5811dab3659c268bfa025da4412dc",/members_omitted).
-ts.type_incomplete("ts:type:6ab2398db4fce2efc974c43f09643debcf062430e9379cb21dc35508fe993ac9",/members_omitted).
-ts.type_incomplete("ts:type:6c4b84aa5db29e205448e50b77c3bc8bd3946874eab38b52c43bc656aaee5005",/members_omitted).
-ts.type_incomplete("ts:type:f3defe0d9a6139df39cdf91a0c4ae8577e7e95c2fa0eb3d814c5c3567a54ff68",/members_omitted).
-ts.type_incomplete("ts:type:fea2c440896ba88081a240e3046842aede93f44ae086c3a9a03a444244c61cae",/members_omitted).
+ts.type_incomplete("ts:type:1e07614763103436ad52fd6a026f554fbac5811dab3659c268bfa025da4412dc",/external_members).
+ts.type_incomplete("ts:type:6ab2398db4fce2efc974c43f09643debcf062430e9379cb21dc35508fe993ac9",/external_members).
+ts.type_incomplete("ts:type:6c4b84aa5db29e205448e50b77c3bc8bd3946874eab38b52c43bc656aaee5005",/external_members).
+ts.type_incomplete("ts:type:f3defe0d9a6139df39cdf91a0c4ae8577e7e95c2fa0eb3d814c5c3567a54ff68",/external_members).
+ts.type_incomplete("ts:type:fea2c440896ba88081a240e3046842aede93f44ae086c3a9a03a444244c61cae",/external_members).
 ts.type_kind("ts:type:02480b986bbc24dbf54e8e1fe207cb98c616f6b2f4534afa8a2baa73d0864fc1",/literal).
 ts.type_kind("ts:type:1e07614763103436ad52fd6a026f554fbac5811dab3659c268bfa025da4412dc",/object).
 ts.type_kind("ts:type:3a2b3a388bf5054bda869268df7310c9e11e92aa56b3f2da727f130d493094d4",/undefined).
