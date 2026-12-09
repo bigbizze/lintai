@@ -3212,7 +3212,7 @@ func (e *extractor) nodeLocation(file *ast.SourceFile, node *ast.Node) SourceLoc
 }
 
 func (e *extractor) location(file *ast.SourceFile, start int, end int) SourceLocation {
-	relative := e.locationFile(file)
+	relative := e.sourceFilePath(file).relative
 	e.sourceDigest(file)
 	if start < 0 || end < 0 {
 		return SourceLocation{
@@ -3270,21 +3270,17 @@ func (e *extractor) sourceFilePath(file *ast.SourceFile) *sourceFilePath {
 		if planned, ok := e.plan.ownedPath(file); ok {
 			name = planned
 			entry.relative = e.relativePath(name)
+		} else {
+			entry.info = e.classifyPath(name, file.IsDeclarationFile, e.program.IsSourceFileDefaultLibrary(file.PathKey()))
+			entry.relative = entry.info.physical
 		}
 		entry.quotedIdentity = jsonQuote(e.canonicalFileIdentity(name))
 		if e.sourceFilePaths == nil {
 			e.sourceFilePaths = make(map[*ast.SourceFile]*sourceFilePath)
 		}
 		e.sourceFilePaths[file] = entry
-		if entry.relative == "" {
-			entry.relative = e.fileInfo(file).physical
-		}
 	}
 	return entry
-}
-
-func (e *extractor) locationFile(file *ast.SourceFile) string {
-	return e.sourceFilePath(file).relative
 }
 
 func (e *extractor) fileInfo(file *ast.SourceFile) fileInfo {

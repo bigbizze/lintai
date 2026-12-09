@@ -1617,4 +1617,60 @@ export function inspectB(p: Inspect<(x: unknown) => boolean>): void {}
 			t.Fatalf("tuple element order changed nested type %s:\nforward=%+v\nreversed=%+v", fwd.ID, fwd, rev)
 		}
 	}
+
+	const nodeHeader = `type Wrap<F> = { ctx: ThisParameterType<F> };
+declare const nb: Node<(this: { b: boolean }, x: string) => void>;
+type Node<F> = { w: Wrap<F>; next?: typeof nb };
+`
+	const nodeA = `Node<(this: { a: number }, x: string) => void>`
+	const nodeB = `typeof nb`
+	nodeForward := buildTestSnapshot(t, map[string]string{
+		"src/same_id.ts": nodeHeader + "export function both(p: [" + nodeA + ", " + nodeB + "]): void {}\n",
+	})
+	nodeReversed := buildTestSnapshot(t, map[string]string{
+		"src/same_id.ts": nodeHeader + "export function both(p: [" + nodeB + ", " + nodeA + "]): void {}\n",
+	})
+	nx := newTypeIndex(t, nodeForward)
+	nodeTuple := nx.param("both", 0)
+	if len(nodeTuple.Args) != 2 || nodeTuple.Args[0] != nodeTuple.Args[1] {
+		t.Fatalf("node tuple args = %+v, want two identical Node IDs", nodeTuple.Args)
+	}
+	nodeType := nx.get(nodeTuple.Args[0])
+	wIdx := slices.IndexFunc(nodeType.Props, func(p TypeProp) bool { return p.Name == "w" })
+	if wIdx < 0 {
+		t.Fatalf("Node props = %+v, want property w", nodeType.Props)
+	}
+	nodeWrap := nx.get(nodeType.Props[wIdx].Type)
+	if len(nodeWrap.Props) != 0 || !slices.Equal(nodeWrap.Incomplete, []string{IncompleteConflict}) {
+		t.Fatalf("node nested Wrap = %+v, want /conflict with no props", nodeWrap)
+	}
+	for _, propName := range []string{"a", "b"} {
+		if !slices.ContainsFunc(nodeForward.Types, func(item TypeFact) bool {
+			return len(item.Props) == 1 && item.Props[0].Name == propName
+		}) {
+			t.Fatalf("node forward missing child object type with property %q", propName)
+		}
+	}
+	var nodeBothFnID string
+	for _, item := range nodeForward.Types {
+		if item.Kind == TypeKindFunction && len(item.SigParams) == 1 && item.SigParams[0] == nodeTuple.ID {
+			nodeBothFnID = item.ID
+			break
+		}
+	}
+	if len(nodeForward.Types) != len(nodeReversed.Types) {
+		t.Fatalf("node tuple order changed type count: forward=%d reversed=%d", len(nodeForward.Types), len(nodeReversed.Types))
+	}
+	for i := range nodeForward.Types {
+		fwd, rev := nodeForward.Types[i], nodeReversed.Types[i]
+		if fwd.ID == nodeTuple.ID || fwd.ID == nodeBothFnID {
+			if !sameStructure(fwd, rev) || !reflect.DeepEqual(fwd.Location, rev.Location) || fwd.Description != rev.Description {
+				t.Fatalf("node tuple order changed structure of %s:\nforward=%+v\nreversed=%+v", fwd.ID, fwd, rev)
+			}
+			continue
+		}
+		if !reflect.DeepEqual(fwd, rev) {
+			t.Fatalf("node tuple order changed nested type %s:\nforward=%+v\nreversed=%+v", fwd.ID, fwd, rev)
+		}
+	}
 }

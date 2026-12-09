@@ -47,17 +47,15 @@ type argumentSlot struct {
 // parameterIndex tracks assigned or rebound parameter declarations and
 // functions with dynamic scope, built during walkFunctions.
 type parameterIndex struct {
-	assigned     map[*ast.Node]bool
-	dynamic      map[*ast.Node]bool
-	dynamicScope map[*ast.Node]bool
-	stack        []*ast.Node
+	assigned map[*ast.Node]bool
+	dynamic  map[*ast.Node]bool
+	stack    []*ast.Node
 }
 
 func newParameterIndex() *parameterIndex {
 	return &parameterIndex{
-		assigned:     make(map[*ast.Node]bool),
-		dynamic:      make(map[*ast.Node]bool),
-		dynamicScope: make(map[*ast.Node]bool),
+		assigned: make(map[*ast.Node]bool),
+		dynamic:  make(map[*ast.Node]bool),
 	}
 }
 
@@ -189,8 +187,11 @@ func (p *parameterIndex) markDynamic() {
 
 func (p *parameterIndex) markDynamicScope() {
 	for _, fn := range p.stack {
-		p.dynamic[fn] = true
-		p.dynamicScope[fn] = true
+		for _, parameter := range fn.Parameters() {
+			if !ast.IsThisParameter(parameter) {
+				p.assigned[parameter] = true
+			}
+		}
 	}
 }
 
@@ -244,28 +245,12 @@ func isInitializedVarBinding(node *ast.Node) bool {
 }
 
 func (e *extractor) emitParameterAssignments() {
-	seen := make(map[ParameterAssignment]struct{})
-	emit := func(declaration *ast.Node) {
+	for declaration := range e.parameters.assigned {
 		if function, position, ok := e.parameterOf(declaration); ok {
-			item := ParameterAssignment{
+			e.parameterAssignments = append(e.parameterAssignments, ParameterAssignment{
 				Function: function.SemanticKey,
 				Position: position,
-			}
-			if _, exists := seen[item]; !exists {
-				seen[item] = struct{}{}
-				e.parameterAssignments = append(e.parameterAssignments, item)
-			}
-		}
-	}
-	for declaration := range e.parameters.assigned {
-		emit(declaration)
-	}
-	for fn := range e.parameters.dynamicScope {
-		for _, parameter := range fn.Parameters() {
-			if ast.IsThisParameter(parameter) {
-				continue
-			}
-			emit(parameter)
+			})
 		}
 	}
 }
