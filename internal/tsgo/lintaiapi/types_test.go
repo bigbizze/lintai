@@ -1345,3 +1345,84 @@ func TestCaseInsensitiveOwnershipMatching(t *testing.T) {
 		t.Errorf("capitalized Node_Modules import: %+v", snap.ImportEdges)
 	}
 }
+
+func TestRecursiveGenericFunctorTerminates(t *testing.T) {
+	snap := buildTestSnapshot(t, map[string]string{
+		"src/functor.ts": `export type Functor<A> = {
+	"fantasy-land/map"<B>(fn: (a: A) => B): Functor<B>;
+};
+export function use(f: Functor<string>): void {}
+`,
+	})
+	x := newTypeIndex(t, snap)
+	functor := x.param("use", 0)
+	if !functor.Named || functor.Name != "Functor" || len(functor.Args) != 1 || x.get(functor.Args[0]).Kind != TypeKindString {
+		t.Fatalf("Functor<string> = %+v", functor)
+	}
+	if len(functor.Props) != 1 || functor.Props[0].Name != "fantasy-land/map" {
+		t.Fatalf("Functor<string> props = %+v", functor.Props)
+	}
+	mapFn := x.get(functor.Props[0].Type)
+	functorB := x.get(mapFn.SigReturns)
+	if !functorB.Named || functorB.Name != "Functor" || len(functorB.Args) != 1 || x.get(functorB.Args[0]).Kind != TypeKindTypeParam {
+		t.Fatalf("Functor<B> = %+v", functorB)
+	}
+	if len(functorB.Props) != 1 || functorB.Props[0].Name != "fantasy-land/map" {
+		t.Fatalf("Functor<B> props = %+v", functorB.Props)
+	}
+	if got := x.get(functorB.Props[0].Type).SigReturns; got != functorB.ID {
+		t.Fatalf("nested Functor<B> ID = %s, want %s", got, functorB.ID)
+	}
+}
+
+func TestSameIDDistinctPointersOrderIndependent(t *testing.T) {
+	const header = `type Wrap<F> = { ctx: ThisParameterType<F> };
+type Outer<F> = { w: Wrap<F> };
+type Inspect<F> = { result: F extends (x: unknown) => x is string ? { left: number } : { right: boolean } };
+`
+	const first = `export function outerA(p: Outer<(this: { a: number }, x: string) => void>): void {}
+export function cbA(p: { cb: (alpha: string) => void }): void {}
+export function inspectA(p: Inspect<(x: unknown) => x is string>): void {}
+`
+	const second = `export function outerB(p: Outer<(this: { b: boolean }, x: string) => void>): void {}
+export function cbB(p: { cb: (beta: string) => void }): void {}
+export function inspectB(p: Inspect<(x: unknown) => boolean>): void {}
+`
+	forward := buildTestSnapshot(t, map[string]string{"src/same_id.ts": header + first + second})
+	reversed := buildTestSnapshot(t, map[string]string{"src/same_id.ts": header + second + first})
+
+	if !reflect.DeepEqual(forward.Types, reversed.Types) {
+		t.Fatalf("declaration order changed type facts:\nforward=%+v\nreversed=%+v", forward.Types, reversed.Types)
+	}
+
+	x := newTypeIndex(t, forward)
+
+	outer := x.param("outerA", 0)
+	if len(outer.Props) != 1 || outer.Props[0].Name != "w" {
+		t.Fatalf("Outer props = %+v", outer.Props)
+	}
+	wrap := x.get(outer.Props[0].Type)
+	if len(wrap.Props) != 0 || !slices.Equal(wrap.Incomplete, []string{IncompleteConflict}) {
+		t.Fatalf("nested Wrap = %+v, want /conflict with no props", wrap)
+	}
+
+	cbHolder := x.param("cbA", 0)
+	if len(cbHolder.Props) != 1 || cbHolder.Props[0].Name != "cb" {
+		t.Fatalf("cbHolder props = %+v", cbHolder.Props)
+	}
+	if got := x.get(cbHolder.Props[0].Type).Display; got != "(alpha: string) => void" {
+		t.Fatalf("merged child display = %q, want %q", got, "(alpha: string) => void")
+	}
+
+	inspect := x.param("inspectA", 0)
+	if len(inspect.Props) != 0 || !slices.Equal(inspect.Incomplete, []string{IncompleteConflict}) {
+		t.Fatalf("Inspect = %+v, want /conflict with no props", inspect)
+	}
+	for _, propName := range []string{"a", "b", "left", "right"} {
+		if !slices.ContainsFunc(forward.Types, func(item TypeFact) bool {
+			return len(item.Props) == 1 && item.Props[0].Name == propName
+		}) {
+			t.Fatalf("missing child object type with property %q", propName)
+		}
+	}
+}

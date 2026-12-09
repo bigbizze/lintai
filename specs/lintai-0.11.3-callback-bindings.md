@@ -38,7 +38,7 @@ Everything else is unchanged:
 
 ## 3. Read first
 
-- `internal/tsgo/lintaiapi/snapshot.go`: function indexing, call and reference extraction, `keepModuleFiles`, `mergeSnapshot` and `sortSnapshot`. For `registerSite` and `sourceNodeID`, see `internal/tsgo/lintaiapi/source_sites.go`.
+- `internal/tsgo/lintaiapi/snapshot.go`: function indexing, call and reference extraction, `mergeSnapshot` and `sortSnapshot`. For `registerSite` and `sourceNodeID`, see `internal/tsgo/lintaiapi/source_sites.go`.
 - `internal/tsgo/lintaiapi/relation_operations.go`: `relationOperations` and the operation groups.
 - `backend/typescript/schema.mg`: `call_unresolved`, `fn_ref`, `fn_value_escape*`, `signature_param` (integer argument style).
 - `backend/typescript/prelude.mg`: `calls`, `references`, `owner_has_unresolved_call`, `owner_reaches_unresolved`, `owner_reaches_ambient_strict`.
@@ -98,33 +98,21 @@ Keep the actual function-like implementation node on the descriptor in `indexFun
 
 After `walkFacts` has finished a file, keep a candidate only if its `FnRef` matches both the reference site ID and target, and both sites have the same attribution (owner or unsupported reason). Drop other candidates. Thus a binding on an owned call also has a reference from that owner.
 
-### 4.5 `fn_encloses`
+### 4.5 Function containment
 
-Emit `fn_encloses(Outer, Inner)` for the immediate enclosing function execution context when both functions are collected. Match `walkFacts` ownership for bodies and parameters: decorators and computed member names execute in the surrounding context, not in the method body. Do not skip an uncollected execution context. Use this same chain for parameter calls, escapes and forwarding.
+Function containment uses `ts.fn_owner` and `ts.fn_attribution_unsupported` (argument-binding-facts section 7). Parameter calls, escapes and forwarding use the same owner chain. There is no separate enclosure relation.
 
-Lexical enclosure does not prove two closures share an invocation: `other.run()` inside `make(f, other)` can invoke a method from an earlier `make`. For captured parameters, emit parameter evidence only if every intervening closure is a fresh inline function literal invoked directly or passed directly as a callback at its creation site. Otherwise retain ordinary unresolved-call or unknown-transfer evidence and omit forwarding bindings. In particular, a returned method capturing `f` stays unbound. This restriction does not change enclosure rows.
+Lexical enclosure does not prove two closures share an invocation: `other.run()` inside `make(f, other)` can invoke a method from an earlier `make`. For captured parameters, emit parameter evidence only if every intervening closure is a fresh inline function literal invoked directly or passed directly as a callback at its creation site. Otherwise retain ordinary unresolved-call or unknown-transfer evidence and omit forwarding bindings. In particular, a returned method capturing `f` stays unbound. This restriction does not change `fn_owner` rows.
 
 ### 4.6 Snapshot, merge and order
 
-Add the new facts to `Snapshot`, sort by all fields and deduplicate full tuples as for `FunctionEscapes` and `FnRefs`. Do not deduplicate argument rows by site alone. In `keepModuleFiles`, retain enclosure rows only for retained functions; parameter rows only for retained functions and matching unresolved-call or unknown-escape evidence; and argument rows only for surviving call edges and their surviving referenced entities. A demoted edge must lose all bindings. Register no new sites, tracking rows or locations.
+Add the new facts to `Snapshot`, sort by all fields and deduplicate full tuples as for `FunctionEscapes` and `FnRefs`. Do not deduplicate argument rows by site alone. Owner planning is the retention boundary. `indexFunctions` indexes only files that have an owner, and the owner collects every indexed function, so every function that a binding row names is a `ts.fn`. No post-merge filter runs. Register no new sites, tracking rows or locations.
 
 ## 5. Schema (`backend/typescript/schema.mg`)
 
 Add after `fn_value_escape_unknown`:
 
 ```
-Decl fn_encloses(Outer, Inner)
-  descr [
-    extensional(),
-    doc("Inner is a collected function whose nearest enclosing function-like node is the collected function Outer."),
-    arg(Outer, "Outer"),
-    arg_role(Outer, "entity"),
-    arg_report_support(Outer, "required"),
-    arg(Inner, "Inner"),
-    arg_role(Inner, "entity"),
-    arg_report_support(Inner, "required")
-  ].
-
 Decl param_call(Site, Fn, Index)
   descr [
     extensional(),
@@ -201,13 +189,19 @@ In `backend/typescript/backend.go`, bump the implementation stamp to `typescript
 
 ## 6. Prelude (`backend/typescript/prelude.mg`)
 
-Add after `module_has_unresolved_call`:
+After `site_attribution_unknown` (see also section 4.3 of `specs/argument-binding-facts.md`):
 
 ```
 Decl fn_within(Inner, Outer).
 fn_within(F, F) :- fn(F, _, _).
-fn_within(I, O) :- fn_encloses(M, I), fn_within(M, O).
+fn_within(Inner, Outer) :- fn_owner(Inner, Mid), fn(Mid, _, _), fn_within(Mid, Outer).
+Decl site_within_fn(Site, Fn).
+site_within_fn(Site, Fn) :- site_owner(Site, Inner), fn_within(Inner, Fn).
+```
 
+Add after `module_has_unresolved_call`:
+
+```
 Decl call_arg_bound(Site, Index).
 call_arg_bound(S, I) :- call_arg_fn(S, I, _).
 call_arg_bound(S, I) :- call_arg_param(S, I, _, _).
@@ -283,20 +277,19 @@ Add the new relations to `relationOperations`:
 
 | Relation | Operations |
 |---|---|
-| `fn_encloses` | `functionOperations` |
 | `param_call` | `callOperations` |
 | `param_escape` | `callOperations` |
 | `call_arg_param` | `callOperations` |
 | `call_arg_none` | `callOperations` |
 | `call_arg_fn` | `callOperations` plus `functionRefs: true` (the post-pass in section 4.4 needs `fn_ref` collection) |
 
-The table lists prerequisites. Add explicit demand flags for the new work, including operation union and full collection. Existing relation requests must not start eligibility scans or allocate binding candidates. Gate both candidate collection and validation on demand for `call_arg_fn`. `fn_encloses` alone must not start `walkFacts`.
+The table lists prerequisites. Add explicit demand flags for the new work, including operation union and full collection. Existing relation requests must not start eligibility scans or allocate binding candidates. Gate both candidate collection and validation on demand for `call_arg_fn`. `fn_owner` alone must not start `walkFacts`.
 
 ## 8. Documentation
 
 ### `docs/api.md`
 
-- Add the six base relations and the prelude predicates of section 6, with the meanings from sections 6.1 and 6.3.
+- Add the five base relations and the prelude predicates of section 6, with the meanings from sections 6.1 and 6.3.
 - In the invocation and prelude sections, add this distinction:
 
   > If `good()` calls `apply(pure)` and `bad()` calls `apply(Date.now)`, the unknown argument affects `bad`, not `good`. A forwarded parameter transfers the obligation to its caller. `apply` itself remains conditional.
@@ -326,7 +319,7 @@ Add `TestCallbackParameterBindings`, with one fixture per case and exact rows as
    - default value, destructured, or rest;
    - the function uses `arguments` or `eval`.
 6. A `this` parameter shifts the index: `function g(this: X, f) { f(); }` gives index 0.
-7. Nested closure `xs.map(x => f(x))`: `param_call(S, F, 0)` with the arrow as site owner, and `fn_encloses(F, arrow)`.
+7. Nested closure `xs.map(x => f(x))`: `param_call(S, F, 0)` with the arrow as site owner, and `fn_owner(arrow, F)`.
 8. Escapes `xs.forEach(f)`, `p.then(f)`, `setTimeout(f)`: `param_escape`.
 9. Not parameter calls: `new f()`, a tagged template `` f`x` ``, `f.call(null)`, `opts.cb()`.
 10. Tagged template calls to a workspace function: no bindings.
@@ -350,12 +343,12 @@ For each case, assert `owner_reaches_unbound_call`, `owner_has_param_obligation`
 9. A function with two parameter calls, one bound and one absent: clean. One bound and one unknown: unbound.
 10. An unknown function value passed to external code (`xs.forEach(letBound)`): unbound by the new predicate, unchanged for `owner_reaches_unresolved`.
 
-Check that every `call_arg_fn(S, I, Ref)` has a matching `fn_ref(Ref, T)` with the same owner or unsupported attribution reason as `S`. Include an unsupported instance field initializer and a cross-file `TsconfigFiles` case with a demoted call edge.
+Check that every `call_arg_fn(S, I, Ref)` has a matching `fn_ref(Ref, T)` with the same owner or unsupported attribution reason as `S`. Include an unsupported instance field initializer and a cross-file `TsconfigFiles` case calling an unowned file.
 
 ### Demand and parity
 
-- `TestRelationOperationsCoversAllBaseRelations` passes with the six new relations.
-- Extend `backend/typescript/demand_oracle_test.go` so `TestRequestedRelationsMatchFullCollection` has at least one row per new relation, with identical single-relation rows and anchors. In `TestDemandSkipsCollectors`, check that old relation requests skip the new work and enclosure alone skips `walkFacts`.
+- `TestRelationOperationsCoversAllBaseRelations` passes with the five new relations.
+- Extend `backend/typescript/demand_oracle_test.go` so `TestRequestedRelationsMatchFullCollection` has at least one row per new relation, with identical single-relation rows and anchors. In `TestDemandSkipsCollectors`, check that old relation requests skip the new work and `fn_owner` alone skips `walkFacts`.
 - `cmd/lintai` golden files: existing relations are byte-identical to the baseline. Regenerate with `LINTAI_UPDATE_GOLDEN=1` and review the diff to confirm it only adds rows of the new relations.
 
 ### Whole-repository gates

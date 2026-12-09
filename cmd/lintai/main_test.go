@@ -466,6 +466,74 @@ func TestFactsCommandPropagatesSourceLinksConfigurationErrors(t *testing.T) {
 	}
 }
 
+func TestFactsCrossConfigCaseMismatchedImport(t *testing.T) {
+	workspace := t.TempDir()
+	files := map[string]string{
+		"a/tsconfig.json": `{"compilerOptions":{"module":"preserve","moduleResolution":"bundler","noEmit":true},"files":["main.ts"]}`,
+		"a/main.ts":       `import { foo } from "./FOO"; export function main() { return foo(); }`,
+		"a/foo.ts":        `export function foo() { return 1; } export const arrow = () => foo();`,
+		"b/tsconfig.json": `{"compilerOptions":{"module":"preserve","moduleResolution":"bundler","noEmit":true},"files":["caller.ts"]}`,
+		"b/caller.ts":     `import { foo, arrow } from "../a/foo"; function take(fn: () => number) { return fn(); } export function caller() { setTimeout(foo, 0); return take(foo) + arrow(); } export { foo, arrow };`,
+	}
+	for rel, content := range files {
+		full := filepath.Join(workspace, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(workspace, "a", "FOO.ts")); err != nil {
+		t.Skip("case-sensitive filesystem")
+	}
+
+	for _, mode := range []string{"tsconfig", "walk"} {
+		t.Run(mode, func(t *testing.T) {
+			var stdout bytes.Buffer
+			err := run(context.Background(), []string{
+				"facts", "--workspace-root", workspace, "--files", mode,
+			}, &stdout)
+			if code := exitCode(err, io.Discard); code != exitClean {
+				t.Fatalf("exit code %d, want %d: %v", code, exitClean, err)
+			}
+			lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+			var hasModulePath, hasOwner, hasFoo, hasArrow, hasSite bool
+			for _, line := range lines {
+				if line == `ts.module_path("ts:module:a/foo.ts","a/foo.ts").` {
+					hasModulePath = true
+				}
+				if line == `ts.module_owner_config("ts:module:a/foo.ts","a/tsconfig.json").` {
+					hasOwner = true
+				}
+				if strings.HasPrefix(line, "ts.fn(") {
+					if strings.Contains(line, `"a/FOO.ts"`) {
+						t.Fatalf("function used non-planned casing: %s", line)
+					}
+					if strings.HasSuffix(line, `,"a/foo.ts","foo").`) {
+						hasFoo = true
+					}
+					if strings.HasSuffix(line, `,"a/foo.ts","arrow").`) {
+						hasArrow = true
+					}
+				}
+				if strings.HasPrefix(line, "ts.site(") {
+					if strings.Contains(line, `"a/FOO.ts"`) {
+						t.Fatalf("site used non-planned casing: %s", line)
+					}
+					if strings.HasSuffix(line, `,"a/foo.ts").`) {
+						hasSite = true
+					}
+				}
+			}
+			if !hasModulePath || !hasOwner || !hasFoo || !hasArrow || !hasSite {
+				t.Fatalf("missing expected facts (modulePath=%v owner=%v foo=%v arrow=%v site=%v):\n%s",
+					hasModulePath, hasOwner, hasFoo, hasArrow, hasSite, stdout.String())
+			}
+		})
+	}
+}
+
 func TestTypeScriptSettingsApplyConfigAndInvocationPrecedence(t *testing.T) {
 	root := t.TempDir()
 	config := `[workspace]

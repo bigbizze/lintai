@@ -394,7 +394,6 @@ For imports resolved into `node_modules` (below the workspace root, or anywhere 
 | `ts.fn_value_escape/2` | `Site:E!, Kind:N` | Supported direct function-valued argument to external/unresolved invocation; only /argument exists. |
 | `ts.fn_value_escape_target/2` | `Site:E!, Target:E!` | Definite collected implementation identified in a transfer observation. |
 | `ts.fn_value_escape_unknown/1` | `Site:E!` | At least one transfer observation could not establish a definite collected implementation. |
-| `ts.fn_encloses/2` | `Outer:E!, Inner:E!` | Inner is a collected function whose nearest enclosing execution context is the collected function Outer. Decorators and computed member names belong to the surrounding context. No row when that context is not collected. |
 | `ts.param_call/3` | `Site:E!, Fn:E!, Index:I` | Unresolved invocation whose callee is eligible parameter Index of Fn. The site keeps its `call_unresolved` row. Index excludes a `this` parameter. |
 | `ts.param_escape/3` | `Site:E!, Fn:E!, Index:I` | Function-valued argument transfer (`fn_value_escape`) whose value is eligible parameter Index of Fn. |
 | `ts.call_arg_fn/3` | `Site:E!, Index:I, Ref:E!` | At `call_edge` Site, runtime argument Index is a definite collected function. Ref is the `fn_ref` site of that argument, with the attribution of Site. |
@@ -547,7 +546,7 @@ These helpers derive from base facts and inherit their reporting support. Except
 | `ts.site_in_fn(Site, Fn)` | `site_owner` whose owner is in `fn`. |
 | `ts.site_at_module(Site, Module)` | `site_owner` whose owner is in `module`. |
 | `ts.site_attribution_unknown(Site)` | Has a `site_attribution_unsupported` reason. |
-| `ts.fn_nested(Inner, Outer)` | Inner is created inside Outer, directly or through other functions; the chain stops at a module owner and at unsupported attribution. |
+| `ts.fn_within(Inner, Outer)` | Inner is Outer or is created inside Outer, directly or through other functions; the chain stops at a module owner and at unsupported attribution. |
 | `ts.site_within_fn(Site, Fn)` | Fn owns Site, or owns a function that owns Site, at any depth. Lexical, not proof of execution. |
 | `ts.fn_awaits(Fn)` | Function owns an ordinary `/await` site. |
 | `ts.fn_suspends(Fn)` | Function owns any supported suspension kind. |
@@ -570,7 +569,6 @@ These helpers derive from base facts and inherit their reporting support. Except
 | `ts.owner_has_unresolved_call(Owner)` | Owner of an actual unresolved invocation, not of a callback event alone. |
 | `ts.owner_reaches_unresolved(Owner)` | Direct unresolved invocation or propagation backward over calls and references. |
 | `ts.module_has_unresolved_call(File)` | File of an unresolved invocation, using `site`, not the broad `location` relation. |
-| `ts.fn_within(Inner, Outer)` | Inner is Outer or is nested in Outer through `fn_encloses`. |
 | `ts.call_arg_bound(Site, Index)` | Argument Index at Site has a `call_arg_fn`, `call_arg_param` or `call_arg_none` row. |
 | `ts.param_call_site(Site)` | Site has a `param_call` row. |
 | `ts.param_escape_site(Site)` | Site has a `param_escape` row. |
