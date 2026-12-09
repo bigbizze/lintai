@@ -741,33 +741,6 @@ func TestCompilerMembershipInventoryDemand(t *testing.T) {
 	}
 }
 
-func moduleKeys(snapshot *Snapshot) []string {
-	keys := make([]string, 0, len(snapshot.Modules))
-	for _, item := range snapshot.Modules {
-		keys = append(keys, item.SemanticKey)
-	}
-	slices.Sort(keys)
-	return keys
-}
-
-func importKeys(snapshot *Snapshot) []string {
-	keys := make([]string, 0, len(snapshot.ImportEdges))
-	for _, item := range snapshot.ImportEdges {
-		keys = append(keys, item.SemanticKey)
-	}
-	slices.Sort(keys)
-	return keys
-}
-
-func typeRefKeys(snapshot *Snapshot) []string {
-	keys := make([]string, 0, len(snapshot.TypeRefs))
-	for _, item := range snapshot.TypeRefs {
-		keys = append(keys, item.SemanticKey)
-	}
-	slices.Sort(keys)
-	return keys
-}
-
 func typeDisplay(snapshot *Snapshot, id string) string {
 	for _, item := range snapshot.Types {
 		if item.ID == id {

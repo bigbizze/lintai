@@ -133,11 +133,7 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 	for _, edge := range snapshot.ImportEdges {
 		id := str(edge.SemanticKey)
 		b.output.Add(b.relations["import_edge"], id, str(edge.FromPath), str(edge.ToPath), str(edge.Specifier))
-		form, err := name(edge.Form)
-		if err != nil {
-			return err
-		}
-		b.output.Add(b.relations["import_form"], id, form)
+		b.output.Add(b.relations["import_form"], id, facts.Name(edge.Form))
 		if edge.Internal {
 			b.output.Add(b.relations["import_internal"], id)
 		}
@@ -151,11 +147,7 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 			b.output.Add(b.relations["import_ambient"], id, str(edge.AmbientModule))
 		}
 		for _, origin := range edge.AmbientOrigins {
-			kind, err := name(origin.OriginKind)
-			if err != nil {
-				return err
-			}
-			b.output.Add(b.relations["import_ambient_origin"], id, kind, str(origin.Origin))
+			b.output.Add(b.relations["import_ambient_origin"], id, facts.Name(origin.OriginKind), str(origin.Origin))
 		}
 		if edge.IsTypeOnly {
 			b.output.Add(b.relations["import_type_only"], id)
@@ -164,11 +156,7 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 			b.output.Add(b.relations["import_retained"], id)
 		}
 		for _, symbol := range edge.ImportedSymbols {
-			kind, err := name(symbol.Kind)
-			if err != nil {
-				return err
-			}
-			b.output.Add(b.relations["import_symbol"], id, str(symbol.Name), kind)
+			b.output.Add(b.relations["import_symbol"], id, str(symbol.Name), facts.Name(symbol.Kind))
 			if symbol.IsTypeOnly {
 				b.output.Add(b.relations["import_symbol_type_only"], id, str(symbol.Name))
 			}
@@ -204,21 +192,13 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 		b.output.Add(b.relations["call_arg"], str(item.Call), facts.Number(int64(item.Position)), str(item.Site))
 	}
 	for _, item := range snapshot.CallArgumentsIncomplete {
-		reason, err := name(item.Reason)
-		if err != nil {
-			return err
-		}
-		b.output.Add(b.relations["call_args_incomplete"], str(item.Call), reason)
+		b.output.Add(b.relations["call_args_incomplete"], str(item.Call), facts.Name(item.Reason))
 	}
 	for _, item := range snapshot.ParameterReferences {
 		b.output.Add(b.relations["param_ref"], str(item.Site), str(item.Function), facts.Number(int64(item.Position)))
 	}
 	for _, item := range snapshot.ParameterReferencesUnsupported {
-		reason, err := name(item.Reason)
-		if err != nil {
-			return err
-		}
-		b.output.Add(b.relations["param_ref_unsupported"], str(item.Site), reason)
+		b.output.Add(b.relations["param_ref_unsupported"], str(item.Site), facts.Name(item.Reason))
 	}
 	for _, item := range snapshot.ParameterAssignments {
 		b.output.Add(b.relations["param_assigned"], str(item.Function), facts.Number(int64(item.Position)))
@@ -245,11 +225,7 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 		b.output.Add(b.relations["declaration_member"], str(item.Declaration), str(item.OwnerDeclaration), str(item.Name))
 	}
 	for _, item := range snapshot.CallDeclarationIncomplete {
-		reason, err := name(item.Reason)
-		if err != nil {
-			return err
-		}
-		b.output.Add(b.relations["call_declaration_incomplete"], str(item.Site), reason)
+		b.output.Add(b.relations["call_declaration_incomplete"], str(item.Site), facts.Name(item.Reason))
 	}
 	for _, item := range snapshot.ImportsOpaque {
 		b.output.Add(b.relations["import_opaque"], str(item.SemanticKey))
@@ -264,18 +240,10 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 		b.output.Add(b.relations["module_parse_error"], str(parseError.SemanticKey), str(parseError.Message))
 	}
 	for _, adjustment := range adjustments {
-		action, err := name(adjustment.Action)
-		if err != nil {
-			return err
-		}
-		b.output.Add(b.relations["config_adjusted"], str(adjustment.Config), str(adjustment.Option), action)
+		b.output.Add(b.relations["config_adjusted"], str(adjustment.Config), str(adjustment.Option), facts.Name(adjustment.Action))
 	}
 	for _, adjustment := range snapshot.SourceConfigAdjustments {
-		action, err := name(adjustment.Action)
-		if err != nil {
-			return err
-		}
-		b.output.Add(b.relations["source_config_adjusted"], str(adjustment.Config), str(adjustment.Option), action)
+		b.output.Add(b.relations["source_config_adjusted"], str(adjustment.Config), str(adjustment.Option), facts.Name(adjustment.Action))
 	}
 	for _, ref := range snapshot.TypeRefs {
 		id := str(ref.SemanticKey)
@@ -286,11 +254,7 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 	}
 	for _, item := range snapshot.TypeAssertions {
 		id := str(item.Site)
-		form, err := name(item.Form)
-		if err != nil {
-			return err
-		}
-		b.output.Add(b.relations["type_assertion"], id, form)
+		b.output.Add(b.relations["type_assertion"], id, facts.Name(item.Form))
 		if item.Const {
 			b.output.Add(b.relations["type_assertion_const"], id)
 		}
@@ -311,11 +275,7 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 	}
 	for _, item := range snapshot.Declarations {
 		id := str(item.ID)
-		kind, err := name(item.Kind)
-		if err != nil {
-			return err
-		}
-		b.output.Add(b.relations["declaration"], id, str(item.Name), kind)
+		b.output.Add(b.relations["declaration"], id, str(item.Name), facts.Name(item.Kind))
 		if item.OriginKind != "" {
 			b.output.Add(b.relations["declaration_origin"], id, facts.Name(item.OriginKind), str(item.Origin))
 		}
@@ -323,11 +283,7 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 			b.output.Add(b.relations["declaration_type_subject"], id, facts.Name(space))
 		}
 		for _, value := range item.Types {
-			space, err := name(value.Space)
-			if err != nil {
-				return err
-			}
-			b.output.Add(b.relations["declaration_type"], id, space, str(value.Type))
+			b.output.Add(b.relations["declaration_type"], id, facts.Name(value.Space), str(value.Type))
 		}
 		if item.Function != "" {
 			b.output.Add(b.relations["declaration_fn"], id, str(item.Function))
@@ -342,21 +298,13 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 			b.output.Add(b.relations["declaration_type_incomplete"], id, facts.Name(value.Space), facts.Name(value.Reason))
 		}
 		for _, reason := range item.Incomplete {
-			value, err := name(reason)
-			if err != nil {
-				return err
-			}
-			b.output.Add(b.relations["declaration_metadata_incomplete"], id, value)
+			b.output.Add(b.relations["declaration_metadata_incomplete"], id, facts.Name(reason))
 		}
 		b.location(item.ID, item.Location)
 	}
 	for _, item := range snapshot.Exports {
 		id := str(item.ID)
-		space, err := name(item.Space)
-		if err != nil {
-			return err
-		}
-		b.output.Add(b.relations["module_export"], id, str("module:"+item.File), str(item.Name), space)
+		b.output.Add(b.relations["module_export"], id, str("module:"+item.File), str(item.Name), facts.Name(item.Space))
 		for _, target := range item.Targets {
 			b.output.Add(b.relations["export_target"], id, str(target))
 		}
@@ -364,18 +312,10 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 			b.output.Add(b.relations["export_via"], id, str(site))
 		}
 		for _, value := range item.Reexports {
-			reexportSpace, err := name(value.Space)
-			if err != nil {
-				return err
-			}
-			b.output.Add(b.relations["export_reexport"], id, str(value.Site), str(value.Module), str(value.SourceName), reexportSpace)
+			b.output.Add(b.relations["export_reexport"], id, str(value.Site), str(value.Module), str(value.SourceName), facts.Name(value.Space))
 		}
 		for _, reason := range item.Incomplete {
-			value, err := name(reason)
-			if err != nil {
-				return err
-			}
-			b.output.Add(b.relations["export_incomplete"], id, value)
+			b.output.Add(b.relations["export_incomplete"], id, facts.Name(reason))
 		}
 		location := item.Location
 		if location == (lintaiapi.SourceLocation{}) {
@@ -389,49 +329,21 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 		b.location(item.ID, location)
 	}
 	for _, item := range snapshot.ModuleExportsIncomplete {
-		reason, err := name(item.Reason)
-		if err != nil {
-			return err
-		}
-		b.output.Add(b.relations["module_exports_incomplete"], str("module:"+item.File), reason)
+		b.output.Add(b.relations["module_exports_incomplete"], str("module:"+item.File), facts.Name(item.Reason))
 	}
 	for _, item := range snapshot.DeclarationSourceCandidates {
-		method, err := name(item.Method)
-		if err != nil {
-			return err
-		}
-		b.output.Add(b.relations["declaration_source_candidate"], str(item.CheckedDecl), str(item.SourceDecl), method)
+		b.output.Add(b.relations["declaration_source_candidate"], str(item.CheckedDecl), str(item.SourceDecl), facts.Name(item.Method))
 	}
 	for _, item := range snapshot.DeclarationSources {
-		method, err := name(item.Method)
-		if err != nil {
-			return err
-		}
-		b.output.Add(b.relations["declaration_source"], str(item.CheckedDecl), str(item.SourceDecl), method)
+		b.output.Add(b.relations["declaration_source"], str(item.CheckedDecl), str(item.SourceDecl), facts.Name(item.Method))
 	}
 	for _, item := range snapshot.DeclarationSourceOutcomes {
-		outcome, err := name(item.Outcome)
-		if err != nil {
-			return err
-		}
-		b.output.Add(b.relations["declaration_source_outcome"], str(item.CheckedDecl), outcome)
+		b.output.Add(b.relations["declaration_source_outcome"], str(item.CheckedDecl), facts.Name(item.Outcome))
 	}
 	for _, item := range snapshot.SourceEndpoints {
-		kind, err := name(item.Kind)
-		if err != nil {
-			return err
-		}
-		originKind, err := name(item.OriginKind)
-		if err != nil {
-			return err
-		}
-		b.output.Add(b.relations["source_endpoint"], str(item.ID), str(item.Name), kind, originKind, str(item.Origin))
+		b.output.Add(b.relations["source_endpoint"], str(item.ID), str(item.Name), facts.Name(item.Kind), facts.Name(item.OriginKind), str(item.Origin))
 		for _, reason := range item.Incomplete {
-			value, err := name(reason)
-			if err != nil {
-				return err
-			}
-			b.output.Add(b.relations["source_endpoint_incomplete"], str(item.ID), value)
+			b.output.Add(b.relations["source_endpoint_incomplete"], str(item.ID), facts.Name(reason))
 		}
 	}
 	for _, item := range snapshot.SourceEntries {
@@ -446,22 +358,14 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 			b.output.Add(b.relations["source_entry_unapplied"], id)
 		}
 		for _, reason := range item.Incomplete {
-			value, err := name(reason)
-			if err != nil {
-				return err
-			}
-			b.output.Add(b.relations["source_entry_incomplete"], id, value)
+			b.output.Add(b.relations["source_entry_incomplete"], id, facts.Name(reason))
 		}
 	}
 	for _, item := range snapshot.SourceBindings {
 		id := str(item.ID)
-		space, err := name(item.Space)
-		if err != nil {
-			return err
-		}
-		b.output.Add(b.relations["source_binding_attempt"], id, str(item.Entry), str(item.CheckedFile), str(item.Name), space)
+		b.output.Add(b.relations["source_binding_attempt"], id, str(item.Entry), str(item.CheckedFile), str(item.Name), facts.Name(item.Space))
 		if item.SourceFile != "" {
-			b.output.Add(b.relations["source_binding"], id, str(item.SourceFile), str(item.Name), space, facts.Name("source_entry"))
+			b.output.Add(b.relations["source_binding"], id, str(item.SourceFile), str(item.Name), facts.Name(item.Space), facts.Name("source_entry"))
 		}
 		for _, declaration := range item.CheckedDeclarations {
 			b.output.Add(b.relations["source_binding_checked_decl"], id, str(declaration))
@@ -470,11 +374,7 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 			b.output.Add(b.relations["source_binding_source_decl"], id, str(declaration))
 		}
 		for _, reason := range item.Incomplete {
-			value, err := name(reason)
-			if err != nil {
-				return err
-			}
-			b.output.Add(b.relations["source_binding_incomplete"], id, value)
+			b.output.Add(b.relations["source_binding_incomplete"], id, facts.Name(reason))
 		}
 	}
 	for _, item := range snapshot.ExportSites {
@@ -484,10 +384,7 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 		b.output.Add(b.relations["meta_access"], str(access.SemanticKey), str(access.AccessPath))
 	}
 	for _, source := range sources {
-		sourceName, err := name(source.ID)
-		if err != nil {
-			return err
-		}
+		sourceName := facts.Name(source.ID)
 		capabilities := make([]string, 0, len(source.Matchers))
 		for _, matcher := range source.Matchers {
 			if !slices.Contains(capabilities, matcher.Capability) {
@@ -495,24 +392,12 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 			}
 		}
 		for _, capability := range capabilities {
-			capabilityName, err := name(capability)
-			if err != nil {
-				return err
-			}
-			b.output.Add(b.relations["ambient_source"], sourceName, capabilityName)
+			b.output.Add(b.relations["ambient_source"], sourceName, facts.Name(capability))
 		}
 	}
 	for _, use := range snapshot.AmbientUses {
 		id := str(use.SemanticKey)
-		sourceName, err := name(use.Source)
-		if err != nil {
-			return err
-		}
-		capabilityName, err := name(use.Capability)
-		if err != nil {
-			return err
-		}
-		b.output.Add(b.relations["ambient_use"], id, sourceName, capabilityName)
+		b.output.Add(b.relations["ambient_use"], id, facts.Name(use.Source), facts.Name(use.Capability))
 		if use.HasKey {
 			b.output.Add(b.relations["ambient_key"], id, str(use.Key))
 		}
@@ -550,11 +435,7 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 
 func (b *projection) typeFacts(item lintaiapi.TypeFact) error {
 	id := str(item.ID)
-	kind, err := name(item.Kind)
-	if err != nil {
-		return err
-	}
-	b.output.Add(b.relations["type_kind"], id, kind)
+	b.output.Add(b.relations["type_kind"], id, facts.Name(item.Kind))
 	if item.Named {
 		b.output.Add(b.relations["type_named"], id, str(item.Origin), str(item.Name))
 		if item.OriginKind != "" {
@@ -602,11 +483,7 @@ func (b *projection) typeFacts(item lintaiapi.TypeFact) error {
 		b.output.Add(b.relations["type_sig_returns"], id, str(item.SigReturns))
 	}
 	for _, reason := range item.Incomplete {
-		value, err := name(reason)
-		if err != nil {
-			return err
-		}
-		b.output.Add(b.relations["type_incomplete"], id, value)
+		b.output.Add(b.relations["type_incomplete"], id, facts.Name(reason))
 	}
 	b.output.Add(b.relations["type_display"], id, str(item.Display))
 	if item.Location != nil {
@@ -683,11 +560,4 @@ func (b *projection) location(entity string, location lintaiapi.SourceLocation) 
 
 func str(value string) facts.Value {
 	return facts.String(value)
-}
-
-func name(value string) (facts.Value, error) {
-	if value == "" {
-		return facts.Value{}, fmt.Errorf("invalid empty name constant")
-	}
-	return facts.Name(value), nil
 }
