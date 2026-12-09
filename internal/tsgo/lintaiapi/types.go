@@ -190,7 +190,7 @@ func (e *extractor) emitFunctionType(root *checker.Type, origin observationOrigi
 			e.typeFacts[id] = e.newTypeFact(t, id, display)
 		} else {
 			// Another checker type has this ID. Its facts must agree.
-			*existing = mergeTypeFact(*existing, *e.newTypeFact(t, id, display))
+			*existing = mergeTypeObservation(*existing, *e.newTypeFact(t, id, display), e.typeConflictChildren)
 		}
 		if e.isTruncated(t) {
 			return
@@ -1091,7 +1091,9 @@ func (e *extractor) sortedTypeFacts() []TypeFact {
 }
 
 // keepReachableTypes removes type facts unreachable from retained function
-// signatures, declaration types and type assertions.
+// signatures, declaration types and type assertions. A conflicted type has
+// no structure, so its children come from typeConflictChildren: a type that
+// an observation of a conflicted type reached is kept.
 func keepReachableTypes(snap *Snapshot) {
 	index := make(map[string]*TypeFact, len(snap.Types))
 	for i := range snap.Types {
@@ -1112,6 +1114,9 @@ func keepReachableTypes(snap *Snapshot) {
 			return
 		}
 		for _, child := range fact.children() {
+			visit(child)
+		}
+		for _, child := range snap.typeConflictChildren[id] {
 			visit(child)
 		}
 	}
@@ -1150,21 +1155,32 @@ func (f *TypeFact) children() []string {
 }
 
 // mergeTypes merges the type facts of a config group into a snapshot. Two
-// facts with one ID are merged with mergeTypeFact.
-func mergeTypes(existing []TypeFact, incoming []TypeFact) []TypeFact {
+// facts with one ID are merged with mergeTypeObservation.
+func mergeTypes(existing []TypeFact, incoming []TypeFact, conflictChildren map[string][]string) []TypeFact {
 	index := make(map[string]int, len(existing))
 	for i, item := range existing {
 		index[item.ID] = i
 	}
 	for _, item := range incoming {
 		if i, ok := index[item.ID]; ok {
-			existing[i] = mergeTypeFact(existing[i], item)
+			existing[i] = mergeTypeObservation(existing[i], item, conflictChildren)
 			continue
 		}
 		index[item.ID] = len(existing)
 		existing = append(existing, item)
 	}
 	return existing
+}
+
+// mergeTypeObservation merges two facts with mergeTypeFact. If the result
+// is a conflict, it adds the children of both facts to conflictChildren
+// under the type ID, because the conflict drops them from the fact.
+func mergeTypeObservation(left TypeFact, right TypeFact, conflictChildren map[string][]string) TypeFact {
+	merged := mergeTypeFact(left, right)
+	if slices.Contains(merged.Incomplete, IncompleteConflict) {
+		conflictChildren[merged.ID] = slices.Concat(conflictChildren[merged.ID], left.children(), right.children())
+	}
+	return merged
 }
 
 // mergeTypeFact merges two facts with one ID: from two config groups, or

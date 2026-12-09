@@ -1082,6 +1082,46 @@ func TestTypeFactsNamedMembersConflict(t *testing.T) {
 	}
 }
 
+// A conflicted type has no structure, but a type that only one of its
+// observations reaches is still kept with its own facts.
+func TestTypeFactsKeepChildrenOfConflictedTypes(t *testing.T) {
+	build := func(first, second string) *Snapshot {
+		files := map[string]string{
+			"shared/model.ts": "export interface Base { id: string }\nexport interface Model extends Base {}\n",
+			"tsconfig.json":   `{"files": [], "references": [{"path": "./` + first + `"}, {"path": "./` + second + `"}]}`,
+		}
+		for group, prop := range map[string]string{first: "onlyA", second: "onlyB"} {
+			files[group+"/tsconfig.json"] = `{"compilerOptions": {"strict": true}, "include": ["**/*.ts", "../shared/**/*.ts"]}`
+			files[group+"/augment.ts"] = "declare module \"../shared/model\" { interface Base { " + prop + ": { " + prop + "Value: number } } }\nexport {};\n"
+			files[group+"/use.ts"] = "import type { Model } from \"../shared/model\";\nexport function use_" + group + "(x: Model): void {}\n"
+		}
+		root := t.TempDir()
+		snap, err := BuildSnapshot(context.Background(), BuildSnapshotRequest{WorkspaceRoot: root, Files: writeWorkspace(t, root, files), TsconfigFiles: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return snap
+	}
+	snap := build("a", "b")
+	x := newTypeIndex(t, snap)
+	model := x.param("use_a", 0)
+	if model.Name != "Model" || len(model.Props) != 0 || !slices.Equal(model.Incomplete, []string{IncompleteConflict}) {
+		t.Fatalf("Model %+v", model)
+	}
+	for _, name := range []string{"onlyAValue", "onlyBValue"} {
+		index := slices.IndexFunc(snap.Types, func(item TypeFact) bool {
+			return len(item.Props) == 1 && item.Props[0].Name == name
+		})
+		if index < 0 {
+			t.Fatalf("no type with the property %s below the conflicted Model", name)
+		}
+		x.get(snap.Types[index].Props[0].Type)
+	}
+	if reversed := build("b", "a"); !reflect.DeepEqual(snap.Types, reversed.Types) {
+		t.Fatalf("the group order changed the type facts:\n%+v\n%+v", snap.Types, reversed.Types)
+	}
+}
+
 // Optional and rest tuple elements and signature parameters were in the
 // key only in 0.6.0, with no relation that a rule could read.
 func TestTypeFactsMarks(t *testing.T) {
