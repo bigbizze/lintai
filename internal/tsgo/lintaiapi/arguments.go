@@ -185,7 +185,7 @@ func (e *extractor) classifyDeclarationInitializer(fact *DeclarationFact, node *
 		return
 	}
 	file := ast.GetSourceFileOfNode(node)
-	if file == nil || !e.operations.moduleFiles[normalizeSlash(file.FileName().AsString())] {
+	if _, ok := e.plan.ownedPath(file); !ok {
 		return
 	}
 	if e.operations.visits != nil {

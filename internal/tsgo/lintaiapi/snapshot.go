@@ -499,7 +499,6 @@ type extractor struct {
 	program                     *compiler.Program
 	resolver                    module.Resolver
 	checker                     *checker.Checker
-	primaryFiles                map[string]struct{}
 	filesByPath                 map[string]*ast.SourceFile
 	functionNodes               map[*ast.Node]*functionDescriptor
 	functionKeys                map[string]*functionDescriptor
@@ -600,7 +599,6 @@ type semanticOperations struct {
 	assertionTypes   bool
 	trackingCache    map[string]TrackingSupport
 	trackingPrevious map[string]TrackingSupport
-	moduleFiles      map[string]bool
 	plan             *ordinaryPlan
 	owner            *ordinaryProgram
 	visits           *semanticOperationVisits
@@ -825,15 +823,9 @@ func buildSnapshotAttempt(ctx context.Context, req BuildSnapshotRequest, extract
 	operations.trackingCache = req.trackingCache
 	operations.trackingPrevious = req.trackingPrevious
 	merged.trackingCache = req.trackingCache
-	operations.moduleFiles = make(map[string]bool)
-	for _, file := range plan.files {
-		if file.owner != nil {
-			operations.moduleFiles[file.path] = true
-		}
-	}
 	for _, owner := range plan.programs {
 		operations.plan, operations.owner = plan, owner
-		partial, _, err := buildSnapshotForGroup(ctx, host, workspaceRoot, files, owner.group, owner.prepared, req.AmbientMatchers, sourceEntries, configs, auxiliary, entryResolutions, timing, operations)
+		partial, err := buildSnapshotForGroup(ctx, host, workspaceRoot, files, owner.group, owner.prepared, req.AmbientMatchers, sourceEntries, configs, auxiliary, entryResolutions, timing, operations)
 		if err != nil {
 			return nil, err
 		}
@@ -1007,7 +999,7 @@ func prepareGroupProgram(host compiler.CompilerHost, workspaceRoot string, group
 	return groupProgram{program: program, resolver: resolver}, nil
 }
 
-func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, workspaceRoot string, requestedFiles []string, group configGroup, prepared groupProgram, ambientMatchers []AmbientMatcher, sourceEntries []configuredSourceEntry, configs *configCache, auxiliary *auxiliarySourcePrograms, resolutions *sourceEntryResolutions, timing *extractTiming, demand ...semanticOperations) (*validatedContribution, []string, error) {
+func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, workspaceRoot string, requestedFiles []string, group configGroup, prepared groupProgram, ambientMatchers []AmbientMatcher, sourceEntries []configuredSourceEntry, configs *configCache, auxiliary *auxiliarySourcePrograms, resolutions *sourceEntryResolutions, timing *extractTiming, demand ...semanticOperations) (*validatedContribution, error) {
 	program, resolver := prepared.program, prepared.resolver
 	checkerStarted := time.Now()
 	typeChecker, done := program.GetTypeChecker(ctx)
@@ -1022,7 +1014,6 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 		program:        program,
 		resolver:       resolver,
 		checker:        typeChecker,
-		primaryFiles:   make(map[string]struct{}, len(group.PrimaryFiles)),
 		filesByPath:    make(map[string]*ast.SourceFile, len(requestedFiles)),
 		functionNodes:  make(map[*ast.Node]*functionDescriptor),
 		functionKeys:   make(map[string]*functionDescriptor),
@@ -1054,18 +1045,13 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 			ex.filesByPath[file] = sourceFile
 		}
 	}
-	for _, file := range group.PrimaryFiles {
-		ex.primaryFiles[file] = struct{}{}
-	}
 
 	modules := make([]Module, 0, len(group.PrimaryFiles))
 	directives := make([]ModuleDirective, 0)
 	parseErrors := make([]ParseError, 0)
-	missingPrimary := make([]string, 0)
 	for _, file := range group.PrimaryFiles {
 		sourceFile := ex.filesByPath[file]
 		if sourceFile == nil {
-			missingPrimary = append(missingPrimary, file)
 			continue
 		}
 		var canceled error
@@ -1090,7 +1076,7 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 			}
 		})
 		if canceled != nil {
-			return nil, nil, canceled
+			return nil, canceled
 		}
 	}
 
@@ -1100,7 +1086,7 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 			if sourceFile == nil {
 				continue
 			}
-			if ex.operations.moduleFiles[file] {
+			if ex.plan != nil && ex.plan.owners[file] != nil {
 				ex.operations.extraction.withFile(file, func() {
 					ex.indexFunctions(sourceFile.AsNode())
 				})
@@ -1149,11 +1135,11 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 		}
 	}
 	if ex.originError != nil {
-		return nil, nil, ex.originError
+		return nil, ex.originError
 	}
 	if len(sourceEntries) > 0 && ex.operations.sourceRecovery {
 		if err := ex.applyConfiguredSourceEntries(sourceEntries, auxiliary, resolutions); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 	}
 	if ex.operations.sourceRecovery {
@@ -1211,7 +1197,7 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 		SourceTracking:              ex.sourceTracking,
 	}
 	sortSnapshot(partial)
-	return &validatedContribution{Snapshot: partial}, missingPrimary, nil
+	return &validatedContribution{Snapshot: partial}, nil
 }
 
 // parsedConfig is a parsed tsconfig file, the set of its root files and the
@@ -1676,9 +1662,9 @@ func (e *extractor) indexFunctions(node *ast.Node) {
 	}
 	if ast.IsFunctionLike(node) && node.Body() != nil {
 		file := ast.GetSourceFileOfNode(node)
-		if file != nil && e.operations.moduleFiles[normalizeSlash(file.FileName().AsString())] {
+		if file != nil {
 			meta, _, _, _, displayName := functionSyntax(node, file)
-			descriptor := &functionDescriptor{SemanticKey: e.sourceNodeID("fn", "function-v1", node), Name: displayName, FilePath: e.relativePath(file.FileName().AsString()), node: node}
+			descriptor := &functionDescriptor{SemanticKey: e.sourceNodeID("fn", "function-v1", node), Name: displayName, FilePath: e.sourceFilePath(file).relative, node: node}
 			for _, lookupNode := range meta.lookupNodes {
 				if lookupNode == nil {
 					continue
@@ -1841,7 +1827,7 @@ func (e *extractor) collectSuspension(node *ast.Node, kind string, owner *functi
 	if file == nil {
 		return
 	}
-	path := e.relativePath(normalizeSlash(file.FileName().AsString()))
+	path := e.sourceFilePath(file).relative
 	source := e.callSourceFor(node, owner)
 	key := e.registerSite(node, source)
 	site := SuspensionSite{EntityID: key, SemanticKey: key, FilePath: path, Kind: kind, AtModule: source.module, UnsupportedReason: source.reason, Range: e.nodeLocation(file, node)}
@@ -1933,9 +1919,6 @@ func (e *extractor) collectFunction(node *ast.Node, currentFunction *functionSta
 	if file == nil {
 		return nil
 	}
-	if _, ok := e.primaryFiles[normalizeSlash(file.FileName().AsString())]; !ok {
-		return nil
-	}
 	stored := e.functionNodes[node]
 	if stored == nil {
 		return nil
@@ -1985,15 +1968,11 @@ func (e *extractor) collectImport(node *ast.Node, moduleSpecifier *ast.Node, for
 	if file == nil {
 		return
 	}
-	fileName := normalizeSlash(file.FileName().AsString())
-	if _, ok := e.primaryFiles[fileName]; !ok {
-		return
-	}
 	if moduleSpecifier == nil || !ast.IsStringLiteralLike(moduleSpecifier) {
 		return
 	}
 	specifier := moduleSpecifier.Text()
-	fromPath := e.relativePath(fileName)
+	fromPath := e.sourceFilePath(file).relative
 	toPath := specifier
 	internal := false
 	unresolved := false
@@ -2167,7 +2146,7 @@ func packageNameForResolvedImport(resolved *module.ResolvedModule, specifier str
 func (e *extractor) callSourceFor(node *ast.Node, currentFunction *functionState) callSource {
 	if currentFunction != nil {
 		if currentFunction.record == nil {
-			path := e.relativePath(normalizeSlash(ast.GetSourceFileOfNode(node).FileName().AsString()))
+			path := e.sourceFilePath(ast.GetSourceFileOfNode(node)).relative
 			reason := currentFunction.reason
 			if reason == "" {
 				reason = "unsupported_context"
@@ -2177,7 +2156,7 @@ func (e *extractor) callSourceFor(node *ast.Node, currentFunction *functionState
 		record := currentFunction.record
 		return callSource{key: record.SemanticKey, name: record.Name, path: record.FilePath, owner: currentFunction}
 	}
-	relative := e.relativePath(normalizeSlash(ast.GetSourceFileOfNode(node).FileName().AsString()))
+	relative := e.sourceFilePath(ast.GetSourceFileOfNode(node)).relative
 	return callSource{key: relative, name: relative, path: relative, module: true}
 }
 
@@ -2198,11 +2177,7 @@ func (e *extractor) collectOpaqueImport(node *ast.Node, owner *functionState, or
 	if file == nil {
 		return
 	}
-	fileName := normalizeSlash(file.FileName().AsString())
-	if _, ok := e.primaryFiles[fileName]; !ok {
-		return
-	}
-	fromPath := e.relativePath(fileName)
+	fromPath := e.sourceFilePath(file).relative
 	semanticKey := e.registerSite(node, e.callSourceFor(node, owner))
 	e.opaque = append(e.opaque, ImportOpaque{
 		EntityID:    semanticKey,
@@ -2230,9 +2205,6 @@ func (e *extractor) collectCall(source callSource, node *ast.Node, origin observ
 func (e *extractor) recordRuntimeCall(source callSource, node *ast.Node) string {
 	file := ast.GetSourceFileOfNode(node)
 	if file == nil {
-		return ""
-	}
-	if _, ok := e.primaryFiles[normalizeSlash(file.FileName().AsString())]; !ok {
 		return ""
 	}
 	semanticKey := e.registerSite(node, source)
@@ -2902,10 +2874,6 @@ func (e *extractor) collectTypeRef(nameNode *ast.Node, rangeNode *ast.Node, owne
 	if file == nil {
 		return
 	}
-	fileName := normalizeSlash(file.FileName().AsString())
-	if _, ok := e.primaryFiles[fileName]; !ok {
-		return
-	}
 	name := qualifiedName(nameNode)
 	if name == "" {
 		return
@@ -3225,6 +3193,9 @@ func (e *extractor) sourceFilePath(file *ast.SourceFile) sourceFilePath {
 	path, ok := e.sourceFilePaths[file]
 	if !ok {
 		name := file.FileName().AsString()
+		if planned, ok := e.plan.ownedPath(file); ok {
+			name = planned
+		}
 		path = sourceFilePath{relative: e.relativePath(name), quotedIdentity: jsonQuote(e.canonicalFileIdentity(name))}
 		if e.sourceFilePaths == nil {
 			e.sourceFilePaths = make(map[*ast.SourceFile]sourceFilePath)

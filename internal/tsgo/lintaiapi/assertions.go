@@ -53,9 +53,6 @@ func (e *extractor) collectTypeAssertion(node *ast.Node, owner *functionState, o
 	if file == nil {
 		return
 	}
-	if _, ok := e.primaryFiles[normalizeSlash(file.FileName().AsString())]; !ok {
-		return
-	}
 	key := e.registerSite(node, e.callSourceFor(node, owner))
 	if key == "" {
 		return

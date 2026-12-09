@@ -171,11 +171,9 @@ func (e *extractor) emitFunctionType(root *checker.Type, origin observationOrigi
 	if !e.operations.typeStructure {
 		return e.typeID(root)
 	}
+	activeIDs := make(map[string]struct{})
 	var visit func(t *checker.Type)
 	visit = func(t *checker.Type) {
-		if !e.validateOrigin(origin, "type contribution", nil) {
-			return
-		}
 		// A checker type is one observation, even when several roots reach it.
 		// Mark it before descending so recursive types terminate as well.
 		if _, ok := e.typeFactSeen[t]; ok {
@@ -195,9 +193,16 @@ func (e *extractor) emitFunctionType(root *checker.Type, origin observationOrigi
 		if e.isTruncated(t) {
 			return
 		}
+		// Break instantiation cycles whose steps mint fresh checker types with the
+		// same ID, while still descending for non-ancestor same-ID types.
+		if _, ok := activeIDs[id]; ok {
+			return
+		}
+		activeIDs[id] = struct{}{}
 		for _, child := range e.typeShapeOf(t).children() {
 			visit(child)
 		}
+		delete(activeIDs, id)
 	}
 	visit(root)
 	return e.typeID(root)

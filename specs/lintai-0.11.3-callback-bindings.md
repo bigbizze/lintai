@@ -343,7 +343,7 @@ For each case, assert `owner_reaches_unbound_call`, `owner_has_param_obligation`
 9. A function with two parameter calls, one bound and one absent: clean. One bound and one unknown: unbound.
 10. An unknown function value passed to external code (`xs.forEach(letBound)`): unbound by the new predicate, unchanged for `owner_reaches_unresolved`.
 
-Check that every `call_arg_fn(S, I, Ref)` has a matching `fn_ref(Ref, T)` with the same owner or unsupported attribution reason as `S`. Include an unsupported instance field initializer and a cross-file `TsconfigFiles` case with a demoted call edge.
+Check that every `call_arg_fn(S, I, Ref)` has a matching `fn_ref(Ref, T)` with the same owner or unsupported attribution reason as `S`. Include an unsupported instance field initializer and a cross-file `TsconfigFiles` case calling an unowned file.
 
 ### Demand and parity
 
