@@ -830,3 +830,11 @@ func TestCrossFileCallUsesCallerAndTargetOwners(t *testing.T) {
 		t.Fatalf("target did not retain its strict owner's signature: %+v", got)
 	}
 }
+
+func TestJSONQuoteMatchesEncoder(t *testing.T) {
+	for _, value := range []string{"", "site-v1", "packages/zod/src/index.ts", "a<b>&c", "tab\there", "quote\"", "back\\slash", "del\x7f", "caf\u00e9", "line\u2028sep", "bad\xffutf8"} {
+		if got, want := jsonQuote(value), jsonEncodeString(value); got != want {
+			t.Errorf("jsonQuote(%q) = %s, want %s", value, got, want)
+		}
+	}
+}

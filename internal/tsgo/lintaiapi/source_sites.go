@@ -28,7 +28,7 @@ func (e *extractor) sourceNodeID(prefix, version string, node *ast.Node) string 
 }
 
 func (e *extractor) sourceRangeID(prefix, version string, file *ast.SourceFile, kind string, start, end int) string {
-	key := jsonList(jsonQuote(version), jsonQuote(e.canonicalFileIdentity(file.FileName().AsString())), jsonQuote(kind), strconv.Itoa(start), strconv.Itoa(end))
+	key := jsonList(jsonQuote(version), e.sourceFilePath(file).quotedIdentity, jsonQuote(kind), strconv.Itoa(start), strconv.Itoa(end))
 	return prefix + ":" + hashKey(key)
 }
 
