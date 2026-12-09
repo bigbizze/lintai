@@ -259,10 +259,6 @@ func TestArgumentBindingFacts(t *testing.T) {
 	for _, item := range snapshot.ParameterReferencesUnsupported {
 		unsupported[item.Site] = item.Reason
 	}
-	argumentAt := func(t *testing.T, call string, position int) string {
-		t.Helper()
-		return view.argumentSite(t, call, position)
-	}
 
 	t.Run("positions", func(t *testing.T) {
 		want := map[string][]string{
@@ -310,7 +306,7 @@ func TestArgumentBindingFacts(t *testing.T) {
 		if !slices.ContainsFunc(snapshot.CallEdges, func(edge CallEdge) bool { return edge.SemanticKey == nested }) {
 			t.Errorf("accept(inner()) argument %s is not the call site of inner", nested)
 		}
-		if got := view.siteText(argumentAt(t, "src/identity.ts:accept((p as string))", 0)); got != "src/identity.ts:(p as string)" {
+		if got := view.siteText(view.argumentSite(t, "src/identity.ts:accept((p as string))", 0)); got != "src/identity.ts:(p as string)" {
 			t.Errorf("parenthesized argument range = %q", got)
 		}
 		selected := build([]string{"call_arg"})
@@ -349,18 +345,18 @@ func TestArgumentBindingFacts(t *testing.T) {
 		outer := view.function(t, "src/bindings.ts", "function outer")
 		shadow := view.function(t, "src/bindings.ts", "(a: T) => g(a)")
 		want := map[string]string{
-			argumentAt(t, "src/bindings.ts:g(b)", 0):                     thisParam + "/1",
-			argumentAt(t, "src/bindings.ts:g((a))", 0):                   wrappers + "/0",
-			argumentAt(t, "src/bindings.ts:g(a as T)", 0):                wrappers + "/0",
-			argumentAt(t, "src/bindings.ts:g(<T>a)", 0):                  wrappers + "/0",
-			argumentAt(t, "src/bindings.ts:g(a!)", 0):                    wrappers + "/0",
-			argumentAt(t, "src/bindings.ts:g(a satisfies T)", 0):         wrappers + "/0",
-			argumentAt(t, "src/bindings.ts:g(more)", 0):                  view.function(t, "src/bindings.ts", "function rest") + "/1",
-			argumentAt(t, "src/bindings.ts:g(actor)", 0):                 view.function(t, "src/bindings.ts", "constructor(private actor") + "/0",
-			argumentAt(t, "src/bindings.ts:g(a, x)", 0):                  outer + "/0",
-			argumentAt(t, "src/bindings.ts:g(a, x)", 1):                  view.function(t, "src/bindings.ts", "x => g(a, x)") + "/0",
-			argumentAt(t, "src/bindings.ts:g(a)", 0):                     shadow + "/0",
-			argumentAt(t, "src/cast.js:g(/** @type {string} */ (a))", 0): view.function(t, "src/cast.js", "function jsCast") + "/0",
+			view.argumentSite(t, "src/bindings.ts:g(b)", 0):                     thisParam + "/1",
+			view.argumentSite(t, "src/bindings.ts:g((a))", 0):                   wrappers + "/0",
+			view.argumentSite(t, "src/bindings.ts:g(a as T)", 0):                wrappers + "/0",
+			view.argumentSite(t, "src/bindings.ts:g(<T>a)", 0):                  wrappers + "/0",
+			view.argumentSite(t, "src/bindings.ts:g(a!)", 0):                    wrappers + "/0",
+			view.argumentSite(t, "src/bindings.ts:g(a satisfies T)", 0):         wrappers + "/0",
+			view.argumentSite(t, "src/bindings.ts:g(more)", 0):                  view.function(t, "src/bindings.ts", "function rest") + "/1",
+			view.argumentSite(t, "src/bindings.ts:g(actor)", 0):                 view.function(t, "src/bindings.ts", "constructor(private actor") + "/0",
+			view.argumentSite(t, "src/bindings.ts:g(a, x)", 0):                  outer + "/0",
+			view.argumentSite(t, "src/bindings.ts:g(a, x)", 1):                  view.function(t, "src/bindings.ts", "x => g(a, x)") + "/0",
+			view.argumentSite(t, "src/bindings.ts:g(a)", 0):                     shadow + "/0",
+			view.argumentSite(t, "src/cast.js:g(/** @type {string} */ (a))", 0): view.function(t, "src/cast.js", "function jsCast") + "/0",
 		}
 		for argument, binding := range want {
 			if references[argument] != binding || unsupported[argument] != "" {
@@ -377,7 +373,7 @@ func TestArgumentBindingFacts(t *testing.T) {
 			"g(obj.b)": "", "g(obj ?? other)": "", "g(helperDecl)": "",
 		}
 		for call, reason := range want {
-			argument := argumentAt(t, "src/unsupported.ts:"+call, 0)
+			argument := view.argumentSite(t, "src/unsupported.ts:"+call, 0)
 			if unsupported[argument] != reason || references[argument] != "" {
 				t.Errorf("%s: unsupported %q, param_ref %q, want %q", call, unsupported[argument], references[argument], reason)
 			}
@@ -462,7 +458,7 @@ func TestArgumentBindingFacts(t *testing.T) {
 
 	t.Run("signature join", func(t *testing.T) {
 		key := view.function(t, "src/bindings.ts", "function signature")
-		reference := references[argumentAt(t, "src/bindings.ts:g(b, a)", 0)]
+		reference := references[view.argumentSite(t, "src/bindings.ts:g(b, a)", 0)]
 		var signature *FunctionSignatureObservation
 		for _, fn := range snapshot.Functions {
 			if fn.SemanticKey == key {

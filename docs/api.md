@@ -338,7 +338,7 @@ The `declaration_fn` relation is a direct link to a retained implementation. Its
 | `ts.fn_async/1` | `Fn:E!` | Function has the async modifier; this is not a statement about every promise-returning function. |
 | `ts.fn_owner/2` | `Fn:E!, Owner:E!` | Unique representable lexical/execution owner of the function's creation: collected function or primary module. Same attribution as `site_owner`. |
 | `ts.fn_attribution_unsupported/2` | `Fn:E!, Reason:N` | No representable owner for the function's creation; /instance_construction or /unsupported_context. |
-| `ts.site/2` | `Site:E!, File:P` | Primary syntax-event population defined in section 7.2, including type assertion expressions. |
+| `ts.site/2` | `Site:E!, File:P` | Primary syntax-event population defined in section 7.2, including type assertion expressions and call arguments. |
 | `ts.site_owner/2` | `Site:E!, Owner:E!` | Unique representable lexical/execution owner: collected function or primary module. |
 | `ts.site_attribution_unsupported/2` | `Site:E!, Reason:N` | No representable owner; /instance_construction or /unsupported_context. |
 | `ts.suspension_site/2` | `Site:E!, Kind:N` | Ordinary /await, /for_await or /await_using syntax; not proof of execution. |

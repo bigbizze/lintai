@@ -163,7 +163,7 @@ function e(input: SubmitRequest) {}
 14. Put identical ambient module declarations in separate fixtures under `node_modules` and in a workspace source file. Neither is expanded; expect `/external_members` and `/members_omitted`, respectively. A symlink to a workspace package must have the same classification as its physical path.
 15. In a package, declare `interface Base {}` and `interface Request extends Base {}`. In workspace source, augment only `Base` with `approval: Approved`. `Request` remains `/external_members`; the strict rule must report “cannot tell”, not absence.
 
-**Prelude.** Require `type_reaches_unknown_contents` for `Envelope<string>`, the `.d.ts` interface, `Window`, conflicts, skipped data fields and external omissions. For `Approved[]` and `Promise<Approved>`, require both a positive match through the argument and reachable unknown contents: the strict rule reports only the match for `Approved`. For `SubmitRequest` and a method-only class with no other omission, require no unknown-contents result.
+**Prelude.** On in-memory facts, require `type_reaches_unknown_contents` for a type with a non-method omission reason and for a type that reaches one through `type_child`, and not for a methods-only type. A positive `type_contains` match through a type argument takes precedence in the strict rule. The producer tests in item 13 cover which TypeScript types get which reason.
 
 Update the existing extraction and engine opacity tests, the `a5-structural-types` fixture and `docs/examples.md` together. Keep a negative case that is known not to contain the target and a separate generic or declaration-file case that must report “cannot tell”. Do not remove the opacity assertions to make the suite pass.
 

@@ -379,18 +379,15 @@ type TypeRef struct {
 
 // TypeAssertion is one assertion expression in a primary file.
 type TypeAssertion struct {
-	EntityID    string
-	SemanticKey string
-	FilePath    string
-	Form        string
-	Const       bool
+	Site  string
+	Form  string
+	Const bool
 	// Target and Source are type IDs, or "" when the type is not known.
 	Target     string
 	Source     string
 	Incomplete []TypeAssertionUncertainty
 	// Operand is the site ID of the assertion that is the operand, or "".
 	Operand string
-	Range   SourceLocation
 }
 
 type TypeAssertionUncertainty struct{ Part, Reason string }
@@ -1530,7 +1527,7 @@ func mergeSnapshot(into *Snapshot, contribution *validatedContribution) error {
 	into.SuspensionSites = mergeByEntityID(into.SuspensionSites, partial.SuspensionSites, func(item SuspensionSite) string { return item.EntityID })
 	into.Accesses = mergeByEntityID(into.Accesses, partial.Accesses, func(item Access) string { return item.EntityID })
 	into.TypeRefs = mergeByEntityID(into.TypeRefs, partial.TypeRefs, func(item TypeRef) string { return item.EntityID })
-	into.TypeAssertions = mergeByEntityID(into.TypeAssertions, partial.TypeAssertions, func(item TypeAssertion) string { return item.EntityID })
+	into.TypeAssertions = mergeByEntityID(into.TypeAssertions, partial.TypeAssertions, func(item TypeAssertion) string { return item.Site })
 	into.AmbientUses = mergeByEntityID(into.AmbientUses, partial.AmbientUses, func(item AmbientUse) string {
 		return item.EntityID + "\x00" + item.Source + "\x00" + item.Capability + "\x00" + item.Key
 	})
@@ -1584,7 +1581,7 @@ func sortSnapshot(snapshot *Snapshot) {
 	slices.SortFunc(snapshot.SuspensionSites, func(a, b SuspensionSite) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
 	slices.SortFunc(snapshot.Accesses, func(a, b Access) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
 	slices.SortFunc(snapshot.TypeRefs, func(a, b TypeRef) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
-	slices.SortFunc(snapshot.TypeAssertions, func(a, b TypeAssertion) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
+	slices.SortFunc(snapshot.TypeAssertions, func(a, b TypeAssertion) int { return strings.Compare(a.Site, b.Site) })
 	slices.SortFunc(snapshot.AmbientUses, func(a, b AmbientUse) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
 	slices.SortFunc(snapshot.GlobalRefs, func(a, b GlobalRef) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
 	slices.SortFunc(snapshot.Directives, func(a, b ModuleDirective) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })

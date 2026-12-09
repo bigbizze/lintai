@@ -1095,17 +1095,6 @@ func (e *extractor) sortedTypeFacts() []TypeFact {
 	return result
 }
 
-func (f *TypeFact) children() []string {
-	result := slices.Concat(f.Args, f.Members, f.SigParams)
-	for _, prop := range f.Props {
-		result = append(result, prop.Type)
-	}
-	if f.SigReturns != "" {
-		result = append(result, f.SigReturns)
-	}
-	return result
-}
-
 // mergeTypes merges the type facts of a config group into a snapshot. Two
 // facts with one ID are merged with mergeTypeFact.
 func mergeTypes(existing []TypeFact, incoming []TypeFact) []TypeFact {

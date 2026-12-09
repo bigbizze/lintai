@@ -393,19 +393,7 @@ func TestExitCodes(t *testing.T) {
 	// A configuration finding is invalid configuration, unless a rule could not run.
 	family := filepath.Join(repoRoot, "testdata/fixtures/relation-examples/config-findings")
 	familyRule := filepath.Join(family, "rules/writes-through-operations.ts")
-	configured := t.TempDir()
-	if err := os.CopyFS(configured, os.DirFS(filepath.Join(family, "workspace"))); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(configured, "lintai.toml"), []byte(`[rule."arch.writes-through-operations".options]
-operationGlobs = ["src/payments/**"]
-writes = [
-  { file = "src/db/client.ts", name = "insert" },
-  { file = "src/db/client.ts", type = "Writes", member = "insert" },
-]
-`), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	configured := filepath.Join(family, "workspace")
 	ruleFile := func(name, source string) string {
 		path := filepath.Join(t.TempDir(), name)
 		if err := os.WriteFile(path, []byte(source), 0o644); err != nil {
@@ -414,21 +402,12 @@ writes = [
 		return path
 	}
 	broken := ruleFile("broken.ts", `throw "initialization failed"; export default {};`+"\n")
-	for _, item := range []struct {
-		name  string
-		rules []string
-		want  int
-	}{
-		{"configuration finding and violation", []string{familyRule}, exitUsage},
-		{"configuration finding and rule error", []string{familyRule, broken}, exitRuleError},
-	} {
-		t.Run(item.name, func(t *testing.T) {
-			err := run(context.Background(), []string{"--workspace-root", testpack.Build(t, repoRoot, configured, item.rules...)}, io.Discard)
-			if code := exitCode(err, io.Discard); code != item.want {
-				t.Fatalf("exit code %d, want %d: %v", code, item.want, err)
-			}
-		})
-	}
+	t.Run("configuration finding and rule error", func(t *testing.T) {
+		err := run(context.Background(), []string{"--workspace-root", testpack.Build(t, repoRoot, configured, familyRule, broken)}, io.Discard)
+		if code := exitCode(err, io.Discard); code != exitRuleError {
+			t.Fatalf("exit code %d, want %d: %v", code, exitRuleError, err)
+		}
+	})
 
 	t.Run("configuration finding text", func(t *testing.T) {
 		options := ruleFile("options.ts", `import { dl, rule } from "@lintai/sdk";
@@ -437,7 +416,10 @@ export default rule("arch.options").version(1)
 	.report("v").reportConfig("problem").message(() => "options problem");
 `)
 		var stdout bytes.Buffer
-		_ = run(context.Background(), []string{"--workspace-root", testpack.Build(t, repoRoot, configured, familyRule, options)}, &stdout)
+		err := run(context.Background(), []string{"--workspace-root", testpack.Build(t, repoRoot, configured, familyRule, options)}, &stdout)
+		if code := exitCode(err, io.Discard); code != exitUsage {
+			t.Fatalf("exit code %d, want %d: %v", code, exitUsage, err)
+		}
 		lines := strings.Split(stdout.String(), "\n")
 		for _, want := range []string{
 			"lintai.toml:5:3: error [arch.writes-through-operations/unresolved] This configured write cannot be resolved to an exported function, interface or class declaration: missing or unsupported declaration (option /writes/1)",

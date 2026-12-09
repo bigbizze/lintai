@@ -23,6 +23,17 @@ type typeIndex struct {
 	types map[string]TypeFact
 }
 
+func typeChildren(f TypeFact) []string {
+	result := slices.Concat(f.Args, f.Members, f.SigParams)
+	for _, prop := range f.Props {
+		result = append(result, prop.Type)
+	}
+	if f.SigReturns != "" {
+		result = append(result, f.SigReturns)
+	}
+	return result
+}
+
 func newTypeIndex(t *testing.T, snap *Snapshot) typeIndex {
 	types := make(map[string]TypeFact, len(snap.Types))
 	for _, item := range snap.Types {
@@ -799,7 +810,7 @@ export function unresolved(x: ExtendsMissing, y: ExtendsMissingClass): void {}
 			}
 			seen[id] = true
 			item := x.get(id)
-			for _, child := range item.children() {
+			for _, child := range typeChildren(item) {
 				if child == target || visit(child) {
 					return true
 				}

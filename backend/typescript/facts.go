@@ -294,7 +294,7 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 		}
 	}
 	for _, item := range snapshot.TypeAssertions {
-		id := str(item.SemanticKey)
+		id := str(item.Site)
 		form, err := name(item.Form)
 		if err != nil {
 			return err
@@ -360,11 +360,7 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 			b.output.Add(b.relations["declaration_initializer_fn"], id, str(item.Initializer))
 		}
 		if item.InitializerIncomplete != "" {
-			reason, err := name(item.InitializerIncomplete)
-			if err != nil {
-				return err
-			}
-			b.output.Add(b.relations["declaration_initializer_fn_incomplete"], id, reason)
+			b.output.Add(b.relations["declaration_initializer_fn_incomplete"], id, facts.Name(item.InitializerIncomplete))
 		}
 		for _, value := range item.TypeIncomplete {
 			b.output.Add(b.relations["declaration_type_incomplete"], id, facts.Name(value.Space), facts.Name(value.Reason))
