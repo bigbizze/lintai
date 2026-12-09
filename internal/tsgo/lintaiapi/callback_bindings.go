@@ -40,6 +40,11 @@ type ArgumentNone struct {
 	Index int
 }
 
+type argumentSlot struct {
+	site  string
+	index int
+}
+
 // parameterIndex tracks assigned or rebound parameter declarations and
 // functions with dynamic scope, built during walkFunctions.
 type parameterIndex struct {
@@ -268,8 +273,8 @@ func (e *extractor) recordParameterEscape(source callSource, value *ast.Node, si
 }
 
 // recordArgumentBindings classifies each fixed runtime parameter slot of the
-// call edge target. Function bindings stay candidates until the matching
-// fn_ref is known.
+// call edge target. Function arguments are registered as pending and bound
+// when walkFacts records their fn_ref.
 func (e *extractor) recordArgumentBindings(source callSource, node *ast.Node, site string, target *functionDescriptor) {
 	if target.node == nil || !(ast.IsCallExpression(node) || ast.IsNewExpression(node)) {
 		return
@@ -314,19 +319,11 @@ func (e *extractor) recordArgumentBindings(source callSource, node *ast.Node, si
 		if !e.operations.argumentFunctions {
 			continue
 		}
-		var function *functionDescriptor
-		switch {
-		case ast.IsFunctionExpressionOrArrowFunction(value):
-			if record := e.functionNodes[value]; record != nil && record.node == value {
-				function = record
+		if ast.IsFunctionExpressionOrArrowFunction(value) || ast.IsIdentifier(value) || ast.IsPropertyAccessExpression(value) {
+			if e.pendingArguments == nil {
+				e.pendingArguments = make(map[*ast.Node]argumentSlot)
 			}
-		case ast.IsIdentifier(value), ast.IsPropertyAccessExpression(value):
-			function = e.certainBindingTarget(e.checker.GetSymbolAtLocation(value))
-		}
-		if function != nil {
-			e.argumentCandidates = append(e.argumentCandidates, ArgumentFunction{
-				Site: site, Index: position, Ref: e.sourceNodeID("site", "site-v1", value), Target: function.SemanticKey,
-			})
+			e.pendingArguments[value] = argumentSlot{site: site, index: position}
 		}
 	}
 }
@@ -340,26 +337,6 @@ func (e *extractor) absentValue(value *ast.Node) bool {
 		return e.checker.IsUndefinedSymbol(e.checker.GetSymbolAtLocation(value))
 	}
 	return false
-}
-
-// keepArgumentFunctions keeps a candidate only when the file has its fn_ref
-// with the same target and the reference has the call's attribution.
-func (e *extractor) keepArgumentFunctions(refs []FnRef) {
-	if len(e.argumentCandidates) == 0 {
-		return
-	}
-	known := make(map[[2]string]bool, len(refs))
-	for _, ref := range refs {
-		known[[2]string{ref.SemanticKey, ref.ToSemanticKey}] = true
-	}
-	for _, candidate := range e.argumentCandidates {
-		call, callOK := e.sites[candidate.Site]
-		ref, refOK := e.sites[candidate.Ref]
-		if known[[2]string{candidate.Ref, candidate.Target}] && callOK && refOK && call.Owner == ref.Owner && call.UnsupportedReason == ref.UnsupportedReason {
-			e.argumentFunctions = append(e.argumentFunctions, candidate)
-		}
-	}
-	e.argumentCandidates = e.argumentCandidates[:0]
 }
 
 func mergeCallbackBindings(into, partial *Snapshot) {

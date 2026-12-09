@@ -52,7 +52,7 @@ var (
 	declarationInitializerOperations = semanticOperations{functions: true, exports: true, declarationInitializers: true}
 	assertionOperations              = semanticOperations{functions: true, assertions: true}
 	// Each callback binding family has its own flag, so existing relations
-	// never start it. Function arguments are validated against their fn_ref.
+	// never start it. Function arguments are bound when their fn_ref is recorded.
 	parameterUseOperations     = semanticOperations{functions: true, calls: true, parameterUses: true}
 	argumentBindingOperations  = semanticOperations{functions: true, calls: true, argumentBindings: true}
 	argumentFunctionOperations = semanticOperations{functions: true, calls: true, functionRefs: true, argumentFunctions: true}
