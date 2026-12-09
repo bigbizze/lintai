@@ -152,6 +152,7 @@ var relationOperations = map[string]semanticOperations{
 	"type_prop":                       typeOperations,
 	"type_prop_optional":              typeOperations,
 	"type_prop_readonly":              typeOperations,
+	"type_prop_visibility":            typeOperations,
 	"type_sig_param":                  typeOperations,
 	"type_sig_param_optional":         typeOperations,
 	"type_sig_param_rest":             typeOperations,

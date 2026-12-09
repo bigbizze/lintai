@@ -47,15 +47,17 @@ type argumentSlot struct {
 // parameterIndex tracks assigned or rebound parameter declarations and
 // functions with dynamic scope, built during walkFunctions.
 type parameterIndex struct {
-	assigned map[*ast.Node]bool
-	dynamic  map[*ast.Node]bool
-	stack    []*ast.Node
+	assigned     map[*ast.Node]bool
+	dynamic      map[*ast.Node]bool
+	dynamicScope map[*ast.Node]bool
+	stack        []*ast.Node
 }
 
 func newParameterIndex() *parameterIndex {
 	return &parameterIndex{
-		assigned: make(map[*ast.Node]bool),
-		dynamic:  make(map[*ast.Node]bool),
+		assigned:     make(map[*ast.Node]bool),
+		dynamic:      make(map[*ast.Node]bool),
+		dynamicScope: make(map[*ast.Node]bool),
 	}
 }
 
@@ -185,10 +187,17 @@ func (p *parameterIndex) markDynamic() {
 	}
 }
 
+func (p *parameterIndex) markDynamicScope() {
+	for _, fn := range p.stack {
+		p.dynamic[fn] = true
+		p.dynamicScope[fn] = true
+	}
+}
+
 func (e *extractor) indexParameterNode(node *ast.Node) {
 	switch {
 	case ast.IsWithStatement(node):
-		e.parameters.markDynamic()
+		e.parameters.markDynamicScope()
 	case ast.IsIdentifier(node):
 		name := node.Text()
 		if name == "arguments" {
@@ -204,7 +213,7 @@ func (e *extractor) indexParameterNode(node *ast.Node) {
 		}
 	case ast.IsCallExpression(node):
 		if callee := ast.SkipOuterExpressions(node.Expression(), ast.OEKAll); ast.IsIdentifier(callee) && callee.Text() == "eval" {
-			e.parameters.markDynamic()
+			e.parameters.markDynamicScope()
 		}
 	}
 }
@@ -235,12 +244,28 @@ func isInitializedVarBinding(node *ast.Node) bool {
 }
 
 func (e *extractor) emitParameterAssignments() {
-	for declaration := range e.parameters.assigned {
+	seen := make(map[ParameterAssignment]struct{})
+	emit := func(declaration *ast.Node) {
 		if function, position, ok := e.parameterOf(declaration); ok {
-			e.parameterAssignments = append(e.parameterAssignments, ParameterAssignment{
+			item := ParameterAssignment{
 				Function: function.SemanticKey,
 				Position: position,
-			})
+			}
+			if _, exists := seen[item]; !exists {
+				seen[item] = struct{}{}
+				e.parameterAssignments = append(e.parameterAssignments, item)
+			}
+		}
+	}
+	for declaration := range e.parameters.assigned {
+		emit(declaration)
+	}
+	for fn := range e.parameters.dynamicScope {
+		for _, parameter := range fn.Parameters() {
+			if ast.IsThisParameter(parameter) {
+				continue
+			}
+			emit(parameter)
 		}
 	}
 }

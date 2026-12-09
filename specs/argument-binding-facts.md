@@ -150,7 +150,7 @@ Add to section "A.3 Invocation, provenance and function-value evidence", after `
 | `ts.call_args_incomplete/2` | `Site:E!, Reason:N` | The argument list is not fully represented: /spread (a spread argument exists) or /unsupported (tagged template). |
 | `ts.param_ref/3` | `Site:E!, Fn:E!, Position:I` | The argument at Site, without parentheses and type-only wrappers, is a plain identifier bound to the parameter at Position of collected function Fn. A binding, not a value claim; see `param_assigned`. |
 | `ts.param_ref_unsupported/2` | `Site:E!, Reason:N` | The argument is a plain identifier that can hold a parameter value, but lintai does not track it: /alias, /destructured, /unresolved or /unsupported. |
-| `ts.param_assigned/2` | `Fn:E!, Position:I` | The parameter at Position of Fn is the target of an assignment somewhere in its file, including from nested functions, or its name is bound again by another parameter or a body-level function declaration. |
+| `ts.param_assigned/2` | `Fn:E!, Position:I` | The parameter at Position of Fn is the target of an assignment somewhere in its file, including from nested functions, its name is bound again by another parameter or a body-level function declaration, or Fn (or a nested function) contains a direct `eval` call or `with` statement. |
 
 Add to section "A.6 Declaration metadata and optional evidence", after `ts.declaration_fn`:
 
@@ -408,6 +408,8 @@ A `var` declaration in the function body with the same name as a parameter also 
 A name that the parameter list binds more than once (`function f(a, a)`, `function f(a, { a })`), or that a function declaration directly in the body binds again, leaves the checker one symbol for several bindings. Publish `param_assigned(Fn, Position)` for every identifier parameter with that name. `param_ref` still names the parameter that the checker resolves.
 
 Assignments in nested functions count. This matches the checker's own rule, which treats an assignment in a nested function as an assignment at an unknown time (`flow.go`, comment at line 2696). `param_assigned` is a fact about the parameter, not about a position in the body. A rule that needs "assigned before this call" is out of scope.
+
+A direct `eval` call (a `CallExpression` whose callee, after `ast.SkipOuterExpressions(..., ast.OEKAll)`, is an identifier named `eval`) or a `with` statement in `Fn` or a nested function can assign or shadow any parameter binding in scope. Publish `param_assigned(Fn, Position)` for every non-`this` parameter of every enclosing function on the stack. Uses of the `arguments` object stay excluded from `param_assigned` (section 1, non-goals), although the shared parameter index still tracks `arguments` separately for callback-binding eligibility.
 
 ## 7. Function owners
 

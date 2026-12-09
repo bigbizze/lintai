@@ -59,6 +59,12 @@ const (
 	MarkRest     = "rest"
 )
 
+// Visibilities of non-public class properties.
+const (
+	VisibilityPrivate   = "private"
+	VisibilityProtected = "protected"
+)
+
 const (
 	LiteralString  = "string"
 	LiteralNumber  = "number"
@@ -80,10 +86,11 @@ type TypeLiteral struct {
 }
 
 type TypeProp struct {
-	Name     string
-	Type     string
-	Optional bool
-	Readonly bool
+	Name       string
+	Type       string
+	Optional   bool
+	Readonly   bool
+	Visibility string
 }
 
 // TypeFact is one type entity. Its ID is derived from the canonical key of
@@ -153,10 +160,11 @@ type typeShape struct {
 }
 
 type shapeProp struct {
-	name     string
-	t        *checker.Type
-	optional bool
-	readonly bool
+	name       string
+	t          *checker.Type
+	optional   bool
+	readonly   bool
+	visibility string
 }
 
 // emitFunctionType records the facts of a parameter or return type and of
@@ -171,7 +179,7 @@ func (e *extractor) emitFunctionType(root *checker.Type, origin observationOrigi
 	if !e.operations.typeStructure {
 		return e.typeID(root)
 	}
-	seenIDs := make(map[string]struct{})
+	activeIDs := make(map[string]struct{})
 	var visit func(t *checker.Type)
 	visit = func(t *checker.Type) {
 		// A checker type is one observation, even when several roots reach it.
@@ -193,15 +201,17 @@ func (e *extractor) emitFunctionType(root *checker.Type, origin observationOrigi
 		if e.isTruncated(t) {
 			return
 		}
-		// Types with one ID have children with the same keys, so descend once per
-		// ID. This also breaks cycles that mint fresh checker types with one ID.
-		if _, ok := seenIDs[id]; ok {
+		// Break instantiation cycles whose steps mint fresh checker types with the
+		// same ID, while still descending into non-ancestor same-ID types so their
+		// nested differences merge regardless of visit order.
+		if _, ok := activeIDs[id]; ok {
 			return
 		}
-		seenIDs[id] = struct{}{}
+		activeIDs[id] = struct{}{}
 		for _, child := range e.typeShapeOf(t).children() {
 			visit(child)
 		}
+		delete(activeIDs, id)
 	}
 	visit(root)
 	return e.typeID(root)
@@ -285,7 +295,7 @@ func (e *extractor) newTypeFact(t *checker.Type, id string, display string) *Typ
 	slices.Sort(fact.Members)
 	fact.Members = slices.Compact(fact.Members)
 	for _, prop := range shape.props {
-		fact.Props = append(fact.Props, TypeProp{Name: prop.name, Type: e.typeID(prop.t), Optional: prop.optional, Readonly: prop.readonly})
+		fact.Props = append(fact.Props, TypeProp{Name: prop.name, Type: e.typeID(prop.t), Optional: prop.optional, Readonly: prop.readonly, Visibility: prop.visibility})
 	}
 	if shape.kind == TypeKindFunction {
 		for _, param := range shape.sigParams {
@@ -826,7 +836,9 @@ func (e *extractor) classOrInterfaceShape(shape *typeShape, t *checker.Type, tar
 		case isInternalSymbolName(property.Name()):
 			data = true
 		default:
-			shape.props = append(shape.props, e.propertyShape(property))
+			prop := e.propertyShape(property)
+			prop.visibility = propertyVisibility(property)
+			shape.props = append(shape.props, prop)
 		}
 	}
 	sortProps(shape.props)
@@ -974,6 +986,19 @@ func (e *extractor) propertyShape(property *ast.Symbol) shapeProp {
 		propertyType = e.checker.RemoveMissingOrUndefinedType(propertyType)
 	}
 	return shapeProp{name: property.Name(), t: propertyType, optional: optional, readonly: e.checker.IsReadonlySymbol(property)}
+}
+
+// propertyVisibility returns VisibilityPrivate or VisibilityProtected for a
+// non-public class member, and "" otherwise.
+func propertyVisibility(property *ast.Symbol) string {
+	flags := checker.GetDeclarationModifierFlagsFromSymbol(property)
+	switch {
+	case flags&ast.ModifierFlagsPrivate != 0:
+		return VisibilityPrivate
+	case flags&ast.ModifierFlagsProtected != 0:
+		return VisibilityProtected
+	}
+	return ""
 }
 
 func sortProps(props []shapeProp) {

@@ -748,7 +748,7 @@ func (t *fixtureTree) requireInherited(config workspace.WorkspaceConfig) error {
 			}
 			configName, err := inheritedInputPath(config)
 			if err != nil {
-				continue
+				return fmt.Errorf("%s sourceTsconfig %q: %w", name, config, err)
 			}
 			if _, ok := t.files[configName]; !ok {
 				return fmt.Errorf("the case does not supply %s, a sourceTsconfig named by %s", configName, name)

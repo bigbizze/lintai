@@ -67,7 +67,7 @@ Decide eligibility and omission reason from the underlying target even when `sha
 
 Use `e.checker.GetPropertiesOfType(t)`, as `anonymousObjectShape` does. It returns the instance members, including inherited ones with the base's type arguments applied.
 
-* **Include:** data properties and accessors, including `private`, `protected`, optional and `readonly` members. A getter/setter pair is one property. A property with a function type is a property.
+* **Include:** data properties and accessors, including `private`, `protected`, optional and `readonly` members. A getter/setter pair is one property. A property with a function type is a property. Non-public class properties also emit `ts.type_prop_visibility(Type, Name, /private)` or `ts.type_prop_visibility(Type, Name, /protected)`; public class properties, interface properties and anonymous object properties emit no `type_prop_visibility` row.
 * **Skip on named types:** methods and names for which `isInternalSymbolName` is true. If a skipped instance field or accessor has an internal name (for example `#approval` or a `unique symbol` key), record `/members_omitted` even if methods were also skipped. Static members do not belong to the instance.
 * **Per property:** apply the same `RemoveMissingOrUndefinedType` for optional members, and the same optional and readonly marks, as `anonymousObjectShape`.
 * **Signatures:** if the type has call, construct or index signatures, add `/signatures`, as `anonymousObjectShape` does. Do not list them.
@@ -122,7 +122,7 @@ For a rule about stored data (not omitted methods), a positive match takes prece
 
 ### Demand gating
 
-No new relation. `type_prop`, `type_prop_optional`, `type_prop_readonly` and `type_incomplete` already map to `typeOperations` in `relation_operations.go`. Property types of expanded types must be retained by `keepReachableTypes` through `Props`, as anonymous properties are. Confirm this rather than assuming it.
+`type_prop`, `type_prop_optional`, `type_prop_readonly`, `type_prop_visibility` and `type_incomplete` map to `typeOperations` in `relation_operations.go`. Property types of expanded types must be retained by `keepReachableTypes` through `Props`, as anonymous properties are. Confirm this rather than assuming it.
 
 ### Documentation
 

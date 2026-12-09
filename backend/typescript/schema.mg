@@ -633,7 +633,7 @@ Decl param_ref_unsupported(Site, Reason)
 Decl param_assigned(Fn, Position)
   descr [
     extensional(),
-    doc("The parameter at Position of Fn is an assignment target somewhere in its file."),
+    doc("The parameter at Position of Fn is an assignment target or rebound somewhere in its file, or Fn (or a nested function) contains a direct eval call or with statement."),
     arg(Fn, "Fn"),
     arg_role(Fn, "entity"),
     arg_report_support(Fn, "required"),
@@ -1047,6 +1047,20 @@ Decl type_prop_readonly(Type, Name)
     arg_role(Type, "entity"),
     arg_report_support(Type, "optional"),
     arg(Name, "Name")
+  ].
+
+Decl type_prop_visibility(Type, Name, Visibility)
+  descr [
+    extensional(),
+    doc("Visibility of a non-public class property in represented structure: /private or /protected. Absent for public properties and interface or anonymous object properties."),
+    arg(Type, "Type"),
+    arg_role(Type, "entity"),
+    arg_report_support(Type, "optional"),
+    arg(Name, "Name"),
+    arg(Visibility, "Visibility"),
+    arg_representation(Visibility, "name"),
+    arg_allowed_name(Visibility, "private"),
+    arg_allowed_name(Visibility, "protected")
   ].
 
 Decl type_sig_param(Type, Position, ParameterType)

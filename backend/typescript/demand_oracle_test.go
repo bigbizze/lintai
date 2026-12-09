@@ -43,7 +43,8 @@ export async function run<T extends string>(value: Shape<T>, tuple: Tuple, callb
   require(key);
   return value;
 }
-export class Container { field = missing(); handler = () => helper(); method() { return helper; } }
+export class Container { private secret = 1; protected guarded = 2; field = missing(); handler = () => helper(); method() { return helper; } }
+export function inspectContainer(value: Container) { return value; }
 export const anonymous = [1].map(value => value + 1);
 export function bindings(input: string, { part }: { part: string }, ...items: string[]) {
   const alias = input;

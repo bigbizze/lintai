@@ -805,13 +805,14 @@ declare function load(): any;
 declare const flag: boolean;
 const impl: Write = (row) => {};
 const other: Write | undefined = undefined;
-const repo = { insert: impl, destructured: impl };
+const repo = { insert: impl, destructured: impl, mutableDestructured: impl };
 export const LIMIT = 1;
 export const Repo = class {};
 export var varTen = 10;
 export let mutableArrow = (row: number) => {};
 export var mutableCall = memo(impl);
 export const { destructured } = repo;
+export let { mutableDestructured } = repo;
 export declare const declared: Write;
 export const arrow = (row: number) => {};
 export const expression = function (row: number) {};
@@ -854,7 +855,7 @@ export const coalesced = other ?? impl;
 		check(snapshot, "src/store.ts", name, "link", "")
 	}
 	for name, reason := range map[string]string{
-		"mutableArrow": "mutable", "mutableCall": "mutable", "destructured": "reference", "declared": "unsupported",
+		"mutableArrow": "mutable", "mutableCall": "mutable", "destructured": "reference", "mutableDestructured": "mutable", "declared": "unsupported",
 		"asserted": "assertion", "angle": "assertion", "memoized": "call", "wrapped": "call", "anyCall": "call",
 		"functionCall": "call", "callableCall": "call", "referenced": "reference", "property": "reference",
 		"conditional": "unsupported", "coalesced": "unsupported",
