@@ -1340,3 +1340,54 @@ export function use(
 	expect("ExtNullParen", 11, []string{"ok"})
 	expect("SubExtNull", 12, []string{"ok", "y"})
 }
+func TestSameIDDistinctPointersOrderIndependent(t *testing.T) {
+	const header = `type Wrap<F> = { ctx: ThisParameterType<F> };
+type Outer<F> = { w: Wrap<F> };
+type Inspect<F> = { result: F extends (x: unknown) => x is string ? { left: number } : { right: boolean } };
+`
+	const first = `export function outerA(p: Outer<(this: { a: number }, x: string) => void>): void {}
+export function cbA(p: { cb: (alpha: string) => void }): void {}
+export function inspectA(p: Inspect<(x: unknown) => x is string>): void {}
+`
+	const second = `export function outerB(p: Outer<(this: { b: boolean }, x: string) => void>): void {}
+export function cbB(p: { cb: (beta: string) => void }): void {}
+export function inspectB(p: Inspect<(x: unknown) => boolean>): void {}
+`
+	forward := buildTestSnapshot(t, map[string]string{"src/same_id.ts": header + first + second})
+	reversed := buildTestSnapshot(t, map[string]string{"src/same_id.ts": header + second + first})
+
+	if !reflect.DeepEqual(forward.Types, reversed.Types) {
+		t.Fatalf("declaration order changed type facts:\nforward=%+v\nreversed=%+v", forward.Types, reversed.Types)
+	}
+
+	x := newTypeIndex(t, forward)
+
+	outer := x.param("outerA", 0)
+	if len(outer.Props) != 1 || outer.Props[0].Name != "w" {
+		t.Fatalf("Outer props = %+v", outer.Props)
+	}
+	wrap := x.get(outer.Props[0].Type)
+	if len(wrap.Props) != 0 || !slices.Equal(wrap.Incomplete, []string{IncompleteConflict}) {
+		t.Fatalf("nested Wrap = %+v, want /conflict with no props", wrap)
+	}
+
+	cbHolder := x.param("cbA", 0)
+	if len(cbHolder.Props) != 1 || cbHolder.Props[0].Name != "cb" {
+		t.Fatalf("cbHolder props = %+v", cbHolder.Props)
+	}
+	if got := x.get(cbHolder.Props[0].Type).Display; got != "(alpha: string) => void" {
+		t.Fatalf("merged child display = %q, want %q", got, "(alpha: string) => void")
+	}
+
+	inspect := x.param("inspectA", 0)
+	if len(inspect.Props) != 0 || !slices.Equal(inspect.Incomplete, []string{IncompleteConflict}) {
+		t.Fatalf("Inspect = %+v, want /conflict with no props", inspect)
+	}
+	for _, propName := range []string{"a", "b", "left", "right"} {
+		if !slices.ContainsFunc(forward.Types, func(item TypeFact) bool {
+			return len(item.Props) == 1 && item.Props[0].Name == propName
+		}) {
+			t.Fatalf("missing child object type with property %q", propName)
+		}
+	}
+}

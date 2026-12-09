@@ -6,8 +6,8 @@ func allSemanticOperations() semanticOperations {
 		functionRefs: true, typeRefs: true, accesses: true, ambient: true,
 		suspensions: true, exports: true, signatures: true, declarationTypes: true,
 		typeStructure: true, sourceRecovery: true, arguments: true, parameterBindings: true,
-		functionOwners: true, declarationInitializers: true, assertions: true,
-		enclosures: true, parameterUses: true, argumentBindings: true, argumentFunctions: true,
+		declarationInitializers: true, assertions: true,
+		parameterUses: true, argumentBindings: true, argumentFunctions: true,
 	}
 }
 
@@ -49,12 +49,10 @@ var (
 	}
 	argumentOperations               = semanticOperations{functions: true, calls: true, arguments: true}
 	parameterReferenceOperations     = semanticOperations{functions: true, calls: true, arguments: true, parameterBindings: true}
-	functionOwnerOperations          = semanticOperations{functions: true, functionOwners: true}
 	declarationInitializerOperations = semanticOperations{functions: true, exports: true, declarationInitializers: true}
 	assertionOperations              = semanticOperations{functions: true, assertions: true}
 	// Each callback binding family has its own flag, so existing relations
 	// never start it. Function arguments are validated against their fn_ref.
-	enclosureOperations        = semanticOperations{functions: true, enclosures: true}
 	parameterUseOperations     = semanticOperations{functions: true, calls: true, parameterUses: true}
 	argumentBindingOperations  = semanticOperations{functions: true, calls: true, argumentBindings: true}
 	argumentFunctionOperations = semanticOperations{functions: true, calls: true, functionRefs: true, argumentFunctions: true}
@@ -76,8 +74,8 @@ var relationOperations = map[string]semanticOperations{
 	"fn_container":                    functionOperations,
 	"fn_exported":                     functionOperations,
 	"fn_async":                        functionOperations,
-	"fn_owner":                        functionOwnerOperations,
-	"fn_attribution_unsupported":      functionOwnerOperations,
+	"fn_owner":                        functionOperations,
+	"fn_attribution_unsupported":      functionOperations,
 	"site":                            siteOperations,
 	"site_owner":                      siteOperations,
 	"site_attribution_unsupported":    siteOperations,
@@ -127,7 +125,6 @@ var relationOperations = map[string]semanticOperations{
 	"fn_value_escape":                 callOperations,
 	"fn_value_escape_target":          callOperations,
 	"fn_value_escape_unknown":         callOperations,
-	"fn_encloses":                     enclosureOperations,
 	"param_call":                      parameterUseOperations,
 	"param_escape":                    parameterUseOperations,
 	"call_arg_fn":                     argumentFunctionOperations,
@@ -224,10 +221,8 @@ func operationsForRelations(relations []string) semanticOperations {
 		operations.sourceRecovery = operations.sourceRecovery || demand.sourceRecovery
 		operations.arguments = operations.arguments || demand.arguments
 		operations.parameterBindings = operations.parameterBindings || demand.parameterBindings
-		operations.functionOwners = operations.functionOwners || demand.functionOwners
 		operations.declarationInitializers = operations.declarationInitializers || demand.declarationInitializers
 		operations.assertions = operations.assertions || demand.assertions
-		operations.enclosures = operations.enclosures || demand.enclosures
 		operations.parameterUses = operations.parameterUses || demand.parameterUses
 		operations.argumentBindings = operations.argumentBindings || demand.argumentBindings
 		operations.argumentFunctions = operations.argumentFunctions || demand.argumentFunctions
@@ -238,5 +233,5 @@ func operationsForRelations(relations []string) semanticOperations {
 func (operations semanticOperations) needsWalkFacts() bool {
 	return operations.imports || operations.calls || operations.functionRefs || operations.typeRefs ||
 		operations.accesses || operations.ambient || operations.suspensions || operations.assertions ||
-		operations.arguments || operations.parameterBindings || operations.functionOwners
+		operations.arguments || operations.parameterBindings
 }

@@ -5,12 +5,11 @@ Decl site_at_module(Site, Module).
 site_at_module(Site, Module) :- site_owner(Site, Module), module(Module).
 Decl site_attribution_unknown(Site).
 site_attribution_unknown(Site) :- site_attribution_unsupported(Site, _).
-Decl fn_nested(Inner, Outer).
-fn_nested(Inner, Outer) :- fn_owner(Inner, Outer), fn(Outer, _, _).
-fn_nested(Inner, Outer) :- fn_owner(Inner, Mid), fn(Mid, _, _), fn_nested(Mid, Outer).
+Decl fn_within(Inner, Outer).
+fn_within(F, F) :- fn(F, _, _).
+fn_within(Inner, Outer) :- fn_owner(Inner, Mid), fn(Mid, _, _), fn_within(Mid, Outer).
 Decl site_within_fn(Site, Fn).
-site_within_fn(Site, Fn) :- site_in_fn(Site, Fn).
-site_within_fn(Site, Fn) :- site_owner(Site, Inner), fn_nested(Inner, Fn).
+site_within_fn(Site, Fn) :- site_owner(Site, Inner), fn_within(Inner, Fn).
 Decl fn_awaits(Fn).
 fn_awaits(Fn) :- suspension_site(Site, /await), site_owner(Site, Fn), fn(Fn, _, _).
 Decl fn_suspends(Fn).
@@ -69,9 +68,6 @@ owner_reaches_unresolved(Owner) :- calls(Owner, Callee), owner_reaches_unresolve
 owner_reaches_unresolved(Owner) :- references(Owner, Target), owner_reaches_unresolved(Target).
 Decl module_has_unresolved_call(File).
 module_has_unresolved_call(File) :- site(Site, File), call_unresolved(Site).
-Decl fn_within(Inner, Outer).
-fn_within(F, F) :- fn(F, _, _).
-fn_within(I, O) :- fn_encloses(M, I), fn_within(M, O).
 Decl call_arg_bound(Site, Index).
 call_arg_bound(S, I) :- call_arg_fn(S, I, _).
 call_arg_bound(S, I) :- call_arg_param(S, I, _, _).

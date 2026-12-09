@@ -103,17 +103,10 @@ function exercise(cap: Capabilities, other: Other, inline: Inline, getter: Gette
 	owner := plan.programs[0]
 	operations := operationsForRelations(nil)
 	operations.plan, operations.owner = plan, owner
-	operations.moduleFiles = make(map[string]bool)
-	for file := range plan.owners {
-		operations.moduleFiles[file] = true
-	}
-	partial, missing, err := buildSnapshotForGroup(context.Background(), host, root, files,
+	partial, err := buildSnapshotForGroup(context.Background(), host, root, files,
 		owner.group, owner.prepared, nil, nil, configs, nil, nil, timing, operations)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if len(missing) != 0 {
-		t.Fatalf("missing primary files: %v", missing)
 	}
 	declarations := make(map[string]DeclarationFact)
 	for _, declaration := range partial.Declarations {
@@ -407,8 +400,7 @@ func TestObservationOriginValidation(t *testing.T) {
 		operations: semanticOperations{typeStructure: true},
 		typeFacts:  make(map[string]*TypeFact), typeIDs: make(map[*checker.Type]string),
 		typeKeys: make(map[typeKeyAt]typeKeyResult), typeFactSeen: make(map[*checker.Type]struct{}),
-		typeFactIDSeen: make(map[string]struct{}),
-		typeShapes:     make(map[*checker.Type]*typeShape), typeTruncated: make(map[*checker.Type]struct{}),
+		typeShapes: make(map[*checker.Type]*typeShape), typeTruncated: make(map[*checker.Type]struct{}),
 	}
 	valid := observationOrigin{rootFile: path("a/a.ts"), context: a}
 	wrong := observationOrigin{rootFile: valid.rootFile, context: b}

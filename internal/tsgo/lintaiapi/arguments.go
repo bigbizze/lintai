@@ -178,24 +178,6 @@ func (e *extractor) collectParameterAssignment(node *ast.Node) {
 	}
 }
 
-// collectFunctionOwner uses the source that site ownership would compute for
-// a site at the function node.
-func (e *extractor) collectFunctionOwner(record *functionDescriptor, source callSource) {
-	if e.operations.visits != nil {
-		e.operations.visits.functionOwners++
-	}
-	owner := FunctionOwner{Function: record.SemanticKey}
-	switch {
-	case source.reason != "":
-		owner.UnsupportedReason = source.reason
-	case source.module:
-		owner.Owner = moduleID(source.path)
-	default:
-		owner.Owner = source.key
-	}
-	e.functionOwners = append(e.functionOwners, owner)
-}
-
 // classifyDeclarationInitializer applies the closed variable initializer
 // population to a variable declaration in a primary file.
 func (e *extractor) classifyDeclarationInitializer(fact *DeclarationFact, node *ast.Node) {
@@ -203,7 +185,7 @@ func (e *extractor) classifyDeclarationInitializer(fact *DeclarationFact, node *
 		return
 	}
 	file := ast.GetSourceFileOfNode(node)
-	if file == nil || !e.operations.moduleFiles[normalizeSlash(file.FileName().AsString())] {
+	if _, ok := e.plan.ownedPath(file); !ok {
 		return
 	}
 	if e.operations.visits != nil {
@@ -290,9 +272,6 @@ func mergeDeclarationInitializer(id, initializer, reason, otherInitializer, othe
 	if initializer == "" && reason == "" {
 		initializer, reason = otherInitializer, otherReason
 	} else if (otherInitializer != "" || otherReason != "") && (initializer != otherInitializer || reason != otherReason) {
-		return "", "", fmt.Errorf("inconsistent initializer classifications for declaration %s", id)
-	}
-	if initializer != "" && reason != "" {
 		return "", "", fmt.Errorf("inconsistent initializer classifications for declaration %s", id)
 	}
 	return initializer, reason, nil

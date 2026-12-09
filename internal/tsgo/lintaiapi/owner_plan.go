@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/bigbizze/lintai/internal/tsgo/internal/ast"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/compiler"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/tspath"
 )
@@ -16,7 +17,16 @@ type ordinaryPlan struct {
 	files               []ordinaryFile
 	programs            []*ordinaryProgram
 	owners              map[string]*ordinaryProgram
+	ownedByKey          map[tspath.PathKey]string
 	membershipCollected bool
+}
+
+func (p *ordinaryPlan) ownedPath(file *ast.SourceFile) (string, bool) {
+	if p == nil || file == nil {
+		return "", false
+	}
+	path, ok := p.ownedByKey[file.PathKey()]
+	return path, ok
 }
 
 type ordinaryFile struct {
@@ -133,9 +143,12 @@ func planOrdinary(ctx context.Context, host compiler.CompilerHost, root string, 
 			slices.Sort(plan.files[i].rootConfigs)
 		}
 	}
+	sensitivity := host.FS().CaseSensitivity()
+	plan.ownedByKey = make(map[tspath.PathKey]string, len(plan.files))
 	for _, file := range plan.files {
 		if file.owner != nil {
 			plan.owners[file.path] = file.owner
+			plan.ownedByKey[sensitivity.PathKey(tspath.RootedPathFromAbsolute(file.path))] = file.path
 		}
 	}
 	return plan, nil
