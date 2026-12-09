@@ -15,7 +15,6 @@ import (
 	"github.com/bigbizze/lintai/internal/tsgo/internal/ast"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/checker"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/jsnum"
-	"github.com/bigbizze/lintai/internal/tsgo/internal/tspath"
 )
 
 const (
@@ -332,7 +331,8 @@ func (e *extractor) typeLocation(t *checker.Type) *SourceLocation {
 		return nil
 	}
 	file := ast.GetSourceFileOfNode(shape.nameDecl)
-	if file == nil || file.IsDeclarationFile || !isWithinRoot(e.workspaceRoot, file.FileName().AsString()) || e.relativePath(file.FileName().AsString()) != shape.origin {
+	info := e.fileInfo(file)
+	if shape.originKind != OriginKindSourceFile || info.class != fileWorkspaceSource || info.physical != shape.origin {
 		return nil
 	}
 	nameNode := ast.GetNameOfDeclaration(shape.nameDecl)
@@ -799,9 +799,17 @@ func (e *extractor) classOrInterfaceShape(shape *typeShape, t *checker.Type, tar
 	}
 	external := len(declarations) > 0
 	for _, declaration := range declarations {
-		owner := e.declarationOwner(declaration)
-		expand = expand && owner == ownerWorkspace
-		external = external && owner == ownerExternal
+		class := e.fileInfo(ast.GetSourceFileOfNode(declaration)).class
+		if class == fileWorkspaceSource {
+			for parent := declaration.Parent; parent != nil; parent = parent.Parent {
+				if ast.IsModuleDeclaration(parent) && (ast.IsStringLiteral(parent.Name()) || ast.IsGlobalScopeAugmentation(parent)) {
+					class = 0
+					break
+				}
+			}
+		}
+		expand = expand && class == fileWorkspaceSource
+		external = external && (class == filePackage || class == fileLib)
 	}
 	if !expand {
 		if external {
@@ -973,80 +981,6 @@ func sortProps(props []shapeProp) {
 	slices.SortFunc(props, func(a, b shapeProp) int { return strings.Compare(a.name, b.name) })
 }
 
-// Owners of a declaration, for property expansion.
-const (
-	// ownerOther is any other file, such as a workspace declaration file, a
-	// workspace declaration in an ambient block, or a file whose path does
-	// not resolve.
-	ownerOther = iota
-	// ownerWorkspace is a workspace source file, outside ambient module and
-	// declare global blocks.
-	ownerWorkspace
-	// ownerExternal is a default library file or a file of an installed
-	// dependency.
-	ownerExternal
-)
-
-func (e *extractor) declarationOwner(decl *ast.Node) int {
-	owner := e.fileOwner(ast.GetSourceFileOfNode(decl))
-	if owner != ownerWorkspace {
-		return owner
-	}
-	for parent := decl.Parent; parent != nil; parent = parent.Parent {
-		if ast.IsModuleDeclaration(parent) && (ast.IsStringLiteral(parent.Name()) || ast.IsGlobalScopeAugmentation(parent)) {
-			return ownerOther
-		}
-	}
-	return ownerWorkspace
-}
-
-// fileOwner classifies a file by its resolved path, so a dependency link to
-// a workspace package's source is workspace source, and an installed
-// dependency inside the workspace is not.
-func (e *extractor) fileOwner(file *ast.SourceFile) int {
-	if file == nil {
-		return ownerOther
-	}
-	if owner, ok := e.fileOwners[file]; ok {
-		return owner
-	}
-	owner := e.resolveFileOwner(file)
-	if e.fileOwners == nil {
-		e.fileOwners = make(map[*ast.SourceFile]int)
-	}
-	e.fileOwners[file] = owner
-	return owner
-}
-
-func (e *extractor) resolveFileOwner(file *ast.SourceFile) int {
-	if e.program.IsSourceFileDefaultLibrary(file.PathKey()) {
-		return ownerExternal
-	}
-	path := e.realPath(file.FileName().AsPath())
-	if e.realWorkspaceRoot == "" {
-		e.realWorkspaceRoot = e.realPath(tspath.RootedPathFromAbsolute(e.workspaceRoot))
-	}
-	inside := isWithinRoot(e.realWorkspaceRoot, path)
-	rest := path
-	if inside {
-		rest = strings.TrimPrefix(path, strings.TrimSuffix(e.realWorkspaceRoot, "/"))
-	}
-	switch {
-	case strings.Contains(rest+"/", "/node_modules/"):
-		return ownerExternal
-	case inside && !file.IsDeclarationFile:
-		return ownerWorkspace
-	default:
-		return ownerOther
-	}
-}
-
-// realPath resolves a path through the compiler's file system, so
-// ownership uses the link target that the snapshot observed.
-func (e *extractor) realPath(path tspath.RootedPath) string {
-	return normalizeSlash(e.host.FS().Realpath(path).AsString())
-}
-
 // setOther makes a shape /other. The key has the text of the type and the
 // declaration of its symbol, if it has one, so two unique symbol types
 // with one name in two files get two IDs. An alias of an /other type keeps
@@ -1162,7 +1096,7 @@ func (e *extractor) declarationOrigin(decl *ast.Node) (string, string) {
 	if file == nil {
 		return "", ""
 	}
-	return OriginKindSourceFile, e.relativePath(file.FileName().AsString())
+	return OriginKindSourceFile, e.fileInfo(file).physical
 }
 
 func (e *extractor) declarationIDs(declarations []*ast.Node) []string {
