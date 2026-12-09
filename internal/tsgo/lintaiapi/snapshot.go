@@ -1773,9 +1773,7 @@ func (e *extractor) walkFacts(node *ast.Node, currentFunction *functionState, or
 		if record != nil && node.Body() != nil && e.operations.functionRefs && createsFunctionValue(node) {
 			ref := e.recordFnRef(e.callSourceFor(node, currentFunction), record, node)
 			if slot, ok := e.pendingArguments[node]; ok {
-				e.argumentFunctions = append(e.argumentFunctions, ArgumentFunction{
-					Site: slot.site, Index: slot.index, Ref: ref, Target: record.SemanticKey,
-				})
+				e.argumentFunctions = append(e.argumentFunctions, ArgumentFunction{Site: slot.site, Index: slot.index, Ref: ref})
 			}
 		}
 	}
@@ -2608,9 +2606,7 @@ func (e *extractor) matchFnRef(node *ast.Node, currentFunction *functionState, o
 	}
 	ref := e.recordFnRef(e.callSourceFor(reference, currentFunction), target, reference)
 	if slot, ok := e.pendingArguments[reference]; ok && e.certainBindingTarget(symbol) == target {
-		e.argumentFunctions = append(e.argumentFunctions, ArgumentFunction{
-			Site: slot.site, Index: slot.index, Ref: ref, Target: target.SemanticKey,
-		})
+		e.argumentFunctions = append(e.argumentFunctions, ArgumentFunction{Site: slot.site, Index: slot.index, Ref: ref})
 	}
 }
 

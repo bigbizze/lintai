@@ -16,12 +16,11 @@ type ParameterUse struct {
 }
 
 // ArgumentFunction binds a runtime argument of a call edge to a collected
-// function. Ref is the fn_ref site of the argument, and Target its function.
+// function. Ref is the fn_ref site of the argument.
 type ArgumentFunction struct {
-	Site   string
-	Index  int
-	Ref    string
-	Target string
+	Site  string
+	Index int
+	Ref   string
 }
 
 // ArgumentParameter binds a runtime argument of a call edge to eligible
@@ -356,7 +355,7 @@ func sortCallbackBindings(snap *Snapshot) {
 	slices.SortFunc(snap.ParameterEscapes, use)
 	snap.ParameterEscapes = slices.Compact(snap.ParameterEscapes)
 	slices.SortFunc(snap.ArgumentFunctions, func(a, b ArgumentFunction) int {
-		return cmp.Or(strings.Compare(a.Site, b.Site), cmp.Compare(a.Index, b.Index), strings.Compare(a.Ref, b.Ref), strings.Compare(a.Target, b.Target))
+		return cmp.Or(strings.Compare(a.Site, b.Site), cmp.Compare(a.Index, b.Index), strings.Compare(a.Ref, b.Ref))
 	})
 	snap.ArgumentFunctions = slices.Compact(snap.ArgumentFunctions)
 	slices.SortFunc(snap.ArgumentParameters, func(a, b ArgumentParameter) int {
