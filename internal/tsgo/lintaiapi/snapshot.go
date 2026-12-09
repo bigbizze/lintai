@@ -561,7 +561,6 @@ type extractor struct {
 	typeIDs                     map[*checker.Type]string
 	typeKeys                    map[typeKeyAt]typeKeyResult
 	typeFactSeen                map[*checker.Type]struct{}
-	typeFactIDSeen              map[string]struct{}
 	typeStructureVisits         int
 	typeShapes                  map[*checker.Type]*typeShape
 	typeTruncated               map[*checker.Type]struct{}
@@ -1134,7 +1133,6 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 		typeIDs:        make(map[*checker.Type]string),
 		typeKeys:       make(map[typeKeyAt]typeKeyResult),
 		typeFactSeen:   make(map[*checker.Type]struct{}),
-		typeFactIDSeen: make(map[string]struct{}),
 		typeShapes:     make(map[*checker.Type]*typeShape),
 		typeTruncated:  make(map[*checker.Type]struct{}),
 		timing:         timing,
