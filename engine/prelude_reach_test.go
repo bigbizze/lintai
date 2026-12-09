@@ -97,7 +97,7 @@ func TestTypeOpacityPolicyAcceptsLibraryLeavesAndChecksArguments(t *testing.T) {
 		}
 		add("type_named", facts.String(id), facts.String("lib"), facts.String(name))
 		add("type_origin_kind", facts.String(id), facts.Name("lib"))
-		add("type_incomplete", facts.String(id), facts.Name("members_omitted"))
+		add("type_incomplete", facts.String(id), facts.Name("external_members"))
 	}
 	add("type_arg", facts.String("promise-hidden"), facts.Number(0), facts.String("array-hidden"))
 	add("type_arg", facts.String("array-hidden"), facts.Number(0), facts.String("hidden"))
@@ -116,8 +116,8 @@ Decl permitted_opaque_leaf(Type).
 permitted_opaque_leaf(T) :- ts.type_named(T, "lib", "Promise"), ts.type_origin_kind(T, /lib).
 permitted_opaque_leaf(T) :- ts.type_named(T, "lib", "Array"), ts.type_origin_kind(T, /lib).
 Decl disallowed_incomplete(Type).
-disallowed_incomplete(T) :- ts.type_incomplete(T, Reason), Reason != /members_omitted.
-disallowed_incomplete(T) :- ts.type_incomplete(T, /members_omitted), !permitted_opaque_leaf(T).
+disallowed_incomplete(T) :- ts.type_incomplete(T, Reason), Reason != /external_members.
+disallowed_incomplete(T) :- ts.type_incomplete(T, /external_members), !permitted_opaque_leaf(T).
 Decl reaches_disallowed_incomplete(Type).
 reaches_disallowed_incomplete(T) :- disallowed_incomplete(T).
 reaches_disallowed_incomplete(T) :- ts.type_child(T, Child), reaches_disallowed_incomplete(Child).

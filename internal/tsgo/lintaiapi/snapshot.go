@@ -498,6 +498,8 @@ type extractor struct {
 	sourceFilePaths             map[*ast.SourceFile]sourceFilePath
 	callDeclarationObservations []callDeclarationObservation
 	workspaceRoot               string
+	realWorkspaceRoot           string
+	fileOwners                  map[*ast.SourceFile]int
 	host                        compiler.CompilerHost
 	program                     *compiler.Program
 	resolver                    module.Resolver

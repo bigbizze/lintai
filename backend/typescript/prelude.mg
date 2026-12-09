@@ -115,6 +115,11 @@ type_contains(T, D) :- type_child(T, C), type_contains(C, D).
 Decl type_reaches_incomplete(Type).
 type_reaches_incomplete(T) :- type_incomplete(T, _).
 type_reaches_incomplete(T) :- type_child(T, C), type_reaches_incomplete(C).
+Decl type_contents_unknown(Type).
+type_contents_unknown(T) :- type_incomplete(T, R), R != /methods_omitted .
+Decl type_reaches_unknown_contents(Type).
+type_reaches_unknown_contents(T) :- type_contents_unknown(T).
+type_reaches_unknown_contents(T) :- type_child(T, C), type_reaches_unknown_contents(C).
 Decl type_assertion_cast(Site).
 type_assertion_cast(Site) :- type_assertion(Site, /as), !type_assertion_const(Site).
 type_assertion_cast(Site) :- type_assertion(Site, /angle_bracket), !type_assertion_const(Site).

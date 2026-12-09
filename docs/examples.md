@@ -645,9 +645,9 @@ export function loadUser(input: { db: Db; id: string }): Promise<string> {
 
 The rule reports `loadUser` with `Db` from `src/infra/db.ts`.
 
-`type_contains` does not look into every part of a type. The strict variant also reports a signature that reaches a type with an incomplete marker (`type_incomplete`), or whose signature evidence is incomplete. Class, interface and enum members are not expanded, but the named type receives `/members_omitted`, so the strict rule catches a parameter or return type using it. This marker does not claim that a forbidden member exists or expose that member's type.
+`type_contains` does not look into every part of a type. The strict variant also reports a signature that reaches a type with an incomplete marker (`type_incomplete`), or whose signature evidence is incomplete. A class or interface that has no type parameters or arguments and is declared only in workspace source files has its data properties and accessors listed. It receives `/methods_omitted` when only methods are left out, and `/members_omitted` when a field with a private name such as `#secret` is left out. The members of other classes, interfaces and enums are not expanded, but the named type receives `/members_omitted`, or `/external_members` when every declaration is in the default library or in a package, so the strict rule catches a parameter or return type using it. These markers do not claim that a forbidden member exists or expose that member's type.
 
-Strict completeness also reaches default library interfaces. Ordinary `Promise<T>` and `T[]` use the library interfaces `Promise` and `Array`, which receive `/members_omitted`; a strict rule therefore reports these common wrappers even when `T` is fully represented. The rule below treats every incomplete type as a result, so it is intentionally conservative.
+Strict completeness also reaches default library interfaces. Ordinary `Promise<T>` and `T[]` use the library interfaces `Promise` and `Array`, which receive `/external_members`; a strict rule therefore reports these common wrappers even when `T` is fully represented. The rule below treats every incomplete type as a result, so it is intentionally conservative.
 
 ```ts
 import { dl, rule } from "@lintai/sdk";
@@ -698,7 +698,7 @@ For example, `export function pick<K extends keyof Db>(key: K): Db[K]` is report
 
 The strict rule checks for signature problems after selecting each exported domain function. It reports omitted and unresolved signatures, as well as a missing return row when no marker explains it. It can also report an incomplete type from any parameter or return row that is present. These are different gaps: `type_reaches_incomplete` describes a collected type graph, while the signature markers and missing return check describe missing signature evidence. No `ts.signature_param` rows alone do not mean a signature is missing; a function can have zero parameters.
 
-A rule can make a narrower policy for known opaque leaves. The following helpers accept only the default library `Promise` and `Array` member-omission markers. Every other incompleteness reason remains a seed. Backward propagation still follows `type_child`, including the represented type arguments of those accepted wrappers:
+The prelude predicate `ts.type_reaches_unknown_contents(T)` ignores only `/methods_omitted`, so it still counts the external members of `Promise` and `Array`. A rule can make a narrower policy for known opaque leaves. The following helpers accept only the default library `Promise` and `Array` external-member markers. Every other incompleteness reason remains a seed. Backward propagation still follows `type_child`, including the represented type arguments of those accepted wrappers:
 
 ```mangle
 Decl permitted_opaque_leaf(Type).
@@ -706,23 +706,23 @@ permitted_opaque_leaf(T) :- ts.type_named(T, "lib", "Promise"), ts.type_origin_k
 permitted_opaque_leaf(T) :- ts.type_named(T, "lib", "Array"), ts.type_origin_kind(T, /lib).
 
 Decl disallowed_incomplete(Type).
-disallowed_incomplete(T) :- ts.type_incomplete(T, Reason), Reason != /members_omitted.
-disallowed_incomplete(T) :- ts.type_incomplete(T, /members_omitted), !permitted_opaque_leaf(T).
+disallowed_incomplete(T) :- ts.type_incomplete(T, Reason), Reason != /external_members.
+disallowed_incomplete(T) :- ts.type_incomplete(T, /external_members), !permitted_opaque_leaf(T).
 
 Decl reaches_disallowed_incomplete(Type).
 reaches_disallowed_incomplete(T) :- disallowed_incomplete(T).
 reaches_disallowed_incomplete(T) :- ts.type_child(T, Child), reaches_disallowed_incomplete(Child).
 ```
 
-Use `reaches_disallowed_incomplete(T)` in the type-graph violation rule in place of `ts.type_reaches_incomplete(T)`. Keep the signature issue rules as well. This ignores only `/members_omitted` on the two named library leaves. If `Promise<Hidden>` reaches an unaccepted opaque `Hidden` type, that marker still propagates through the `Promise` type argument to the signature. The policy does not mark `any`, `unknown`, unconstrained parameters, or unknown runtime values as safe; those need separate rule-specific handling when they matter.
+Use `reaches_disallowed_incomplete(T)` in the type-graph violation rule in place of `ts.type_reaches_incomplete(T)`. Keep the signature issue rules as well. This ignores only `/external_members` on the two named library leaves. If `Promise<Hidden>` reaches an unaccepted opaque `Hidden` type, that marker still propagates through the `Promise` type argument to the signature. The policy does not mark `any`, `unknown`, unconstrained parameters, or unknown runtime values as safe; those need separate rule-specific handling when they matter.
 
-This exception trusts all omitted members of those interfaces, including members added by workspace or dependency augmentations. An augmented `Promise<T>` can retain its library identity while gaining a forbidden member that this policy does not inspect. Keep its `/members_omitted` marker as a disallowed seed if that trust is unsuitable; matching the library origin does not prove that its declarations are unmodified.
+This exception trusts all omitted members of those interfaces, including members added by dependency augmentations. A `Promise<T>` that a package augments can retain its library name and origin while gaining a forbidden member that this policy does not inspect. Keep its `/external_members` marker as a disallowed seed if that trust is unsuitable; matching the library origin does not prove that its declarations are unmodified. A workspace augmentation gives the interface `/members_omitted`, which stays a disallowed seed.
 
 Caveats:
 
 - `type_contains` does not look into the call, construct or index signatures of an anonymous object type, so `{ [k: string]: Db }` is not reported by the first rule. The type has `ts.type_incomplete(T, /signatures)`, so the strict variant reports it.
 - `type_contains` does not look into type parameter constraints (`/constraint`), into conditional, mapped, indexed access and template literal types (`/other`, `/unsupported`), into types that are more than 16 levels deep (`/truncated`) or into types that two config groups compile with different structure (`/conflict`). Use `type_reaches_incomplete` to fail closed on these types.
-- `type_contains` does not look inside classes, interfaces or enums. If `User` is an interface with a property of type `Db`, a function that returns `User` is not reported by the first rule; the strict rule reports it through `/members_omitted`, without asserting that `Db` exists or emitting the member. A rule with a narrow opacity policy must keep `User` among its disallowed seeds unless it deliberately accepts that identity.
+- `type_contains` does not look inside enums, at methods, or inside classes and interfaces that have type parameters or a declaration outside workspace source files. If `User<T>` is a generic interface with a property of type `Db`, a function that returns `User<string>` is not reported by the first rule; the strict rule reports it through `/members_omitted`, without asserting that `Db` exists or emitting the member. A rule with a narrow opacity policy must keep `User` among its disallowed seeds unless it deliberately accepts that identity.
 - Default library `Promise` and `Array` interfaces also make the strict rule report ordinary wrappers. Use the rule-specific propagation above to accept selected opaque leaves while checking their represented arguments. An unmarked type such as `any` or `unknown` is not thereby known safe.
 - the checker erases some types before lintai sees them. `type Handle = Db` is `Db`, and `type UserId = string` is `/string`.
 - an `Origin` is a workspace-relative path only for types declared in workspace source files. A type from a package has the package name, so `lintai.glob(Origin, "src/infra/**")` does not match it.
@@ -821,14 +821,14 @@ export type { ValidationContext as CheckContext } from "./context";
 // packages/common/src/index.ts
 export * from "./validation";
 export type EventRef = { eventVersionId: number };
-export interface StationEvent { id: number }
+export interface StationEvent<T> { id: number; payload: T }
 ```
 
-The rule reports two results. `CheckContext` is a violation: the name reaches the entry through `export *` and a renamed re-export, `export_target` leads to the `ValidationContext` declaration in `context.ts`, and its `db` property is `Knex`, whose `type_named` origin is the package `"knex"`. `StationEvent` is indeterminate: it is an interface, so lintai does not expand its members and marks it `/members_omitted`, and the rule does not pretend that it is safe. `EventRef` gives nothing, because its structure is fully represented and contains no banned type. `Knex` is itself an interface with `/members_omitted`, so `CheckContext` is also uncertain, and `!violation(E, Name)` keeps it to one result.
+The rule reports two results. `CheckContext` is a violation: the name reaches the entry through `export *` and a renamed re-export, `export_target` leads to the `ValidationContext` declaration in `context.ts`, and its `db` property is `Knex`, whose `type_named` origin is the package `"knex"`. `StationEvent` is indeterminate: it is a generic interface, so lintai does not expand its members and marks it `/members_omitted`, and the rule does not pretend that it is safe. `EventRef` gives nothing, because its structure is fully represented and contains no banned type. `Knex` is itself a package interface with `/external_members`, which `type_reaches_incomplete` also counts, so `CheckContext` is also uncertain, and `!violation(E, Name)` keeps it to one result.
 
 The rule classifies types by package origin, not by type id. Two installed copies of `knex` have different type ids but both have the origin `"knex"`, so the rule matches both. A workspace type that happens to be called `Knex` is not a package type and does not match.
 
-Expect more indeterminate results than violations at first. `Promise<T>`, `T[]` and other library interfaces are also marked `/members_omitted`, so `export function load(): Promise<EventRef>` is indeterminate. To accept those wrappers while still checking their type arguments, use the narrower helpers from section 15 in place of `type_reaches_incomplete`. In the other direction, `any`, `unknown` and an unconstrained type parameter carry no marker, so `{ db: any }` gives no result even though nothing proves it safe. Handle them in a separate rule if they matter to you.
+Expect more indeterminate results than violations at first. `Promise<T>`, `T[]` and other library interfaces are marked `/external_members`, so `export function load(): Promise<EventRef>` is indeterminate. To accept those wrappers while still checking their type arguments, use the narrower helpers from section 15 in place of `type_reaches_incomplete`. In the other direction, `any`, `unknown` and an unconstrained type parameter carry no marker, so `{ db: any }` gives no result even though nothing proves it safe. Handle them in a separate rule if they matter to you.
 
 `--severity` and linter levels apply to a whole rule, not to one predicate. To keep violations as errors and make uncertainty a warning, move `indeterminate` and `inventory_incomplete` into a second rule file, and share the Datalog through a `dl` fragment in a helper module, that is, a file with no default export.
 

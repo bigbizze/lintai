@@ -1048,7 +1048,7 @@ Decl type_param_name(Type, Name)
 Decl type_prop(Type, Name, PropertyType)
   descr [
     extensional(),
-    doc("Represented anonymous-object property; omitted class/interface members are explicitly marked."),
+    doc("Property of an anonymous object type, or of a class or interface with no type parameters or arguments whose declarations are all in workspace source. Methods are listed only for anonymous object types; omitted members are marked in type_incomplete."),
     arg(Type, "Type"),
     arg_role(Type, "entity"),
     arg_report_support(Type, "optional"),
@@ -1129,7 +1129,7 @@ Decl type_sig_returns(Type, ReturnType)
 Decl type_incomplete(Type, Reason)
   descr [
     extensional(),
-    doc("/truncated, /unsupported, /signatures, /constraint, /conflict or /members_omitted."),
+    doc("/truncated, /unsupported, /signatures, /constraint, /conflict, /members_omitted, /methods_omitted or /external_members."),
     arg(Type, "Type"),
     arg_role(Type, "entity"),
     arg_report_support(Type, "optional"),
@@ -1140,7 +1140,9 @@ Decl type_incomplete(Type, Reason)
     arg_allowed_name(Reason, "signatures"),
     arg_allowed_name(Reason, "constraint"),
     arg_allowed_name(Reason, "conflict"),
-    arg_allowed_name(Reason, "members_omitted")
+    arg_allowed_name(Reason, "members_omitted"),
+    arg_allowed_name(Reason, "methods_omitted"),
+    arg_allowed_name(Reason, "external_members")
   ].
 
 Decl type_display(Type, Text)

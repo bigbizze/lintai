@@ -439,15 +439,33 @@ Argument rows describe each fixed parameter slot of the `call_edge` target, befo
 | `ts.type_member/2` | `Type:E?, Member:E?` | Unordered union/intersection membership. |
 | `ts.type_literal/3` | `Type:E?, Kind:N, Value:L` | Literal kind /string, /number, /bigint or /boolean plus payload. A bigint decimal string is not confused with an ordinary string literal. |
 | `ts.type_param_name/2` | `Type:E?, Name:S` | Descriptive type-parameter name; declaration identity distinguishes parameters. |
-| `ts.type_prop/3` | `Type:E?, Name:S, PropertyType:E?` | Represented anonymous-object property; omitted class/interface members are explicitly marked. |
+| `ts.type_prop/3` | `Type:E?, Name:S, PropertyType:E?` | Property of an anonymous object type, or of a class or interface with no type parameters or arguments whose declarations are all in workspace source. Methods are listed only for anonymous object types; omitted members are marked in type_incomplete. |
 | `ts.type_prop_optional/2` | `Type:E?, Name:S` | Known optional property in represented structure. |
 | `ts.type_prop_readonly/2` | `Type:E?, Name:S` | Known readonly property in represented structure. |
 | `ts.type_sig_param/3` | `Type:E?, Position:I, ParameterType:E?` | Parameter of a represented structural /function type, not a function-declaration signature observation. |
 | `ts.type_sig_param_optional/2` | `Type:E?, Position:I` | Known optional structural function-type parameter. |
 | `ts.type_sig_param_rest/2` | `Type:E?, Position:I` | Known rest structural function-type parameter. |
 | `ts.type_sig_returns/2` | `Type:E?, ReturnType:E?` | Return of a represented structural /function type. A function type marked /conflict in `ts.type_incomplete` may have no return row. |
-| `ts.type_incomplete/2` | `Type:E?, Reason:N` | /truncated, /unsupported, /signatures, /constraint, /conflict or /members_omitted. |
+| `ts.type_incomplete/2` | `Type:E?, Reason:N` | /truncated, /unsupported, /signatures, /constraint, /conflict, /members_omitted, /methods_omitted or /external_members. A class or interface has at most one of the last three; see below. |
 | `ts.type_display/2` | `Type:E?, Text:S` | Canonical presentation candidate under section 7.4; not a supported semantic matcher. |
+
+A class or interface type gets `ts.type_prop` rows when it has no type parameters of its own or from an enclosing declaration, it is not specialized with type arguments (including the checker's implicit `this` argument), it is not an enum, and every declaration of its symbol is in a workspace source file. A declaration in the default library, in a dependency, in a declaration file, or inside a `declare module` or `declare global` block prevents expansion. File ownership is decided after resolving symlinks, so a dependency link to a workspace package's source counts as workspace source. The rows list instance data properties and accessors, including `private`, `protected`, optional and `readonly` members, with inherited members from base types. Methods, static members and members with private (`#name`) or `unique symbol` names are not listed for these types. Anonymous object types still list method properties. A type alias that the checker erases is classified under the name of its target; an alias that the checker keeps is named after the alias and classified from its target.
+
+A class or interface type has at most one of these `ts.type_incomplete` reasons:
+
+| Reason | Meaning |
+|---|---|
+| `/methods_omitted` | An expanded type omitted methods, but no data properties or accessors. A type with only methods has no property rows. |
+| `/members_omitted` | The type omitted a data property or accessor, or its members are not listed and not every declaration is in the default library or a dependency. This covers generic workspace types, workspace declaration files, augmented types and private-name fields. |
+| `/external_members` | Members are not listed, and every declaration is in the default library or a dependency file. This describes origin, not completeness: a dependency interface can inherit a workspace property through a workspace augmentation of its base. |
+
+`/signatures` is independent of these reasons. A truncated type keeps `/members_omitted` or `/external_members` beside `/truncated`. Observations that disagree merge to `/conflict` alone, with no property rows.
+
+#### Known limits of the type relations
+
+- Generic classes and interfaces stay unlisted. In `interface Envelope<T> { approval: Approved; payload: T }`, `Envelope<string>` keeps `/members_omitted`, so a strict rule reports "cannot tell" for it.
+- Per-type cost is not bounded. The rules above bound which types are expanded, not the cost of one type. A single declared property with a very large mapped or conditional type can still be slow to key.
+- `type_contains` is slower on type-heavy code, because expanded types make the graph denser.
 
 ### A.6 Declaration metadata and optional evidence
 
@@ -563,12 +581,16 @@ These helpers derive from base facts and inherit their reporting support. Except
 | `ts.type_child(Type, Child)` | Union of represented type argument/member/property/function-signature child edges. |
 | `ts.type_contains(Type, Inner)` | One-or-more-step closure of type_child; respects the producer's explicit structural limits. |
 | `ts.type_reaches_incomplete(Type)` | The type itself or a represented descendant has type-incomplete evidence. |
+| `ts.type_contents_unknown(Type)` | The type has a `type_incomplete` reason other than `/methods_omitted`. |
+| `ts.type_reaches_unknown_contents(Type)` | The type itself or a represented descendant has `type_contents_unknown`: some reachable type might hold a value that the type graph does not show. |
 | `ts.type_assertion_cast(Site)` | Non-const `/as`, `/angle_bracket` or `/jsdoc_type` assertion: the forms that replace the operand type with a written type without an assignability check. |
 | `ts.type_is_promise(Type)` | Named `Promise` with origin kind `/lib`, not a same-spelled ambient module/type. |
 | `ts.signature_returns_awaited(Signature, Type)` | One library-Promise layer removed from that signature's return, otherwise that return itself. |
 
 
 All-pairs closures may be quadratic; target-oriented helpers propagate backward instead.
+
+A strict rule that asks whether a parameter type `P` holds a value of type `X` reports a finding when `ts.type_contains(P, X)` holds, and reports "cannot tell" when `ts.type_reaches_unknown_contents(P)` holds and `ts.type_contains(P, X)` does not. A positive match takes precedence: `Approved[]` reaches `Approved` through its type argument although the members of `Array` are external. The predicate interprets recorded omissions; it does not certify that the checker models every TypeScript construct. `type_reaches_incomplete` still counts every reason.
 
 `owner_reaches_unbound_call` is the per-caller form of `owner_reaches_unresolved`. A parameter call is unresolved inside its function, but a caller that binds the argument at a `call_edge` does not inherit it: the binding guarantees an `fn_ref` from the caller to the bound function, so strict helpers that follow references, such as `owner_reaches_ambient_strict`, attribute what that function reaches to the caller.
 

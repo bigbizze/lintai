@@ -104,6 +104,7 @@ export const bound = apply(helper);
 		"ts.signature_incomplete": "no known source-level witness for a missing checker signature or type slot",
 	}
 	coverage := map[string]int{}
+	reasons := map[facts.Value]bool{}
 	fixturesRun := 0
 	var description facts.ProducerDescription
 	for _, fixture := range fixtures {
@@ -150,6 +151,11 @@ export const bound = apply(helper);
 				}
 				coverage[predicate.Name]++
 				populated++
+				if predicate.Name == "ts.type_incomplete" {
+					for _, row := range want {
+						reasons[row[1]] = true
+					}
+				}
 				// A preceding selection must not supply tracking keys to this one.
 				producer.current = nil
 				selected, err := inspectEmission(context.Background(), producer, backend.CollectionRequest{WorkspaceRoot: fixture.root, Predicates: []facts.Predicate{predicate}})
@@ -190,6 +196,11 @@ export const bound = apply(helper);
 			} else {
 				t.Errorf("no fixture populated %s", name)
 			}
+		}
+	}
+	for _, reason := range []string{"methods_omitted", "external_members"} {
+		if !reasons[facts.Name(reason)] {
+			t.Errorf("no fixture populated ts.type_incomplete with /%s", reason)
 		}
 	}
 	for name := range exemptions {
