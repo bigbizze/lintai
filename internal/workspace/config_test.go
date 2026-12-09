@@ -167,9 +167,9 @@ func TestConfigLocations(t *testing.T) {
 			{"option", "a", "/writes/0", `{ file = "x", name = "y" }`}, {"option", "a", "/writes/0/name", `"y"`},
 			{"rule", "a", "", `[rule."a"]`}, {"entry", "", "x", ""},
 		}},
-		{name: "options subtable with a multi-line array", contents: "[rule.\"a\".options]\nwrites = [\n  { file = \"x\" },\n  \"s\", # comment ]\n]\n", lookups: []lookup{
-			{"option", "a", "/writes/0", `{ file = "x" }`}, {"option", "a", "/writes/1", `"s"`},
-			{"option", "a", "/writes", "[\n  { file = \"x\" },\n  \"s\", # comment ]\n]"},
+		{name: "options subtable with a multi-line array", contents: "[rule.\"a\".options]\nwrites = [\n  { file = \"}\" },\n  \"s]\", # comment ]\n]\n", lookups: []lookup{
+			{"option", "a", "/writes/0", `{ file = "}" }`}, {"option", "a", "/writes/1", `"s]"`},
+			{"option", "a", "/writes", "[\n  { file = \"}\" },\n  \"s]\", # comment ]\n]"},
 			{"option", "a", "", `[rule."a".options]`}, {"rule", "a", "", `[rule."a".options]`},
 		}},
 		{name: "dotted keys", contents: "rule.\"a\".options.globs = [\"x\"]\n", lookups: []lookup{
@@ -192,9 +192,9 @@ func TestConfigLocations(t *testing.T) {
 		{name: "entries", contents: "[rules]\nentries = [\"one.ts\", \"two.ts\"]\n", lookups: []lookup{
 			{"entry", "", "one.ts", `"one.ts"`}, {"entry", "", "two.ts", `"two.ts"`}, {"entry", "", "three.ts", "entries"},
 		}},
-		{name: "position parser failure", contents: "\xef\xbb\xbf[rule.\"a\".options]\nx = 1\n", lookups: []lookup{
-			{"option", "a", "/x", ""}, {"rule", "a", "", ""},
-		}},
+		{name: "UTF-8 BOM", contents: "\xef\xbb\xbf[rule.\"a\".options]\nx = 1\n", lookups: []lookup{
+			{"option", "a", "/x", "1"}, {"rule", "a", "", `[rule."a".options]`},
+		}, ranges: map[string]Range{"/x": {2, 5, 2, 6}, "": {1, 1, 1, 19}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -227,6 +227,13 @@ func TestConfigLocations(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("position parser failure", func(t *testing.T) {
+		locations := indexConfigLocations("lintai.toml", []byte("[rule.\"a\".options]\nx = 1\ny = = 2\n"))
+		if locations.File != "" {
+			t.Fatalf("locations.File = %q, want empty on position parser failure", locations.File)
+		}
+	})
 
 	t.Run("directory link", func(t *testing.T) {
 		root := t.TempDir()

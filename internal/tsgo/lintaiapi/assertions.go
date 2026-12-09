@@ -49,14 +49,7 @@ func (e *extractor) collectTypeAssertion(node *ast.Node, owner *functionState, o
 	if !e.validateOrigin(origin, "collectTypeAssertion", node) {
 		return
 	}
-	file := ast.GetSourceFileOfNode(node)
-	if file == nil {
-		return
-	}
 	key := e.registerSite(node, e.callSourceFor(node, owner))
-	if key == "" {
-		return
-	}
 	// A JSDoc cast can wrap an assertion of the same kind and span. Both
 	// nodes have one site ID; keep the outer one, which is visited first.
 	if _, ok := e.typeAssertionKeys[key]; ok {
@@ -66,14 +59,10 @@ func (e *extractor) collectTypeAssertion(node *ast.Node, owner *functionState, o
 		e.typeAssertionKeys = make(map[string]struct{})
 	}
 	e.typeAssertionKeys[key] = struct{}{}
-	location := e.nodeLocation(file, node)
 	item := TypeAssertion{
-		EntityID:    key,
-		SemanticKey: key,
-		FilePath:    location.File,
-		Form:        assertionForm(node),
-		Const:       ast.IsConstAssertion(node),
-		Range:       location,
+		Site:  key,
+		Form:  assertionForm(node),
+		Const: ast.IsConstAssertion(node),
 	}
 	// Wrappers that share this site ID are the same site; the operand is the
 	// first assertion with a different ID.

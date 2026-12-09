@@ -2,6 +2,8 @@ package engine
 
 import (
 	"fmt"
+	"sort"
+	"strings"
 	"testing"
 
 	"codeberg.org/TauCeti/mangle-go/ast"
@@ -130,5 +132,65 @@ violation(Fn) :- ts.fn_signature(Fn, Sig), ts.signature_param(Sig, _, T), reache
 	}
 	if len(violations) != 1 || violations[0].anchor != "ts:fn:hidden" {
 		t.Fatalf("opacity policy violations: %v", violations)
+	}
+}
+
+// type_reaches_unknown_contents ignores only omitted methods. A strict rule
+// reports a positive match first and "cannot tell" only without one.
+func TestTypeReachesUnknownContents(t *testing.T) {
+	var items []testFact
+	add := func(relation string, values ...facts.Value) {
+		items = append(items, testFact{Relation: relation, Values: values})
+	}
+	for i, name := range []string{"methods", "omitted", "array", "nested"} {
+		fn := "fn:" + name
+		sig := "sig:" + name
+		add("fn", facts.String(fn), facts.String("src/use.ts"), facts.String(name))
+		add("fn_signature", facts.String(fn), facts.String(sig))
+		add("signature_param", facts.String(sig), facts.Number(0), facts.String("type:"+name))
+		add("location", facts.String(fn), facts.String("src/use.ts"), facts.Number(int64(i+1)), facts.Number(1), facts.Number(int64(i+1)), facts.Number(2))
+	}
+	add("type_incomplete", facts.String("type:methods"), facts.Name("methods_omitted"))
+	add("type_incomplete", facts.String("type:omitted"), facts.Name("members_omitted"))
+	add("type_incomplete", facts.String("type:array"), facts.Name("external_members"))
+	add("type_arg", facts.String("type:array"), facts.Number(0), facts.String("type:approved"))
+	add("type_named", facts.String("type:approved"), facts.String("src/model.ts"), facts.String("Approved"))
+	add("type_prop", facts.String("type:nested"), facts.String("inner"), facts.String("type:omitted"))
+
+	items, anchors, reportable := qualifyTestFacts(t, items)
+	base, err := testStore(items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog, schemaDecls := typeScriptCatalogForTest(t)
+	output := runtime.ProgramOutput{Text: `
+Decl param(Fn, Name, T).
+param(Fn, Name, T) :- ts.fn(Fn, _, Name), ts.fn_signature(Fn, Sig), ts.signature_param(Sig, 0, T).
+Decl approved(T).
+approved(T) :- ts.type_named(T, _, "Approved").
+Decl holds(Fn, Name).
+holds(Fn, Name) :- param(Fn, Name, T), ts.type_contains(T, A), approved(A).
+Decl unknown(Fn, Name).
+unknown(Fn, Name) :- param(Fn, Name, T), ts.type_reaches_unknown_contents(T).
+Decl cannot_tell(Fn, Name).
+cannot_tell(Fn, Name) :- unknown(Fn, Name), !holds(Fn, Name).
+`}
+	violations, perr := evaluateProgram(base, catalog, schemaDecls, anchors, reportable, []string{"ts"}, output, []string{"holds", "unknown", "cannot_tell"}, nil, evalOptions{})
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	got := map[string][]string{}
+	for _, item := range violations {
+		got[item.predicate] = append(got[item.predicate], strings.TrimPrefix(item.anchor, "ts:fn:"))
+	}
+	for assertion, want := range map[string]string{
+		"holds":       "array",
+		"unknown":     "array,nested,omitted",
+		"cannot_tell": "nested,omitted",
+	} {
+		sort.Strings(got[assertion])
+		if strings.Join(got[assertion], ",") != want {
+			t.Errorf("%s: got %v, want %s", assertion, got[assertion], want)
+		}
 	}
 }

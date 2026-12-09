@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"bytes"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -105,6 +106,7 @@ func indexConfigLocations(file string, data []byte) (locations ConfigLocations) 
 			locations = ConfigLocations{}
 		}
 	}()
+	data = bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf})
 	indexer := locationIndexer{
 		data:    data,
 		lines:   lineStarts(data),
@@ -225,7 +227,7 @@ func (x *locationIndexer) headerBounds(first, last *unstable.Node, brackets int)
 	return start, end
 }
 
-func (x *locationIndexer) keyValue(prefix []string, expression *unstable.Node) {
+func (x *locationIndexer) keyValue(prefix []string, expression *unstable.Node) int {
 	path, first, last := keyPath(expression.Key())
 	full := append(append([]string{}, prefix...), path...)
 	keyStart := int(first.Raw.Offset)
@@ -235,7 +237,7 @@ func (x *locationIndexer) keyValue(prefix []string, expression *unstable.Node) {
 		x.entriesKey = &keyRange
 	}
 	start := x.valueStart(int(last.Raw.Offset + last.Raw.Length))
-	x.value(full, expression.Value(), start)
+	return x.value(full, expression.Value(), start)
 }
 
 // valueStart skips the '=' after a key.
@@ -285,20 +287,21 @@ func (x *locationIndexer) value(path []string, node *unstable.Node, start int) i
 			}
 			index++
 		}
-		end = x.containerEnd(start)
+		end = x.closeAt(position, ']')
 	case unstable.InlineTable:
 		if x.data[start] != '{' {
 			x.failed = true
 			return len(x.data)
 		}
+		position := start + 1
 		children := node.Children()
 		for children.Next() {
 			child := children.Node()
 			if child.Kind == unstable.KeyValue {
-				x.keyValue(path, child)
+				position = x.keyValue(path, child)
 			}
 		}
-		end = x.containerEnd(start)
+		end = x.closeAt(position, '}')
 	default:
 		start = int(node.Raw.Offset)
 		end = int(node.Raw.Offset + node.Raw.Length)
@@ -327,67 +330,14 @@ func (x *locationIndexer) skipFill(position int) int {
 	return position
 }
 
-// containerEnd returns the offset after the bracket that closes the array or
-// inline table that starts at start. It skips strings and comments.
-func (x *locationIndexer) containerEnd(start int) int {
-	depth := 0
-	position := start
-	for position < len(x.data) {
-		switch character := x.data[position]; character {
-		case '[', '{':
-			depth++
-			position++
-		case ']', '}':
-			depth--
-			position++
-			if depth == 0 {
-				return position
-			}
-		case '#':
-			for position < len(x.data) && x.data[position] != '\n' {
-				position++
-			}
-		case '"', '\'':
-			position = x.stringEnd(position)
-		default:
-			position++
-		}
+// closeAt skips fill after the last container child and consumes closing.
+func (x *locationIndexer) closeAt(position int, closing byte) int {
+	position = x.skipFill(position)
+	if position >= len(x.data) || x.data[position] != closing {
+		x.failed = true
+		return len(x.data)
 	}
-	x.failed = true
-	return len(x.data)
-}
-
-// stringEnd returns the offset after the TOML string that starts at start.
-func (x *locationIndexer) stringEnd(start int) int {
-	quote := x.data[start]
-	escapes := quote == '"'
-	delimiter := 1
-	if start+2 < len(x.data) && x.data[start+1] == quote && x.data[start+2] == quote {
-		delimiter = 3
-	}
-	position := start + delimiter
-	for position < len(x.data) {
-		character := x.data[position]
-		switch {
-		case escapes && character == '\\':
-			position += 2
-		case character == quote:
-			run := 0
-			for position+run < len(x.data) && x.data[position+run] == quote {
-				run++
-			}
-			if run >= delimiter {
-				// A multi-line string may end with up to two quotes of its
-				// content before its delimiter.
-				return position + run
-			}
-			position += run
-		default:
-			position++
-		}
-	}
-	x.failed = true
-	return len(x.data)
+	return position + 1
 }
 
 func isBlank(character byte) bool { return character == ' ' || character == '\t' }
