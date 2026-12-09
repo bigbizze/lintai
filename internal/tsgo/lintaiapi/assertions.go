@@ -87,7 +87,7 @@ func (e *extractor) collectTypeAssertion(node *ast.Node, owner *functionState, o
 			break
 		}
 	}
-	if e.operations.assertionTypes && !item.Const {
+	if e.operations.typeStructure && !item.Const {
 		e.resolveAssertionTypes(node, &item, origin)
 	}
 	e.typeAssertions = append(e.typeAssertions, item)
@@ -106,49 +106,6 @@ func (e *extractor) resolveAssertionTypes(node *ast.Node, item *TypeAssertion, o
 		target = e.checker.GetTypeFromTypeNode(node.Type())
 	}
 	source := e.checker.GetTypeAtLocation(node.Expression())
-	resolve := func(part string, t *checker.Type) string {
-		switch {
-		case t == nil:
-			item.Incomplete = append(item.Incomplete, TypeAssertionUncertainty{Part: part, Reason: "unsupported"})
-			return ""
-		case unresolvedType(t):
-			item.Incomplete = append(item.Incomplete, TypeAssertionUncertainty{Part: part, Reason: "unresolved"})
-			return ""
-		}
-		return e.emitFunctionType(t, origin)
-	}
-	item.Source = resolve("source", source)
-	item.Target = resolve("target", target)
-	if item.Target != "" && node.Type() != nil && e.typeNodeHasUnresolvedPart(node.Type()) {
-		item.Incomplete = append(item.Incomplete, TypeAssertionUncertainty{Part: "target", Reason: "unresolved"})
-	}
-}
-
-// typeNodeHasUnresolvedPart reports whether a reference inside a written
-// type resolves to an error type, as in Box<Missing>.
-func (e *extractor) typeNodeHasUnresolvedPart(typeNode *ast.Node) bool {
-	var visit func(node *ast.Node) bool
-	visit = func(node *ast.Node) bool {
-		switch node.Kind {
-		case ast.KindTypeReference, ast.KindTypeQuery, ast.KindImportType, ast.KindIndexedAccessType, ast.KindThisType:
-			if t := e.checker.GetTypeFromTypeNode(node); t != nil && unresolvedType(t) {
-				return true
-			}
-		}
-		return node.ForEachChild(visit)
-	}
-	return typeNode.ForEachChild(visit)
-}
-
-// unresolvedType matches the checker's error and unresolved intrinsic types
-// and its isErrorType alias rule. classifyType publishes them as /any.
-func unresolvedType(t *checker.Type) bool {
-	if t.Flags()&checker.TypeFlagsAny == 0 {
-		return false
-	}
-	if t.Alias() != nil {
-		return true
-	}
-	name := t.AsIntrinsicType().IntrinsicName()
-	return name == "error" || name == "unresolved"
+	item.Source = e.emitFunctionType(source, origin)
+	item.Target = e.emitFunctionType(target, origin)
 }

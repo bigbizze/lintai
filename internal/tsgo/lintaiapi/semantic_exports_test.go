@@ -306,7 +306,8 @@ export const Thing = 123;
 export class Joined {}
 export namespace Joined { export const member = 1; }
 export interface Merged { a: string }
-export interface Merged { b: number }`,
+export interface Merged { b: number }
+export namespace TypeOnly { export interface Inner { id: string } }`,
 	})
 	for _, item := range []struct{ space, kind string }{{SpaceType, "interface"}, {SpaceValue, "variable"}} {
 		binding := semanticExport(t, snapshot, "src/index.ts", "Thing", item.space)
@@ -324,6 +325,14 @@ export interface Merged { b: number }`,
 	}
 	if got := semanticExport(t, snapshot, "src/index.ts", "Merged", SpaceType); len(got.Targets) != 2 {
 		t.Fatalf("interface merge lost a declaration: %+v", got)
+	}
+	typeOnlyNS := semanticExport(t, snapshot, "src/index.ts", "TypeOnly", SpaceValue)
+	if len(typeOnlyNS.Targets) != 1 {
+		t.Fatalf("type-only namespace export: %+v", typeOnlyNS)
+	}
+	typeOnlyDecl := semanticDeclaration(t, snapshot, typeOnlyNS.Targets[0])
+	if len(typeOnlyDecl.Types) != 0 || !slices.Equal(typeOnlyDecl.TypeIncomplete, []DeclarationTypeUncertainty{{Space: SpaceValue, Reason: AssociationUnsupported}}) {
+		t.Fatalf("type-only namespace declaration type evidence: %+v", typeOnlyDecl)
 	}
 }
 
