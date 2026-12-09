@@ -54,13 +54,13 @@ Everything else is unchanged:
 
 A parameter `p` of a collected function `F` (that is, `e.functionNodes[F] != nil`) is eligible when all of these hold:
 
-1. Its name is an identifier, not a binding pattern. Require exactly one declaration on the symbol without following aliases. Apply this test to calls, transfers and forwarding.
+1. Its name is an identifier, not a binding pattern. The symbol's value declaration is the parameter, without following aliases. Apply this test to calls, transfers and forwarding.
 2. It has no initializer and no `...`.
 3. It is not a TypeScript `this` parameter.
 4. Reject writes to the parameter in `F` and its nested functions. Use `ast.IsAssignmentTarget` and resolve shorthand property names with `GetShorthandAssignmentValueSymbol`. Check type-only wrappers around assignment targets too. Include compound assignments, updates, shorthand and rest destructuring, and `for…in/of` targets.
 5. Reject `with`, any identifier `arguments`, and calls whose callee is named `eval` after stripping outer expressions. These conservative exclusions also apply in nested functions.
 
-Do not use the checker's private `isSymbolAssigned`. Compute eligibility with one walk of `F`'s subtree that collects the assigned parameter symbols and the dynamic-scope exclusions. Cache it per `F`, and run it only when a requested fact needs a parameter of `F`.
+Do not use the checker's private `isSymbolAssigned`. Eligibility reads the parameter index that `walkFunctions` builds for `param_assigned` (argument-binding-facts section 6.3): a parameter is ineligible when the index marks it assigned or rebound, or marks its function dynamic. Build the index only when a parameter relation is requested.
 
 The runtime index of a parameter is its position among `F`'s parameters, not counting a `this` parameter.
 
@@ -71,7 +71,7 @@ The runtime index of a parameter is its position among `F`'s parameters, not cou
 In `recordRuntimeCall`, when the call is recorded as unresolved, also emit `param_call(Site, F, Index)` when:
 
 - the node is a `CallExpression`, including an optional call `f?.()`, and not a `new` or tagged template;
-- the callee, after `ast.SkipOuterExpressions(…, ast.OEKAll)`, is an identifier whose symbol, without alias resolution, has exactly one declaration, and that declaration is an eligible parameter of `F` (section 4.1);
+- the callee, after `ast.SkipOuterExpressions(…, ast.OEKAll)`, is an identifier whose symbol, without alias resolution, has an eligible parameter of `F` as its value declaration (section 4.1);
 - the site's owner is `F` or a collected function nested in `F`. If the owner is unsupported, a module, or not nested in `F`, emit nothing.
 
 The site keeps its `call_unresolved` row.
@@ -283,7 +283,7 @@ Add the new relations to `relationOperations`:
 | `call_arg_none` | `callOperations` |
 | `call_arg_fn` | `callOperations` plus `functionRefs: true` (the post-pass in section 4.4 needs `fn_ref` collection) |
 
-The table lists prerequisites. Add explicit demand flags for the new work, including operation union and full collection. Existing relation requests must not start eligibility scans or allocate binding candidates. Gate both candidate collection and validation on demand for `call_arg_fn`. `fn_owner` alone must not start `walkFacts`.
+The table lists prerequisites. Add explicit demand flags for the new work, including operation union and full collection. Existing relation requests other than parameter relations must not build the parameter index or allocate binding candidates. Gate both candidate collection and validation on demand for `call_arg_fn`. `fn_owner` alone must not start `walkFacts`.
 
 ## 8. Documentation
 

@@ -534,7 +534,7 @@ type extractor struct {
 	argumentCandidates          []ArgumentFunction
 	argumentParameters          []ArgumentParameter
 	argumentNone                []ArgumentNone
-	parameterScans              map[*ast.Node]*parameterScan
+	parameters                  *parameterIndex
 	suspensionSites             []SuspensionSite
 	accesses                    []Access
 	typeRefs                    []TypeRef
@@ -609,7 +609,7 @@ type semanticOperations struct {
 // traversal entry points are actually skipped for a given demand.
 type semanticOperationVisits struct {
 	walkFacts, matchFnRef, semanticExports, callDeclarations, assertionTypes int
-	parameterScans, argumentBindings                                         int
+	parameterIndex, argumentBindings                                         int
 
 	parameterBindings, declarationInitializers int
 }
@@ -1091,12 +1091,21 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 		}
 	}
 	if ex.operations.functions || ex.operations.signatures {
+		if ex.operations.needsParameterIndex() {
+			ex.parameters = newParameterIndex()
+		}
 		for _, file := range group.PrimaryFiles {
 			if sourceFile := ex.filesByPath[file]; sourceFile != nil {
 				ex.operations.extraction.withFile(file, func() {
+					if ex.parameters != nil && ex.operations.visits != nil {
+						ex.operations.visits.parameterIndex++
+					}
 					ex.walkFunctions(sourceFile.AsNode(), nil, observationOrigin{rootFile: file, context: ex.owner})
 				})
 			}
+		}
+		if ex.operations.parameterBindings {
+			ex.emitParameterAssignments()
 		}
 	}
 	if ex.operations.needsWalkFacts() {
@@ -1643,14 +1652,24 @@ func (e *extractor) walkFunctions(node *ast.Node, currentFunction *functionState
 		return
 	}
 	var functionOwner *functionState
+	indexedFunction := false
 	if ast.IsFunctionLike(node) {
 		e.collectFunction(node, currentFunction, origin)
 		functionOwner = newFunctionState(node, e.functionNodes[node], currentFunction)
+		if e.parameters != nil && node.Body() != nil {
+			e.parameters.enterFunction(node)
+			indexedFunction = true
+		}
+	} else if e.parameters != nil {
+		e.indexParameterNode(node)
 	}
 	node.ForEachChild(func(child *ast.Node) bool {
 		e.walkFunctions(child, e.childFunctionOwner(node, child, currentFunction, functionOwner), origin)
 		return false
 	})
+	if indexedFunction {
+		e.parameters.stack = e.parameters.stack[:len(e.parameters.stack)-1]
+	}
 }
 
 func (e *extractor) indexFunctions(node *ast.Node) {
@@ -1751,9 +1770,6 @@ func (e *extractor) walkFacts(node *ast.Node, currentFunction *functionState, or
 	}
 	if e.operations.functionRefs && ast.IsIdentifier(node) {
 		e.matchFnRef(node, currentFunction, origin)
-	}
-	if e.operations.parameterBindings && ast.IsIdentifier(node) {
-		e.collectParameterAssignment(node)
 	}
 
 	var functionOwner *functionState

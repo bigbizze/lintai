@@ -40,11 +40,19 @@ type ArgumentNone struct {
 	Index int
 }
 
-// parameterScan is the result of one walk of a function subtree.
-type parameterScan struct {
-	dynamic bool
-	// assigned holds parameters that are written or redeclared.
-	assigned map[*ast.Symbol]bool
+// parameterIndex tracks assigned or rebound parameter declarations and
+// functions with dynamic scope, built during walkFunctions.
+type parameterIndex struct {
+	assigned map[*ast.Node]bool
+	dynamic  map[*ast.Node]bool
+	stack    []*ast.Node
+}
+
+func newParameterIndex() *parameterIndex {
+	return &parameterIndex{
+		assigned: make(map[*ast.Node]bool),
+		dynamic:  make(map[*ast.Node]bool),
+	}
 }
 
 // freshInlineCallback reports a function literal that is invoked or passed
@@ -86,11 +94,11 @@ func (e *extractor) boundParameter(identifier *ast.Node, owner *functionState) (
 		return nil, 0, false
 	}
 	symbol := e.checker.GetSymbolAtLocation(identifier)
-	if symbol == nil || len(symbol.Declarations()) != 1 {
+	if symbol == nil {
 		return nil, 0, false
 	}
-	parameter := symbol.Declarations()[0]
-	if !ast.IsParameterDeclaration(parameter) || parameter.Parent == nil {
+	parameter := symbol.ValueDeclaration()
+	if parameter == nil || !ast.IsParameterDeclaration(parameter) || !ast.IsIdentifier(parameter.Name()) {
 		return nil, 0, false
 	}
 	fn := parameter.Parent
@@ -99,40 +107,25 @@ func (e *extractor) boundParameter(identifier *ast.Node, owner *functionState) (
 		return nil, 0, false
 	}
 	declaration := parameter.AsParameterDeclaration()
-	if !ast.IsIdentifier(parameter.Name()) || declaration.Initializer != nil || declaration.DotDotDotToken != nil {
+	if declaration.Initializer != nil || declaration.DotDotDotToken != nil {
 		return nil, 0, false
 	}
-	scan := e.scanParameters(fn)
-	if scan.dynamic || scan.assigned[symbol] {
+	if e.parameters.dynamic[fn] || e.parameters.assigned[parameter] {
 		return nil, 0, false
 	}
 	return record, index, true
 }
 
-// scanParameters walks fn once, including nested functions, for writes to its
-// parameters and for dynamic scope.
-func (e *extractor) scanParameters(fn *ast.Node) *parameterScan {
-	if scan := e.parameterScans[fn]; scan != nil {
-		return scan
+func (p *parameterIndex) enterFunction(fn *ast.Node) {
+	p.stack = append(p.stack, fn)
+	parameters := fn.Parameters()
+	if len(parameters) == 0 {
+		return
 	}
-	if e.operations.visits != nil {
-		e.operations.visits.parameterScans++
-	}
-	scan := &parameterScan{assigned: make(map[*ast.Symbol]bool)}
-	if e.parameterScans == nil {
-		e.parameterScans = make(map[*ast.Node]*parameterScan)
-	}
-	e.parameterScans[fn] = scan
-	names := make(map[string]bool)
-	for _, parameter := range fn.Parameters() {
-		if name := parameter.Name(); name != nil && ast.IsIdentifier(name) {
-			names[name.Text()] = true
-		}
-	}
-	// A duplicate parameter name or a function declaration hoisted in the
-	// body leaves one symbol for several bindings, so the binder does not
-	// show the redeclaration.
-	bindings := make(map[string]int)
+	// A duplicate parameter name or a function declaration directly in the
+	// body leaves one symbol for several bindings, so mark every identifier
+	// parameter with that name assigned.
+	bindings := make(map[string]int, len(parameters))
 	var bind func(name *ast.Node)
 	bind = func(name *ast.Node) {
 		switch {
@@ -145,52 +138,107 @@ func (e *extractor) scanParameters(fn *ast.Node) *parameterScan {
 			}
 		}
 	}
-	for _, parameter := range fn.Parameters() {
+	for _, parameter := range parameters {
+		if ast.IsThisParameter(parameter) {
+			continue
+		}
 		bind(parameter.Name())
 	}
 	if body := fn.Body(); body != nil && ast.IsBlock(body) {
 		for _, statement := range body.Statements() {
-			if !ast.IsFunctionDeclaration(statement) {
+			if !ast.IsFunctionDeclaration(statement) || statement.Body() == nil {
 				continue
 			}
-			if name := statement.Name(); name != nil && ast.IsIdentifier(name) && names[name.Text()] {
+			if name := statement.Name(); name != nil && ast.IsIdentifier(name) && bindings[name.Text()] > 0 {
 				bindings[name.Text()]++
 			}
 		}
 	}
-	for _, parameter := range fn.Parameters() {
-		if name := parameter.Name(); name != nil && ast.IsIdentifier(name) && bindings[name.Text()] > 1 && parameter.Symbol() != nil {
-			scan.assigned[parameter.Symbol()] = true
+	for _, parameter := range parameters {
+		if ast.IsThisParameter(parameter) {
+			continue
+		}
+		if name := parameter.Name(); name != nil && ast.IsIdentifier(name) && bindings[name.Text()] > 1 {
+			p.assigned[parameter] = true
 		}
 	}
-	var visit func(node *ast.Node) bool
-	visit = func(node *ast.Node) bool {
-		switch {
-		case ast.IsWithStatement(node):
-			scan.dynamic = true
-		case ast.IsIdentifier(node):
-			if node.Text() == "arguments" {
-				scan.dynamic = true
-			} else if names[node.Text()] && isAssignedName(node) {
-				var symbol *ast.Symbol
-				if ast.IsShorthandPropertyAssignment(node.Parent) && node.Parent.Name() == node {
-					symbol = e.checker.GetShorthandAssignmentValueSymbol(node.Parent)
-				} else {
-					symbol = e.checker.GetSymbolAtLocation(node)
-				}
-				if symbol != nil {
-					scan.assigned[symbol] = true
-				}
-			}
-		case ast.IsCallExpression(node):
-			if callee := ast.SkipOuterExpressions(node.Expression(), ast.OEKAll); ast.IsIdentifier(callee) && callee.Text() == "eval" {
-				scan.dynamic = true
+}
+
+func (p *parameterIndex) hasParameter(name string) bool {
+	for _, fn := range p.stack {
+		for _, parameter := range fn.Parameters() {
+			if !ast.IsThisParameter(parameter) && parameter.Name() != nil && ast.IsIdentifier(parameter.Name()) && parameter.Name().Text() == name {
+				return true
 			}
 		}
-		return scan.dynamic || node.ForEachChild(visit)
 	}
-	fn.ForEachChild(visit)
-	return scan
+	return false
+}
+
+func (p *parameterIndex) markDynamic() {
+	for _, fn := range p.stack {
+		p.dynamic[fn] = true
+	}
+}
+
+func (e *extractor) indexParameterNode(node *ast.Node) {
+	switch {
+	case ast.IsWithStatement(node):
+		e.parameters.markDynamic()
+	case ast.IsIdentifier(node):
+		name := node.Text()
+		if name == "arguments" {
+			e.parameters.markDynamic()
+		}
+		if len(e.parameters.stack) > 0 && (isAssignedName(node) || isInitializedVarBinding(node)) && e.parameters.hasParameter(name) {
+			if symbol := e.assignedSymbol(node); symbol != nil {
+				declaration := symbol.ValueDeclaration()
+				if declaration != nil && ast.IsParameterDeclaration(declaration) && ast.IsIdentifier(declaration.Name()) {
+					e.parameters.assigned[declaration] = true
+				}
+			}
+		}
+	case ast.IsCallExpression(node):
+		if callee := ast.SkipOuterExpressions(node.Expression(), ast.OEKAll); ast.IsIdentifier(callee) && callee.Text() == "eval" {
+			e.parameters.markDynamic()
+		}
+	}
+}
+
+func (e *extractor) assignedSymbol(node *ast.Node) *ast.Symbol {
+	if parent := node.Parent; parent != nil && ast.IsShorthandPropertyAssignment(parent) && parent.Name() == node {
+		return e.checker.GetShorthandAssignmentValueSymbol(parent)
+	}
+	return e.checker.GetSymbolAtLocation(node)
+}
+
+func isInitializedVarBinding(node *ast.Node) bool {
+	parent := node.Parent
+	if parent == nil || (!ast.IsVariableDeclaration(parent) && !ast.IsBindingElement(parent)) || parent.Name() != node {
+		return false
+	}
+	root := ast.GetRootDeclaration(parent)
+	if !ast.IsVariableDeclaration(root) {
+		return false
+	}
+	if root.Initializer() != nil {
+		return true
+	}
+	list := root.Parent
+	return list != nil && list.Parent != nil &&
+		(ast.IsForInStatement(list.Parent) || ast.IsForOfStatement(list.Parent)) &&
+		list.Parent.Initializer() == list
+}
+
+func (e *extractor) emitParameterAssignments() {
+	for declaration := range e.parameters.assigned {
+		if function, position, ok := e.parameterOf(declaration); ok {
+			e.parameterAssignments = append(e.parameterAssignments, ParameterAssignment{
+				Function: function.SemanticKey,
+				Position: position,
+			})
+		}
+	}
 }
 
 // isAssignedName reports an identifier that an assignment, update, destructuring

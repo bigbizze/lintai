@@ -47,6 +47,7 @@ func argumentFixture() map[string]string {
 	for index, item := range argumentAssignments {
 		fmt.Fprintf(&assignments, "export function w%d(a: any) { %s }\n", index, item.statement)
 	}
+	assignments.WriteString("export function dup(a: any, a: any) { accept(a); }\n")
 	return map[string]string{
 		"tsconfig.json": argumentConfig,
 		"src/globals.d.ts": `declare function f(...args: unknown[]): void;
@@ -398,6 +399,10 @@ func TestArgumentBindingFacts(t *testing.T) {
 			if assigned[fn+"/0"] != item.assigned {
 				t.Errorf("%q: param_assigned = %t, want %t", item.statement, assigned[fn+"/0"], item.assigned)
 			}
+		}
+		dup := view.function(t, "src/assignments.ts", "function dup(")
+		if got := references[argumentAt(t, "src/assignments.ts:accept(a)", 0)]; got != dup+"/0" || !assigned[dup+"/0"] || !assigned[dup+"/1"] {
+			t.Errorf("dup: param_ref = %q, param_assigned = (%t, %t)", got, assigned[dup+"/0"], assigned[dup+"/1"])
 		}
 	})
 
