@@ -83,7 +83,7 @@ export const memoized = memo((value: number) => value);`})
 		!slices.ContainsFunc(full.Declarations, func(item DeclarationFact) bool { return item.Initializer != "" }) ||
 		!slices.ContainsFunc(full.Declarations, func(item DeclarationFact) bool { return item.InitializerIncomplete != "" }) ||
 		visits.assertionTypes == 0 || len(full.TypeAssertions) == 0 ||
-		visits.parameterScans == 0 || visits.argumentBindings == 0 || len(full.ParameterCalls) == 0 || len(full.ArgumentFunctions) == 0 {
+		visits.parameterIndex == 0 || visits.argumentBindings == 0 || len(full.ParameterCalls) == 0 || len(full.ArgumentFunctions) == 0 {
 		t.Fatalf("inadequate full-collection witness: %+v", visits)
 	}
 	// Prove the full site table contains both kinds of syntax in this fixture.
@@ -111,7 +111,7 @@ export const memoized = memo((value: number) => value);`})
 			if name != "location" && name != "declaration" && name != "declaration_fn" && visits.callDeclarations != 0 {
 				t.Fatalf("unexpected call declaration visits: %d", visits.callDeclarations)
 			}
-			if visits.parameterScans != 0 || visits.argumentBindings != 0 {
+			if name != "param_assigned" && visits.parameterIndex != 0 || visits.argumentBindings != 0 {
 				t.Fatalf("existing relation started callback binding work: %+v", visits)
 			}
 			switch name {
@@ -156,7 +156,8 @@ export const memoized = memo((value: number) => value);`})
 					t.Fatalf("isolated function owners: %+v", visits)
 				}
 			case "param_assigned":
-				if len(snap.CallEdges) != 0 || len(snap.ExternalCalls) != 0 || len(snap.CallsUnresolved) != 0 || len(snap.CallArguments) != 0 || len(snap.Sites) != 0 ||
+				if visits.walkFacts != 0 || visits.parameterIndex == 0 ||
+					len(snap.CallEdges) != 0 || len(snap.ExternalCalls) != 0 || len(snap.CallsUnresolved) != 0 || len(snap.CallArguments) != 0 || len(snap.Sites) != 0 ||
 					!reflect.DeepEqual(snap.ParameterAssignments, full.ParameterAssignments) {
 					t.Fatalf("isolated parameter assignments: %+v", visits)
 				}

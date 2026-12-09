@@ -116,68 +116,6 @@ func (e *extractor) parameterOf(parameter *ast.Node) (*functionDescriptor, int, 
 	return nil, 0, false
 }
 
-// collectParameterAssignment records a write to a parameter binding: an
-// assignment target, a var redeclaration of the parameter that has a value, or
-// a function declaration of the same name in the function body.
-func (e *extractor) collectParameterAssignment(node *ast.Node) {
-	parent := node.Parent
-	if parent == nil {
-		return
-	}
-	var lookup func() *ast.Symbol
-	if (ast.IsVariableDeclaration(parent) || ast.IsBindingElement(parent)) && parent.Name() == node {
-		root := ast.GetRootDeclaration(parent)
-		if !ast.IsVariableDeclaration(root) {
-			return
-		}
-		list := root.Parent
-		inLoopHead := list != nil && list.Parent != nil && (ast.IsForInStatement(list.Parent) || ast.IsForOfStatement(list.Parent)) && list.Parent.Initializer() == list
-		if root.Initializer() == nil && !inLoopHead {
-			return
-		}
-		lookup = func() *ast.Symbol { return e.checker.GetSymbolAtLocation(node) }
-	} else if ast.IsFunctionDeclaration(parent) && parent.Name() == node {
-		// Only a declaration directly in the function body replaces the
-		// parameter. A block declaration does not, also in sloppy mode. The
-		// binder gives the declaration its own symbol, so match the name.
-		body := parent.Parent
-		if parent.Body() == nil || body == nil || !ast.IsBlock(body) || body.Parent == nil || !ast.IsFunctionLike(body.Parent) || body.Parent.Body() != body {
-			return
-		}
-		lookup = func() *ast.Symbol {
-			for _, parameter := range body.Parent.Parameters() {
-				if name := parameter.Name(); ast.IsIdentifier(name) && name.Text() == node.Text() {
-					return parameter.Symbol()
-				}
-			}
-			return nil
-		}
-	} else {
-		if !isAssignedName(node) {
-			return
-		}
-		if ast.IsShorthandPropertyAssignment(parent) && parent.Name() == node {
-			lookup = func() *ast.Symbol { return e.checker.GetShorthandAssignmentValueSymbol(parent) }
-		} else {
-			lookup = func() *ast.Symbol { return e.checker.GetSymbolAtLocation(node) }
-		}
-	}
-	if e.operations.visits != nil {
-		e.operations.visits.parameterBindings++
-	}
-	symbol := lookup()
-	if symbol == nil {
-		return
-	}
-	declaration := symbol.ValueDeclaration()
-	if declaration == nil || !ast.IsParameterDeclaration(declaration) || !ast.IsIdentifier(declaration.Name()) {
-		return
-	}
-	if function, position, ok := e.parameterOf(declaration); ok {
-		e.parameterAssignments = append(e.parameterAssignments, ParameterAssignment{Function: function.SemanticKey, Position: position})
-	}
-}
-
 // classifyDeclarationInitializer applies the closed variable initializer
 // population to a variable declaration in a primary file.
 func (e *extractor) classifyDeclarationInitializer(fact *DeclarationFact, node *ast.Node) {

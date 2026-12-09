@@ -839,6 +839,11 @@ export function evaluated(f: () => number) { eval(""); return f(); }
 			"owner anon:2 closure.reset",
 			"owner anon:6 defaulted",
 			"owner closure.reset closure",
+			"param_assigned assigned#0",
+			"param_assigned closure#0",
+			"param_assigned destructured#0",
+			"param_assigned loop#0",
+			"param_assigned update#0",
 			"unresolved src/a.ts:1 assigned",
 			"unresolved src/a.ts:10 evaluated",
 			"unresolved src/a.ts:2 closure",
@@ -853,6 +858,7 @@ export function evaluated(f: () => number) { eval(""); return f(); }
 		{"hoisted redeclaration", map[string]string{"src/a.ts": apply + `export function hoisted(f: () => number) { apply(f); return f(); function f() { return 2; } }
 `}, []string{
 			"owner hoisted.f hoisted",
+			"param_assigned hoisted#0",
 			"param_call src/a.ts:1 apply apply#0",
 			"unresolved src/a.ts:1 apply",
 			"unresolved src/a.ts:3 hoisted",
@@ -860,7 +866,9 @@ export function evaluated(f: () => number) { eval(""); return f(); }
 		{"duplicate parameters", map[string]string{
 			"tsconfig.json": `{"compilerOptions":{"target":"es2022","module":"preserve","moduleResolution":"bundler","strict":true,"allowJs":true,"noEmit":true},"include":["src/**/*"]}`,
 			"src/sloppy.js": `function dup(f, f) { f(); }
-`}, []string{"unresolved src/sloppy.js:1 dup"}},
+`}, []string{"param_assigned dup#0", "param_assigned dup#1", "unresolved src/sloppy.js:1 dup"}},
+		{"uninitialized var redeclaration", map[string]string{"src/a.ts": `export function f(p: () => number) { var p; return p(); }
+`}, []string{"param_call src/a.ts:1 f f#0", "unresolved src/a.ts:1 f"}},
 		{"this parameter", map[string]string{"src/a.ts": `interface X { n: number }
 export function g(this: X, f: () => void) { f(); }
 `}, []string{"param_call src/a.ts:2 g g#0", "unresolved src/a.ts:2 g"}},
@@ -911,6 +919,8 @@ export function omitted() { return variadic(); }
 withScope(() => 1, {});
 `}, []string{
 			"arg_fn src/sloppy.js:2 module:src/sloppy.js #0 anon:2",
+			"param_assigned restWrite#0",
+			"param_assigned shorthand#0",
 			"param_call src/a.ts:1 apply apply#0",
 			"unresolved src/a.ts:1 apply",
 			"unresolved src/a.ts:3 shorthand",
@@ -963,6 +973,9 @@ func describeCallbackBindings(t *testing.T, snapshot *Snapshot) []string {
 		if owner, ok := names[fn.Owner]; ok {
 			rows = append(rows, fmt.Sprintf("owner %s %s", names[fn.SemanticKey], owner))
 		}
+	}
+	for _, item := range snapshot.ParameterAssignments {
+		rows = append(rows, fmt.Sprintf("param_assigned %s#%d", names[item.Function], item.Position))
 	}
 	for _, item := range snapshot.ParameterCalls {
 		rows = append(rows, fmt.Sprintf("param_call %s %s#%d", at(item.Site), names[item.Function], item.Index))

@@ -235,8 +235,12 @@ func operationsForRelations(relations []string) semanticOperations {
 	return operations
 }
 
+func (operations semanticOperations) needsParameterIndex() bool {
+	return operations.parameterBindings || operations.parameterUses || operations.argumentBindings
+}
+
 func (operations semanticOperations) needsWalkFacts() bool {
 	return operations.imports || operations.calls || operations.functionRefs || operations.typeRefs ||
 		operations.accesses || operations.ambient || operations.suspensions || operations.assertions ||
-		operations.arguments || operations.parameterBindings
+		operations.arguments
 }
