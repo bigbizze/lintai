@@ -129,7 +129,7 @@ Decl fn_attribution_unsupported(Fn, Reason)
 Decl site(Site, File)
   descr [
     extensional(),
-    doc("Primary syntax-event population defined in section 7.2, including type assertion expressions."),
+    doc("Primary syntax-event population defined in section 7.2, including type assertion expressions and call arguments."),
     arg(Site, "Site"),
     arg_role(Site, "entity"),
     arg_report_support(Site, "required"),

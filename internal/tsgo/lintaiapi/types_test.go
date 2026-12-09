@@ -23,6 +23,17 @@ type typeIndex struct {
 	types map[string]TypeFact
 }
 
+func typeChildren(f TypeFact) []string {
+	result := slices.Concat(f.Args, f.Members, f.SigParams)
+	for _, prop := range f.Props {
+		result = append(result, prop.Type)
+	}
+	if f.SigReturns != "" {
+		result = append(result, f.SigReturns)
+	}
+	return result
+}
+
 func newTypeIndex(t *testing.T, snap *Snapshot) typeIndex {
 	types := make(map[string]TypeFact, len(snap.Types))
 	for _, item := range snap.Types {
@@ -76,7 +87,7 @@ func (x typeIndex) reaches(root string, match func(TypeFact) bool) bool {
 		if match(item) {
 			return true
 		}
-		return slices.ContainsFunc(item.children(), visit)
+		return slices.ContainsFunc(typeChildren(item), visit)
 	}
 	return visit(root)
 }

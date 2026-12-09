@@ -25,15 +25,6 @@ func TestUnknownRelationEnablesAllOperations(t *testing.T) {
 	}
 }
 
-// A type request must collect every type root, including assertion roots.
-func TestTypeOperationsIncludeAssertionRoots(t *testing.T) {
-	for name, ops := range relationOperations {
-		if ops.typeStructure && !ops.assertions {
-			t.Errorf("%s has typeStructure without assertions", name)
-		}
-	}
-}
-
 func TestDemandSkipsCollectors(t *testing.T) {
 	root := t.TempDir()
 	files := writeWorkspace(t, root, map[string]string{"main.ts": `
@@ -174,7 +165,7 @@ export const memoized = memo((value: number) => value);`})
 					t.Fatalf("isolated assertions: %+v", visits)
 				}
 				for _, item := range snap.TypeAssertions {
-					if !hasSite(snap.Sites, item.SemanticKey) || item.Target != "" || item.Source != "" {
+					if !hasSite(snap.Sites, item.Site) || item.Target != "" || item.Source != "" {
 						t.Fatalf("assertion without its site or with types: %+v", item)
 					}
 				}

@@ -285,7 +285,7 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 		}
 	}
 	for _, item := range snapshot.TypeAssertions {
-		id := str(item.SemanticKey)
+		id := str(item.Site)
 		form, err := name(item.Form)
 		if err != nil {
 			return err
@@ -317,11 +317,7 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 		}
 		b.output.Add(b.relations["declaration"], id, str(item.Name), kind)
 		if item.OriginKind != "" {
-			originKind, err := name(item.OriginKind)
-			if err != nil {
-				return err
-			}
-			b.output.Add(b.relations["declaration_origin"], id, originKind, str(item.Origin))
+			b.output.Add(b.relations["declaration_origin"], id, facts.Name(item.OriginKind), str(item.Origin))
 		}
 		for _, space := range item.TypeSubjects {
 			b.output.Add(b.relations["declaration_type_subject"], id, facts.Name(space))
@@ -340,11 +336,7 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 			b.output.Add(b.relations["declaration_initializer_fn"], id, str(item.Initializer))
 		}
 		if item.InitializerIncomplete != "" {
-			reason, err := name(item.InitializerIncomplete)
-			if err != nil {
-				return err
-			}
-			b.output.Add(b.relations["declaration_initializer_fn_incomplete"], id, reason)
+			b.output.Add(b.relations["declaration_initializer_fn_incomplete"], id, facts.Name(item.InitializerIncomplete))
 		}
 		for _, value := range item.TypeIncomplete {
 			b.output.Add(b.relations["declaration_type_incomplete"], id, facts.Name(value.Space), facts.Name(value.Reason))
@@ -566,11 +558,7 @@ func (b *projection) typeFacts(item lintaiapi.TypeFact) error {
 	if item.Named {
 		b.output.Add(b.relations["type_named"], id, str(item.Origin), str(item.Name))
 		if item.OriginKind != "" {
-			originKind, err := name(item.OriginKind)
-			if err != nil {
-				return err
-			}
-			b.output.Add(b.relations["type_origin_kind"], id, originKind)
+			b.output.Add(b.relations["type_origin_kind"], id, facts.Name(item.OriginKind))
 		}
 	}
 	for index, arg := range item.Args {

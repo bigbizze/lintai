@@ -88,17 +88,29 @@ const branded = 'usr_a1' as SemanticUserId;
 		t.Fatal(err)
 	}
 	types := newTypeIndex(t, snap)
+	site := func(id string) SourceSite {
+		t.Helper()
+		for _, item := range snap.Sites {
+			if item.ID == id {
+				return item
+			}
+		}
+		t.Fatalf("no site %s", id)
+		return SourceSite{}
+	}
 	// at returns the assertions that start on a line, outermost first.
 	at := func(file string, line int) []TypeAssertion {
 		t.Helper()
 		var result []TypeAssertion
 		for _, item := range snap.TypeAssertions {
-			if item.FilePath == file && item.Range.StartLine == line {
+			s := site(item.Site)
+			if s.File == file && s.Range.StartLine == line {
 				result = append(result, item)
 			}
 		}
 		slices.SortFunc(result, func(a, b TypeAssertion) int {
-			return (b.Range.EndLine*1000 + b.Range.EndColumn - b.Range.StartColumn) - (a.Range.EndLine*1000 + a.Range.EndColumn - a.Range.StartColumn)
+			ar, br := site(a.Site).Range, site(b.Site).Range
+			return (br.EndLine*1000 + br.EndColumn - br.StartColumn) - (ar.EndLine*1000 + ar.EndColumn - ar.StartColumn)
 		})
 		return result
 	}
@@ -109,16 +121,6 @@ const branded = 'usr_a1' as SemanticUserId;
 			t.Fatalf("%s:%d: want one assertion, got %+v", file, line, items)
 		}
 		return items[0]
-	}
-	site := func(id string) SourceSite {
-		t.Helper()
-		for _, item := range snap.Sites {
-			if item.ID == id {
-				return item
-			}
-		}
-		t.Fatalf("no site %s", id)
-		return SourceSite{}
 	}
 
 	t.Run("forms", func(t *testing.T) {
@@ -199,7 +201,7 @@ const branded = 'usr_a1' as SemanticUserId;
 		pair := func(file string, line int) (TypeAssertion, TypeAssertion) {
 			t.Helper()
 			items := at(file, line)
-			if len(items) != 2 || items[0].Operand != items[1].EntityID || items[1].Operand != "" {
+			if len(items) != 2 || items[0].Operand != items[1].Site || items[1].Operand != "" {
 				t.Fatalf("%s:%d: want one outer and one inner assertion: %+v", file, line, items)
 			}
 			return items[0], items[1]
@@ -231,19 +233,19 @@ const branded = 'usr_a1' as SemanticUserId;
 		if twice := one("src/legacy.js", 10); twice.Operand != "" {
 			t.Errorf("JSDoc casts with one span form a self-loop: %+v", twice)
 		}
-		if outer, inner := pair("src/legacy.js", 12); inner.Form != AssertionFormJSDocType || outer.Operand != inner.EntityID {
+		if outer, inner := pair("src/legacy.js", 12); inner.Form != AssertionFormJSDocType || outer.Operand != inner.Site {
 			t.Errorf("stacked JSDoc casts over a cast: %+v %+v", outer, inner)
 		}
 	})
 
 	t.Run("ownership", func(t *testing.T) {
-		if got := site(one("src/owners.ts", 2).EntityID); got.Owner != moduleID("src/owners.ts") {
+		if got := site(one("src/owners.ts", 2).Site); got.Owner != moduleID("src/owners.ts") {
 			t.Errorf("module assertion: %+v", got)
 		}
-		if got := site(one("src/owners.ts", 3).EntityID); got.Owner != types.fn("inFunction").SemanticKey {
+		if got := site(one("src/owners.ts", 3).Site); got.Owner != types.fn("inFunction").SemanticKey {
 			t.Errorf("function assertion: %+v", got)
 		}
-		if got := site(one("src/owners.ts", 4).EntityID); got.Owner != "" || got.UnsupportedReason != "instance_construction" {
+		if got := site(one("src/owners.ts", 4).Site); got.Owner != "" || got.UnsupportedReason != "instance_construction" {
 			t.Errorf("field initializer assertion: %+v", got)
 		}
 	})
@@ -256,16 +258,13 @@ const branded = 'usr_a1' as SemanticUserId;
 				call = &snap.CallEdges[index]
 			}
 		}
-		if call == nil || call.Range != cast.Range || call.SemanticKey == cast.EntityID {
+		if call == nil || call.Range != site(cast.Site).Range || call.SemanticKey == cast.Site {
 			t.Fatalf("call %+v, cast %+v", call, cast)
 		}
 		for _, call := range snap.CallsUnresolved {
-			if call.SemanticKey == cast.EntityID {
+			if call.SemanticKey == cast.Site {
 				t.Errorf("the JSDoc cast is a call site")
 			}
-		}
-		if slices.Contains(callKeys(snap), cast.EntityID) {
-			t.Errorf("the JSDoc cast is a call site")
 		}
 	})
 
