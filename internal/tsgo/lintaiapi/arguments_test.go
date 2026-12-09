@@ -3,7 +3,6 @@ package lintaiapi
 import (
 	"context"
 	"fmt"
-	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -399,15 +398,12 @@ func TestArgumentBindingFacts(t *testing.T) {
 	})
 
 	t.Run("function owners", func(t *testing.T) {
-		owners := make(map[string]FunctionOwner)
-		for _, item := range snapshot.FunctionOwners {
-			if _, ok := owners[item.Function]; ok || (item.Owner == "") == (item.UnsupportedReason == "") || item.Owner == item.Function {
+		owners := make(map[string]Function)
+		for _, item := range snapshot.Functions {
+			if _, ok := owners[item.SemanticKey]; ok || (item.Owner == "") == (item.UnsupportedReason == "") || item.Owner == item.SemanticKey {
 				t.Errorf("invalid owner observation %+v", item)
 			}
-			owners[item.Function] = item
-		}
-		if got, want := slices.Sorted(maps.Keys(owners)), functionKeys(snapshot); !slices.Equal(got, want) {
-			t.Errorf("owner population %v differs from function population %v", got, want)
+			owners[item.SemanticKey] = item
 		}
 		const file = "src/function-owners.ts"
 		module := "module:" + file
@@ -432,22 +428,19 @@ func TestArgumentBindingFacts(t *testing.T) {
 	})
 
 	t.Run("owner equality", func(t *testing.T) {
-		owners := make(map[string]FunctionOwner)
-		for _, item := range snapshot.FunctionOwners {
-			owners[item.Function] = item
-		}
-		ranges := make(map[string]SourceLocation)
+		owners := make(map[string]Function)
 		for _, fn := range snapshot.Functions {
-			ranges[fn.SemanticKey] = fn.Range
+			owners[fn.SemanticKey] = fn
 		}
 		compared := 0
 		for _, ref := range snapshot.FnRefs {
 			site := view.sites[ref.SemanticKey]
-			if site.Range != ranges[ref.ToSemanticKey] {
+			owner, ok := owners[ref.ToSemanticKey]
+			if !ok || site.Range != owner.Range {
 				continue
 			}
 			compared++
-			if owner := owners[ref.ToSemanticKey]; owner.Owner != site.Owner || owner.UnsupportedReason != site.UnsupportedReason {
+			if owner.Owner != site.Owner || owner.UnsupportedReason != site.UnsupportedReason {
 				t.Errorf("%s: fn_owner %+v, creation site %+v", view.siteText(ref.SemanticKey), owner, site)
 			}
 		}

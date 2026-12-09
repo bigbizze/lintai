@@ -8,12 +8,6 @@ import (
 	"github.com/bigbizze/lintai/internal/tsgo/internal/ast"
 )
 
-// FunctionEnclosure links a collected function to the collected function
-// whose execution context creates it.
-type FunctionEnclosure struct {
-	Outer, Inner string
-}
-
 // ParameterUse is an unresolved call of, or a function-value transfer of,
 // eligible parameter Index of collected function Function.
 type ParameterUse struct {
@@ -321,7 +315,6 @@ func (e *extractor) keepArgumentFunctions(refs []FnRef) {
 }
 
 func mergeCallbackBindings(into, partial *Snapshot) {
-	into.FunctionEnclosures = append(into.FunctionEnclosures, partial.FunctionEnclosures...)
 	into.ParameterCalls = append(into.ParameterCalls, partial.ParameterCalls...)
 	into.ParameterEscapes = append(into.ParameterEscapes, partial.ParameterEscapes...)
 	into.ArgumentFunctions = append(into.ArgumentFunctions, partial.ArgumentFunctions...)
@@ -330,10 +323,6 @@ func mergeCallbackBindings(into, partial *Snapshot) {
 }
 
 func sortCallbackBindings(snap *Snapshot) {
-	slices.SortFunc(snap.FunctionEnclosures, func(a, b FunctionEnclosure) int {
-		return cmp.Or(strings.Compare(a.Outer, b.Outer), strings.Compare(a.Inner, b.Inner))
-	})
-	snap.FunctionEnclosures = slices.Compact(snap.FunctionEnclosures)
 	use := func(a, b ParameterUse) int {
 		return cmp.Or(strings.Compare(a.Site, b.Site), strings.Compare(a.Function, b.Function), cmp.Compare(a.Index, b.Index))
 	}

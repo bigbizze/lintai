@@ -716,18 +716,6 @@ Decl fn_value_escape_unknown(Site)
     arg_report_support(Site, "required")
   ].
 
-Decl fn_encloses(Outer, Inner)
-  descr [
-    extensional(),
-    doc("Inner is a collected function whose nearest enclosing function-like node is the collected function Outer."),
-    arg(Outer, "Outer"),
-    arg_role(Outer, "entity"),
-    arg_report_support(Outer, "required"),
-    arg(Inner, "Inner"),
-    arg_role(Inner, "entity"),
-    arg_report_support(Inner, "required")
-  ].
-
 Decl param_call(Site, Fn, Index)
   descr [
     extensional(),
