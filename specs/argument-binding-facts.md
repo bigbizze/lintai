@@ -474,7 +474,7 @@ Apply the first matching step:
 | 9 | `value` is an `Identifier`, `PropertyAccessExpression` or `ElementAccessExpression` | `= impl`, `= repo.insert` | `/reference` |
 | 10 | Otherwise | `= flag ? a : b`, `= a ?? b` | `/unsupported` |
 
-`Fn` is the `SemanticKey` of the `functionNodes` record of `value`. Apply the retained-function filter of `DeclarationFact.Function` (`snapshot.go:854-857`) to the link. If the filter removes the link, publish `/unsupported` instead, so the population stays closed.
+`Fn` is the `SemanticKey` of the `functionNodes` record of `value`. The function is always collected, because `functionNodes` holds only functions of owned files.
 
 ### 8.3 Decisions
 
@@ -537,7 +537,7 @@ Add two fields to `DeclarationFact` (`snapshot.go:113`):
 	InitializerIncomplete string // one reason of section 8.2
 ```
 
-Declarations already merge by ID. Merge the new fields as `Function` is merged: equal values deduplicate. A different non-empty `Initializer` or `InitializerIncomplete` for one ID, or both fields non-empty, is an internal invariant error, as in `linkDeclarationFunction`.
+Declarations already merge by ID. Merge the new fields as `Function` is merged: equal values deduplicate. A different non-empty `Initializer` or `InitializerIncomplete` for one ID is an internal invariant error, as in `linkDeclarationFunction`.
 
 ### 9.2 Collection
 

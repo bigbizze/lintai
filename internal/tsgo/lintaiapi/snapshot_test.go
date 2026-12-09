@@ -565,7 +565,8 @@ export function main() { return shared(); }
 `,
 		"lib/src/index.ts": `export function lib() { return 4; }
 `,
-		"tools/run.ts": `export function run() { return 5; }
+		"tools/run.ts": `import { build } from "../app/scripts/build";
+export function run() { return build(); }
 `,
 	})
 
@@ -583,9 +584,64 @@ export function main() { return shared(); }
 		for _, item := range snapshot.Modules {
 			paths = append(paths, item.Path)
 		}
+		functions := make(map[string]string, len(snapshot.Functions))
 		for _, item := range snapshot.Functions {
 			if !slices.Contains(paths, item.FilePath) {
 				t.Fatalf("function %s is in %s, which is not a module", item.Name, item.FilePath)
+			}
+			functions[item.SemanticKey] = item.Name
+		}
+		hasFunction := func(key string) bool {
+			_, ok := functions[key]
+			return ok
+		}
+		for _, item := range snapshot.CallEdges {
+			if !hasFunction(item.ToSemanticKey) {
+				t.Fatalf("CallEdge %s targets non-collected function %s", item.SemanticKey, item.ToSemanticKey)
+			}
+		}
+		for _, item := range snapshot.FnRefs {
+			if !hasFunction(item.ToSemanticKey) {
+				t.Fatalf("FnRef %s targets non-collected function %s", item.SemanticKey, item.ToSemanticKey)
+			}
+		}
+		for _, item := range snapshot.FunctionEscapes {
+			if item.Target != "" && !hasFunction(item.Target) {
+				t.Fatalf("FunctionEscape %s targets non-collected function %s", item.Site, item.Target)
+			}
+		}
+		for _, item := range snapshot.Declarations {
+			if item.Function != "" && !hasFunction(item.Function) {
+				t.Fatalf("DeclarationFact %s references non-collected function %s", item.ID, item.Function)
+			}
+			if item.Initializer != "" && !hasFunction(item.Initializer) {
+				t.Fatalf("DeclarationFact %s initializer references non-collected function %s", item.ID, item.Initializer)
+			}
+		}
+		for _, item := range snapshot.ParameterReferences {
+			if !hasFunction(item.Function) {
+				t.Fatalf("ParameterReference %s references non-collected function %s", item.Site, item.Function)
+			}
+		}
+		for _, item := range snapshot.ArgumentParameters {
+			if !hasFunction(item.Function) {
+				t.Fatalf("ArgumentParameter %s references non-collected function %s", item.Site, item.Function)
+			}
+		}
+		for _, item := range snapshot.ArgumentFunctions {
+			if !hasFunction(item.Target) {
+				t.Fatalf("ArgumentFunction %s targets non-collected function %s", item.Site, item.Target)
+			}
+		}
+		if tsconfigFiles {
+			foundBuildUnresolved := false
+			for _, item := range snapshot.CallsUnresolved {
+				if item.FromPath == "tools/run.ts" && !item.FromModule && functions[item.FromSemanticKey] == "run" {
+					foundBuildUnresolved = true
+				}
+			}
+			if !foundBuildUnresolved {
+				t.Fatalf("expected build() call in tools/run.ts to be unresolved in tsconfig mode, got %+v", snapshot.CallsUnresolved)
 			}
 		}
 		return paths

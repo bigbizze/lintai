@@ -873,9 +873,6 @@ func buildSnapshotAttempt(ctx context.Context, req BuildSnapshotRequest, extract
 	if err := finalizeSemanticObservations(merged); err != nil {
 		return nil, err
 	}
-	if req.TsconfigFiles {
-		keepModuleFiles(merged)
-	}
 	if operations.callDeclarations {
 		finalizeCallDeclarationObservations(merged)
 	}
@@ -902,93 +899,6 @@ func buildSnapshotAttempt(ctx context.Context, req BuildSnapshotRequest, extract
 			len(files), timing.programs, timing.auxiliaryPrograms, timing.config.Milliseconds(), timing.program.Milliseconds(), timing.auxiliaryProgram.Milliseconds(), timing.walk.Milliseconds(), timing.types.Milliseconds(), len(merged.Types), len(merged.Declarations), len(merged.Exports), time.Since(started).Milliseconds())
 	}
 	return merged, nil
-}
-
-// keepModuleFiles removes functions in files that are not modules. A group
-// can collect functions from an imported file that its own group leaves out.
-// Calls to those functions stay unresolved; imports to the file also stay.
-func keepModuleFiles(snap *Snapshot) {
-	modules := make(map[string]struct{}, len(snap.Modules))
-	for _, item := range snap.Modules {
-		modules[item.Path] = struct{}{}
-	}
-	isModule := func(path string) bool {
-		_, ok := modules[path]
-		return ok
-	}
-	snap.Functions = slices.DeleteFunc(snap.Functions, func(item Function) bool { return !isModule(item.FilePath) })
-	functions := make(map[string]struct{}, len(snap.Functions))
-	for _, item := range snap.Functions {
-		functions[item.SemanticKey] = struct{}{}
-	}
-	hasFunction := func(key string) bool {
-		_, ok := functions[key]
-		return ok
-	}
-	keepSource := func(path, key string, module bool) bool {
-		return isModule(path) && (module || key == "" || hasFunction(key))
-	}
-	snap.CallEdges = slices.DeleteFunc(snap.CallEdges, func(item CallEdge) bool {
-		if !keepSource(item.FromPath, item.FromSemanticKey, item.FromModule) {
-			return true
-		}
-		if isModule(item.ToPath) && hasFunction(item.ToSemanticKey) {
-			return false
-		}
-		snap.CallsUnresolved = append(snap.CallsUnresolved, CallUnresolved{
-			EntityID: item.EntityID, SemanticKey: item.SemanticKey,
-			FromSemanticKey: item.FromSemanticKey, FromModule: item.FromModule,
-			FromPath: item.FromPath, Range: item.Range,
-		})
-		return true
-	})
-	snap.ExternalCalls = slices.DeleteFunc(snap.ExternalCalls, func(item ExternalCall) bool {
-		return !keepSource(item.FromPath, item.FromSemanticKey, item.FromModule)
-	})
-	snap.CallsUnresolved = slices.DeleteFunc(snap.CallsUnresolved, func(item CallUnresolved) bool {
-		return !keepSource(item.FromPath, item.FromSemanticKey, item.FromModule)
-	})
-	snap.FnRefs = slices.DeleteFunc(snap.FnRefs, func(item FnRef) bool {
-		return !keepSource(item.FromPath, item.FromSemanticKey, item.FromModule) || !isModule(item.ToPath) || !hasFunction(item.ToSemanticKey)
-	})
-	for index := range snap.FunctionEscapes {
-		if snap.FunctionEscapes[index].Target != "" && !hasFunction(snap.FunctionEscapes[index].Target) {
-			snap.FunctionEscapes[index].Target = ""
-			snap.FunctionEscapes[index].Unknown = true
-		}
-	}
-	for index := range snap.Declarations {
-		if !hasFunction(snap.Declarations[index].Function) {
-			snap.Declarations[index].Function = ""
-		}
-		// The initializer population stays closed when its link is removed.
-		if item := &snap.Declarations[index]; item.Initializer != "" && !hasFunction(item.Initializer) {
-			item.Initializer, item.InitializerIncomplete = "", "unsupported"
-		}
-	}
-	callSites := make(map[string]bool)
-	for _, item := range snap.CallEdges {
-		callSites[item.SemanticKey] = true
-	}
-	for _, item := range snap.ExternalCalls {
-		callSites[item.SemanticKey] = true
-	}
-	for _, item := range snap.CallsUnresolved {
-		callSites[item.SemanticKey] = true
-	}
-	snap.CallArguments = slices.DeleteFunc(snap.CallArguments, func(item CallArgument) bool { return !callSites[item.Call] })
-	snap.CallArgumentsIncomplete = slices.DeleteFunc(snap.CallArgumentsIncomplete, func(item CallArgumentsIncomplete) bool { return !callSites[item.Call] })
-	arguments := make(map[string]bool, len(snap.CallArguments))
-	for _, item := range snap.CallArguments {
-		arguments[item.Site] = true
-	}
-	snap.ParameterReferences = slices.DeleteFunc(snap.ParameterReferences, func(item ParameterReference) bool {
-		return !arguments[item.Site] || !hasFunction(item.Function)
-	})
-	snap.ParameterReferencesUnsupported = slices.DeleteFunc(snap.ParameterReferencesUnsupported, func(item ParameterReferenceUnsupported) bool { return !arguments[item.Site] })
-	snap.ParameterAssignments = slices.DeleteFunc(snap.ParameterAssignments, func(item ParameterAssignment) bool { return !hasFunction(item.Function) })
-	snap.FunctionOwners = slices.DeleteFunc(snap.FunctionOwners, func(item FunctionOwner) bool { return !hasFunction(item.Function) })
-	keepCallbackBindings(snap, hasFunction)
 }
 
 // Retain ordinary declarations independently from correspondence endpoints.
@@ -2340,9 +2250,6 @@ func (e *extractor) recordRuntimeCall(source callSource, node *ast.Node) string 
 	semanticKey := e.registerSite(node, source)
 	target, declaration := e.resolveCallTarget(node)
 	location := e.nodeLocation(file, node)
-	if target != nil && e.operations.moduleFiles != nil && !e.operations.moduleFiles[normalizeSlash(filepath.Join(e.workspaceRoot, filepath.FromSlash(target.FilePath)))] {
-		return e.recordUnresolvedCall(source, node)
-	}
 	workspaceClass := e.constructedWorkspaceClass(node)
 	if workspaceClass != nil && hasInstanceInitializer(workspaceClass) {
 		return e.recordUnresolvedCall(source, node)

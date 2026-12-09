@@ -292,8 +292,5 @@ func mergeDeclarationInitializer(id, initializer, reason, otherInitializer, othe
 	} else if (otherInitializer != "" || otherReason != "") && (initializer != otherInitializer || reason != otherReason) {
 		return "", "", fmt.Errorf("inconsistent initializer classifications for declaration %s", id)
 	}
-	if initializer != "" && reason != "" {
-		return "", "", fmt.Errorf("inconsistent initializer classifications for declaration %s", id)
-	}
 	return initializer, reason, nil
 }
