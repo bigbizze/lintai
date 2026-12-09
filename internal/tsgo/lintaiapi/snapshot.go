@@ -72,17 +72,19 @@ type Module struct {
 }
 
 type Function struct {
-	EntityID         string
-	SemanticKey      string
-	Name             string
-	Kind             string
-	FilePath         string
-	ContainerName    string
-	IsExported       bool
-	IsAsync          bool
-	Signature        *FunctionSignatureObservation
-	SignatureOmitted bool
-	Range            SourceLocation
+	EntityID          string
+	SemanticKey       string
+	Name              string
+	Kind              string
+	FilePath          string
+	ContainerName     string
+	IsExported        bool
+	IsAsync           bool
+	Signature         *FunctionSignatureObservation
+	SignatureOmitted  bool
+	Owner             string
+	UnsupportedReason string
+	Range             SourceLocation
 }
 
 type SuspensionSite struct {
@@ -126,11 +128,6 @@ type ParameterReferenceUnsupported struct{ Site, Reason string }
 type ParameterAssignment struct {
 	Function string
 	Position int
-}
-
-// FunctionOwner is the lexical owner of the creation of a collected function.
-type FunctionOwner struct {
-	Function, Owner, UnsupportedReason string
 }
 
 type FunctionSignatureObservation struct {
@@ -428,9 +425,7 @@ type Snapshot struct {
 	ParameterReferences            []ParameterReference
 	ParameterReferencesUnsupported []ParameterReferenceUnsupported
 	ParameterAssignments           []ParameterAssignment
-	FunctionOwners                 []FunctionOwner
 
-	FunctionEnclosures []FunctionEnclosure
 	ParameterCalls     []ParameterUse
 	ParameterEscapes   []ParameterUse
 	ArgumentFunctions  []ArgumentFunction
@@ -535,8 +530,6 @@ type extractor struct {
 	parameterReferences         []ParameterReference
 	parameterUnsupported        []ParameterReferenceUnsupported
 	parameterAssignments        []ParameterAssignment
-	functionOwners              []FunctionOwner
-	functionEnclosures          []FunctionEnclosure
 	parameterCalls              []ParameterUse
 	parameterEscapes            []ParameterUse
 	argumentFunctions           []ArgumentFunction
@@ -600,7 +593,6 @@ type semanticOperations struct {
 	// argument identifiers and parameter assignments with the checker.
 	arguments               bool
 	parameterBindings       bool
-	functionOwners          bool
 	declarationInitializers bool
 
 	assertions       bool
@@ -611,9 +603,9 @@ type semanticOperations struct {
 	owner            *ordinaryProgram
 	visits           *semanticOperationVisits
 
-	// Callback binding families: enclosure rows, parameter calls and
-	// transfers, absent and forwarded arguments, and function arguments.
-	enclosures, parameterUses, argumentBindings, argumentFunctions bool
+	// Callback binding families: parameter calls and transfers, absent and
+	// forwarded arguments, and function arguments.
+	parameterUses, argumentBindings, argumentFunctions bool
 }
 
 // Optional, per-extraction instrumentation used to verify that expensive
@@ -622,7 +614,7 @@ type semanticOperationVisits struct {
 	walkFacts, matchFnRef, semanticExports, callDeclarations, assertionTypes int
 	parameterScans, argumentBindings                                         int
 
-	parameterBindings, functionOwners, declarationInitializers int
+	parameterBindings, declarationInitializers int
 }
 
 // snapshotExtraction belongs to one BuildSnapshot call, so concurrent
@@ -1177,9 +1169,7 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 		ParameterReferences:            ex.parameterReferences,
 		ParameterReferencesUnsupported: ex.parameterUnsupported,
 		ParameterAssignments:           ex.parameterAssignments,
-		FunctionOwners:                 ex.functionOwners,
 
-		FunctionEnclosures:          ex.functionEnclosures,
 		ParameterCalls:              ex.parameterCalls,
 		ParameterEscapes:            ex.parameterEscapes,
 		ArgumentFunctions:           ex.argumentFunctions,
@@ -1525,7 +1515,6 @@ func mergeSnapshot(into *Snapshot, contribution *validatedContribution) error {
 	into.ParameterAssignments = mergeByEntityID(into.ParameterAssignments, partial.ParameterAssignments, func(item ParameterAssignment) string {
 		return item.Function + "\x00" + strconv.Itoa(item.Position)
 	})
-	into.FunctionOwners = append(into.FunctionOwners, partial.FunctionOwners...)
 	mergeCallbackBindings(into, partial)
 	into.SuspensionSites = mergeByEntityID(into.SuspensionSites, partial.SuspensionSites, func(item SuspensionSite) string { return item.EntityID })
 	into.Accesses = mergeByEntityID(into.Accesses, partial.Accesses, func(item Access) string { return item.EntityID })
@@ -1580,7 +1569,6 @@ func sortSnapshot(snapshot *Snapshot) {
 	slices.SortFunc(snapshot.ParameterAssignments, func(a, b ParameterAssignment) int {
 		return cmp.Or(strings.Compare(a.Function, b.Function), cmp.Compare(a.Position, b.Position))
 	})
-	slices.SortFunc(snapshot.FunctionOwners, func(a, b FunctionOwner) int { return strings.Compare(a.Function, b.Function) })
 	slices.SortFunc(snapshot.SuspensionSites, func(a, b SuspensionSite) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
 	slices.SortFunc(snapshot.Accesses, func(a, b Access) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
 	slices.SortFunc(snapshot.TypeRefs, func(a, b TypeRef) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
@@ -1642,7 +1630,14 @@ func mergeByEntityID[T any](existing []T, incoming []T, entityID func(T) string)
 	return existing
 }
 
-// walkFunctions tracks execution-context owners only for enclosure rows.
+func newFunctionState(node *ast.Node, record *functionDescriptor, currentFunction *functionState) *functionState {
+	state := &functionState{record: record, decoratorOwner: currentFunction}
+	if record == nil || node.Body() == nil {
+		state.reason = "unsupported_context"
+	}
+	return state
+}
+
 func (e *extractor) walkFunctions(node *ast.Node, currentFunction *functionState, origin observationOrigin) {
 	if node == nil {
 		return
@@ -1653,16 +1648,10 @@ func (e *extractor) walkFunctions(node *ast.Node, currentFunction *functionState
 	var functionOwner *functionState
 	if ast.IsFunctionLike(node) {
 		e.collectFunction(node, currentFunction, origin)
-		if e.operations.enclosures {
-			functionOwner = &functionState{record: e.functionNodes[node], decoratorOwner: currentFunction}
-		}
+		functionOwner = newFunctionState(node, e.functionNodes[node], currentFunction)
 	}
 	node.ForEachChild(func(child *ast.Node) bool {
-		owner := currentFunction
-		if e.operations.enclosures {
-			owner = e.childFunctionOwner(node, child, currentFunction, functionOwner)
-		}
-		e.walkFunctions(child, owner, origin)
+		e.walkFunctions(child, e.childFunctionOwner(node, child, currentFunction, functionOwner), origin)
 		return false
 	})
 }
@@ -1773,13 +1762,8 @@ func (e *extractor) walkFacts(node *ast.Node, currentFunction *functionState, or
 	var functionOwner *functionState
 	if ast.IsFunctionLike(node) {
 		record := e.functionNodes[node]
-		if e.operations.functionOwners && record != nil && node.Body() != nil {
-			e.collectFunctionOwner(record, e.callSourceFor(node, currentFunction))
-		}
-		functionOwner = &functionState{record: record, decoratorOwner: currentFunction}
-		if record == nil || node.Body() == nil {
-			functionOwner.reason = "unsupported_context"
-		} else if e.operations.functionRefs && createsFunctionValue(node) {
+		functionOwner = newFunctionState(node, record, currentFunction)
+		if record != nil && node.Body() != nil && e.operations.functionRefs && createsFunctionValue(node) {
 			e.recordFnRef(e.callSourceFor(node, currentFunction), record, node)
 		}
 	}
@@ -1949,26 +1933,30 @@ func (e *extractor) collectFunction(node *ast.Node, currentFunction *functionSta
 		value := e.functionSignatureObservation(node, parameterTypes, returnType)
 		observation = &value
 	}
+	source := e.callSourceFor(node, currentFunction)
+	owner := source.key
+	if source.module {
+		owner = moduleID(source.path)
+	}
 	semanticKey := stored.SemanticKey
 	record := Function{
-		EntityID:         semanticKey,
-		SemanticKey:      semanticKey,
-		Name:             displayName,
-		Kind:             meta.kind,
-		FilePath:         nameRange.File,
-		ContainerName:    containerName,
-		IsExported:       meta.exported || e.isExportedFunction(node, meta) || binding != nil && (binding.exported || e.isExportedFunction(node, binding)),
-		IsAsync:          ast.HasSyntacticModifier(node, ast.ModifierFlagsAsync),
-		Signature:        observation,
-		SignatureOmitted: omitted,
-		Range:            e.nodeLocation(file, node),
+		EntityID:          semanticKey,
+		SemanticKey:       semanticKey,
+		Name:              displayName,
+		Kind:              meta.kind,
+		FilePath:          nameRange.File,
+		ContainerName:     containerName,
+		IsExported:        meta.exported || e.isExportedFunction(node, meta) || binding != nil && (binding.exported || e.isExportedFunction(node, binding)),
+		IsAsync:           ast.HasSyntacticModifier(node, ast.ModifierFlagsAsync),
+		Owner:             owner,
+		UnsupportedReason: source.reason,
+		Signature:         observation,
+		SignatureOmitted:  omitted,
+		Range:             e.nodeLocation(file, node),
 	}
 	e.trackNull(semanticKey, "function", node)
 	e.trackNamed(semanticKey, "function", node)
 	e.functions = append(e.functions, record)
-	if e.operations.enclosures && stored.node == node && currentFunction != nil && currentFunction.record != nil {
-		e.functionEnclosures = append(e.functionEnclosures, FunctionEnclosure{Outer: currentFunction.record.SemanticKey, Inner: semanticKey})
-	}
 	return stored
 }
 

@@ -178,24 +178,6 @@ func (e *extractor) collectParameterAssignment(node *ast.Node) {
 	}
 }
 
-// collectFunctionOwner uses the source that site ownership would compute for
-// a site at the function node.
-func (e *extractor) collectFunctionOwner(record *functionDescriptor, source callSource) {
-	if e.operations.visits != nil {
-		e.operations.visits.functionOwners++
-	}
-	owner := FunctionOwner{Function: record.SemanticKey}
-	switch {
-	case source.reason != "":
-		owner.UnsupportedReason = source.reason
-	case source.module:
-		owner.Owner = moduleID(source.path)
-	default:
-		owner.Owner = source.key
-	}
-	e.functionOwners = append(e.functionOwners, owner)
-}
-
 // classifyDeclarationInitializer applies the closed variable initializer
 // population to a variable declaration in a primary file.
 func (e *extractor) classifyDeclarationInitializer(fact *DeclarationFact, node *ast.Node) {
