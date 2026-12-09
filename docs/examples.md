@@ -1888,11 +1888,12 @@ export default rule<z.infer<typeof config>>("semantic.no-brand-casts")
 		Decl violation(Site, File).
 		violation(Site, File) :- scoped(Site, File), ts.type_assertion_target(Site, T),
 			contains_brand(T, B), !source_brand(Site, B).
+		Decl has_target(Site).
+		has_target(Site) :- ts.type_assertion_target(Site, _).
 		Decl indeterminate(Site, File, Reason).
 		indeterminate(Site, File, /unresolved) :- scoped(Site, File),
 			ts.type_assertion_target(Site, T), ts.type_reaches_unresolved(T).
-		indeterminate(Site, File, Reason) :- scoped(Site, File),
-			ts.type_assertion_incomplete(Site, /target, Reason).
+		indeterminate(Site, File, /unsupported) :- scoped(Site, File), !has_target(Site).
 	`)
 	.report("violation", "indeterminate")
 	.expectNonEmpty("brand")

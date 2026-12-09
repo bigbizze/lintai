@@ -6,7 +6,7 @@ func allSemanticOperations() semanticOperations {
 		functionRefs: true, typeRefs: true, accesses: true, ambient: true,
 		suspensions: true, exports: true, signatures: true, declarationTypes: true,
 		typeStructure: true, sourceRecovery: true, arguments: true, parameterBindings: true,
-		functionOwners: true, declarationInitializers: true, assertions: true, assertionTypes: true,
+		functionOwners: true, declarationInitializers: true, assertions: true,
 		enclosures: true, parameterUses: true, argumentBindings: true, argumentFunctions: true,
 	}
 }
@@ -14,7 +14,7 @@ func allSemanticOperations() semanticOperations {
 // The groups keep the table below explicit while documenting shared roots.
 // Type rows need signature, exported-declaration and assertion roots so that
 // their structure and locations do not depend on which root first exposed a
-// type. Every entry with typeStructure therefore also has assertionTypes.
+// type. Every entry with typeStructure therefore also has assertions.
 var (
 	functionOperations        = semanticOperations{functions: true}
 	signatureOperations       = semanticOperations{functions: true, signatures: true}
@@ -29,12 +29,12 @@ var (
 	exportOperations = semanticOperations{exports: true}
 	typeOperations   = semanticOperations{
 		functions: true, exports: true, signatures: true, declarationTypes: true, typeStructure: true,
-		assertions: true, assertionTypes: true,
+		assertions: true,
 	}
 	declarationTypeOperations = semanticOperations{
 		functions: true, calls: true, callDeclarations: true, exports: true,
 		signatures: true, declarationTypes: true, typeStructure: true,
-		assertions: true, assertionTypes: true,
+		assertions: true,
 	}
 	siteOperations = semanticOperations{
 		functions: true, imports: true, calls: true, functionRefs: true, typeRefs: true,
@@ -45,14 +45,13 @@ var (
 		functions: true, imports: true, calls: true, callDeclarations: true, functionRefs: true,
 		typeRefs: true, accesses: true, ambient: true, suspensions: true, exports: true,
 		signatures: true, declarationTypes: true, typeStructure: true, arguments: true,
-		assertions: true, assertionTypes: true,
+		assertions: true,
 	}
 	argumentOperations               = semanticOperations{functions: true, calls: true, arguments: true}
 	parameterReferenceOperations     = semanticOperations{functions: true, calls: true, arguments: true, parameterBindings: true}
 	functionOwnerOperations          = semanticOperations{functions: true, functionOwners: true}
 	declarationInitializerOperations = semanticOperations{functions: true, exports: true, declarationInitializers: true}
 	assertionOperations              = semanticOperations{functions: true, assertions: true}
-	assertionTypeOperations          = semanticOperations{functions: true, assertions: true, assertionTypes: true}
 	// Each callback binding family has its own flag, so existing relations
 	// never start it. Function arguments are validated against their fn_ref.
 	enclosureOperations        = semanticOperations{functions: true, enclosures: true}
@@ -110,7 +109,6 @@ var relationOperations = map[string]semanticOperations{
 	"type_assertion":                  assertionOperations,
 	"type_assertion_const":            assertionOperations,
 	"type_assertion_operand":          assertionOperations,
-	"type_assertion_incomplete":       assertionTypeOperations,
 	"type_assertion_target":           typeOperations,
 	"type_assertion_source":           typeOperations,
 	"call_site":                       callOperations,
@@ -229,7 +227,6 @@ func operationsForRelations(relations []string) semanticOperations {
 		operations.functionOwners = operations.functionOwners || demand.functionOwners
 		operations.declarationInitializers = operations.declarationInitializers || demand.declarationInitializers
 		operations.assertions = operations.assertions || demand.assertions
-		operations.assertionTypes = operations.assertionTypes || demand.assertionTypes
 		operations.enclosures = operations.enclosures || demand.enclosures
 		operations.parameterUses = operations.parameterUses || demand.parameterUses
 		operations.argumentBindings = operations.argumentBindings || demand.argumentBindings

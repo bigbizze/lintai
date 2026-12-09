@@ -156,36 +156,15 @@ const branded = 'usr_a1' as SemanticUserId;
 			{"src/legacy.js", 8, AssertionFormJSDocType},
 		} {
 			got := one(tc.file, tc.line)
-			if got.Form != tc.form || !got.Const || got.Target != "" || got.Source != "" || len(got.Incomplete) != 0 {
+			if got.Form != tc.form || !got.Const || got.Target != "" || got.Source != "" {
 				t.Errorf("%s:%d: const assertion %+v", tc.file, tc.line, got)
 			}
 		}
 	})
 
 	t.Run("any versus unresolved", func(t *testing.T) {
-		reachesUnresolved := func(root string) bool {
-			seen := map[string]bool{}
-			var visit func(id string) bool
-			visit = func(id string) bool {
-				if id == "" || seen[id] {
-					return false
-				}
-				seen[id] = true
-				item := types.get(id)
-				if slices.Contains(item.Incomplete, IncompleteUnresolved) {
-					return true
-				}
-				for _, child := range item.children() {
-					if visit(child) {
-						return true
-					}
-				}
-				return false
-			}
-			return visit(root)
-		}
 		anyCast := one("src/unresolved.ts", 4)
-		if anyCast.Target == "" || types.get(anyCast.Target).Kind != TypeKindAny || len(anyCast.Incomplete) != 0 {
+		if anyCast.Target == "" || types.get(anyCast.Target).Kind != TypeKindAny {
 			t.Errorf("x as any: %+v", anyCast)
 		}
 		missing := one("src/unresolved.ts", 5)
@@ -194,11 +173,6 @@ const branded = 'usr_a1' as SemanticUserId;
 		missingSource := one("src/unresolved.ts", 8)
 		missingNonNull := one("src/unresolved.ts", 9)
 		partialSource := one("src/unresolved.ts", 10)
-		for _, item := range []TypeAssertion{anyCast, missing, partial, indexed, missingSource, missingNonNull, partialSource} {
-			if len(item.Incomplete) != 0 {
-				t.Errorf("line %d: unexpected type_assertion_incomplete: %+v", item.Range.StartLine, item)
-			}
-		}
 		unresolvedID := missing.Target
 		if unresolvedID == "" || unresolvedID == anyCast.Target {
 			t.Fatalf("missing target %q vs any %q", unresolvedID, anyCast.Target)
@@ -215,7 +189,7 @@ const branded = 'usr_a1' as SemanticUserId;
 			`Box<User["missing"]>`:   indexed.Target,
 			"boxOfMissing as User":   partialSource.Source,
 		} {
-			if id == "" || id == unresolvedID || !reachesUnresolved(id) {
+			if id == "" || id == unresolvedID || !types.reachesUnresolved(id) {
 				t.Errorf("%s: id=%q does not reach /unresolved", label, id)
 			}
 		}
@@ -324,23 +298,9 @@ const branded = 'usr_a1' as SemanticUserId;
 
 	t.Run("brand", func(t *testing.T) {
 		branded := one("src/join.ts", 7)
-		seen := map[string]bool{}
-		queue := []string{branded.Target}
-		found := false
-		for len(queue) > 0 {
-			id := queue[0]
-			queue = queue[1:]
-			if id == "" || seen[id] {
-				continue
-			}
-			seen[id] = true
-			item := types.get(id)
-			if item.Named && item.Origin == "semantic-values" && item.Name == "Nominal" && item.OriginKind == "package" {
-				found = true
-				break
-			}
-			queue = append(queue, item.children()...)
-		}
+		found := types.reaches(branded.Target, func(item TypeFact) bool {
+			return item.Named && item.Origin == "semantic-values" && item.Name == "Nominal" && item.OriginKind == "package"
+		})
 		if !found {
 			t.Errorf("brand target does not reach Nominal: %+v", types.get(branded.Target))
 		}

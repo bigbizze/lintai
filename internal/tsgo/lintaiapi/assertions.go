@@ -90,7 +90,7 @@ func (e *extractor) collectTypeAssertion(node *ast.Node, owner *functionState, o
 			break
 		}
 	}
-	if e.operations.assertionTypes && !item.Const {
+	if e.operations.typeStructure && !item.Const {
 		e.resolveAssertionTypes(node, &item, origin)
 	}
 	e.typeAssertions = append(e.typeAssertions, item)
@@ -109,13 +109,6 @@ func (e *extractor) resolveAssertionTypes(node *ast.Node, item *TypeAssertion, o
 		target = e.checker.GetTypeFromTypeNode(node.Type())
 	}
 	source := e.checker.GetTypeAtLocation(node.Expression())
-	resolve := func(part string, t *checker.Type) string {
-		if t == nil {
-			item.Incomplete = append(item.Incomplete, TypeAssertionUncertainty{Part: part, Reason: "unsupported"})
-			return ""
-		}
-		return e.emitFunctionType(t, origin)
-	}
-	item.Source = resolve("source", source)
-	item.Target = resolve("target", target)
+	item.Source = e.emitFunctionType(source, origin)
+	item.Target = e.emitFunctionType(target, origin)
 }

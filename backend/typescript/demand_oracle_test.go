@@ -100,10 +100,8 @@ export const bound = apply(helper);
 	// The checker normally supplies even unresolved annotations as error types;
 	// the defensive partial-signature projection is covered separately by
 	// TestWholeSignatureProjection and has no known source-level witness.
-	// Likewise, type_assertion_incomplete records only a nil checker type.
 	exemptions := map[string]string{
-		"ts.signature_incomplete":      "no known source-level witness for a missing checker signature or type slot",
-		"ts.type_assertion_incomplete": "no known source-level witness for a nil checker assertion type",
+		"ts.signature_incomplete": "no known source-level witness for a missing checker signature or type slot",
 	}
 	coverage := map[string]int{}
 	reasons := map[facts.Value]bool{}

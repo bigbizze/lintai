@@ -458,7 +458,7 @@ Decl type_assertion(Site, Form)
 Decl type_assertion_const(Site)
   descr [
     extensional(),
-    doc("Const assertion; it has no target, source or incomplete rows."),
+    doc("Const assertion; it has no target or source rows."),
     arg(Site, "Site"),
     arg_role(Site, "entity"),
     arg_report_support(Site, "required")
@@ -486,22 +486,6 @@ Decl type_assertion_source(Site, Type)
     arg(Type, "Type"),
     arg_role(Type, "entity"),
     arg_report_support(Type, "optional")
-  ].
-
-Decl type_assertion_incomplete(Site, Part, Reason)
-  descr [
-    extensional(),
-    doc("Part /target or /source has no checker type (/unsupported)."),
-    arg(Site, "Site"),
-    arg_role(Site, "entity"),
-    arg_report_support(Site, "required"),
-    arg(Part, "Part"),
-    arg_representation(Part, "name"),
-    arg_allowed_name(Part, "target"),
-    arg_allowed_name(Part, "source"),
-    arg(Reason, "Reason"),
-    arg_representation(Reason, "name"),
-    arg_allowed_name(Reason, "unsupported")
   ].
 
 Decl type_assertion_operand(Site, Inner)

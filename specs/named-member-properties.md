@@ -71,7 +71,7 @@ Use `e.checker.GetPropertiesOfType(t)`, as `anonymousObjectShape` does. It retur
 * **Skip on named types:** methods and names for which `isInternalSymbolName` is true. If a skipped instance field or accessor has an internal name (for example `#approval` or a `unique symbol` key), record `/members_omitted` even if methods were also skipped. Static members do not belong to the instance.
 * **Per property:** apply the same `RemoveMissingOrUndefinedType` for optional members, and the same optional and readonly marks, as `anonymousObjectShape`.
 * **Signatures:** if the type has call, construct or index signatures, add `/signatures`, as `anonymousObjectShape` does. Do not list them.
-* **Unresolved bases:** if the type or any class or interface that it inherits from (directly, through a type reference, or through an intersection) has an `extends` clause whose base does not resolve, list the properties that resolve and record `/members_omitted`. The checker drops an unresolved base, so its members cannot be listed.
+* **Unresolved bases:** if the type or any class or interface that it inherits from (directly, through a type reference, through an intersection, or through a mapped type or type alias) has an `extends` clause whose base does not resolve, list the properties that resolve and record `/members_omitted`. The checker drops an unresolved base, so its members cannot be listed. `class X extends null` is valid and does not count as an unresolved base.
 
 Share the property type and mark extraction with `anonymousObjectShape`, not the named-type method filter. Preserve existing anonymous rows and keys: `{ run(): number }` must keep its `run` property and remain distinct from `{}`.
 

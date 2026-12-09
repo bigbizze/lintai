@@ -837,43 +837,126 @@ func (e *extractor) classOrInterfaceShape(shape *typeShape, t *checker.Type, tar
 	}
 }
 
-// hasUnresolvedBase reports whether a class or interface, or a class or
-// interface that it inherits from, has an extends clause with no base type.
-// The checker drops a base type that does not resolve, so the type would
-// otherwise look complete without the members of that base.
+// hasUnresolvedBase reports whether a class or interface, or a base that it
+// inherits from, has an extends clause with no base type. The checker drops a
+// base type that does not resolve, so the type would otherwise look complete
+// without the members of that base.
 func (e *extractor) hasUnresolvedBase(t *checker.Type) bool {
-	if t.Flags()&checker.TypeFlagsIntersection != 0 {
-		return slices.ContainsFunc(t.Types(), e.hasUnresolvedBase)
-	}
-	if t.ObjectFlags()&checker.ObjectFlagsReference != 0 && t.Target() != nil {
-		t = t.Target()
-	}
-	if t.ObjectFlags()&checker.ObjectFlagsClassOrInterface == 0 {
-		return false
-	}
 	if result, ok := e.unresolvedBases[t]; ok {
 		return result
 	}
+	result, _ := e.checkUnresolvedBase(t, make(map[*checker.Type]bool))
 	if e.unresolvedBases == nil {
 		e.unresolvedBases = make(map[*checker.Type]bool)
 	}
-	// A cycle is reported by the checker, which then gives no base types.
-	e.unresolvedBases[t] = false
+	e.unresolvedBases[t] = result
+	return result
+}
+
+func (e *extractor) checkUnresolvedBase(t *checker.Type, seen map[*checker.Type]bool) (bool, bool) {
+	if t == nil {
+		return false, false
+	}
+	if unresolvedType(t) {
+		return true, false
+	}
+	if result, ok := e.unresolvedBases[t]; ok {
+		return result, false
+	}
+	if seen[t] {
+		return false, true
+	}
+	seen[t] = true
+	checkAny := func(types []*checker.Type) (bool, bool) {
+		cycled := false
+		for _, item := range types {
+			found, itemCycled := e.checkUnresolvedBase(item, seen)
+			if found {
+				return true, false
+			}
+			cycled = cycled || itemCycled
+		}
+		return false, cycled
+	}
+	memoize := func(result, cycled bool) (bool, bool) {
+		if result || !cycled {
+			if e.unresolvedBases == nil {
+				e.unresolvedBases = make(map[*checker.Type]bool)
+			}
+			e.unresolvedBases[t] = result
+		}
+		return result, cycled
+	}
+	if t.Flags()&checker.TypeFlagsIntersection != 0 {
+		return memoize(checkAny(t.Types()))
+	}
+	if t.ObjectFlags()&checker.ObjectFlagsMapped != 0 {
+		var sources []*checker.Type
+		if alias := t.Alias(); alias != nil {
+			if args := alias.TypeArguments(); len(args) > 0 {
+				sources = append(sources, args...)
+			} else if sym := alias.Symbol(); sym != nil {
+				for _, decl := range sym.Declarations() {
+					if !ast.IsTypeAliasDeclaration(decl) || decl.Type() == nil {
+						continue
+					}
+					rhs := ast.SkipTypeParentheses(decl.Type())
+					sources = append(sources, e.checker.GetTypeFromTypeNode(rhs))
+					if ast.IsTypeReferenceNode(rhs) {
+						for _, argNode := range rhs.TypeArguments() {
+							sources = append(sources, e.checker.GetTypeFromTypeNode(argNode))
+						}
+					}
+				}
+			}
+		}
+		if constraint := t.AsMappedType().ConstraintType(); constraint != nil && constraint.Flags()&checker.TypeFlagsIndex != 0 {
+			sources = append(sources, constraint.AsIndexType().Target())
+		}
+		if symbol := t.Symbol(); symbol != nil {
+			for _, declaration := range symbol.Declarations() {
+				if !ast.IsMappedTypeNode(declaration) {
+					continue
+				}
+				tp := declaration.AsMappedTypeNode().TypeParameter
+				if tp == nil {
+					continue
+				}
+				constraint := tp.AsTypeParameterDeclaration().Constraint
+				if constraint != nil && ast.IsTypeOperatorNode(constraint) && constraint.AsTypeOperatorNode().Operator == ast.KindKeyOfKeyword && constraint.Type() != nil {
+					sources = append(sources, e.checker.GetTypeFromTypeNode(constraint.Type()))
+				}
+			}
+		}
+		return memoize(checkAny(sources))
+	}
+	if t.ObjectFlags()&checker.ObjectFlagsReference != 0 && t.Target() != nil && t.Target() != t {
+		return memoize(e.checkUnresolvedBase(t.Target(), seen))
+	}
+	if t.ObjectFlags()&checker.ObjectFlagsClassOrInterface == 0 {
+		return false, false
+	}
 	clauses := 0
 	if symbol := t.Symbol(); symbol != nil {
 		for _, declaration := range symbol.Declarations() {
 			switch {
 			case ast.IsInterfaceDeclaration(declaration):
 				clauses += len(ast.GetExtendsHeritageClauseElements(declaration))
-			case ast.IsClassLike(declaration) && ast.GetClassExtendsHeritageElement(declaration) != nil:
-				clauses++
+			case ast.IsClassLike(declaration):
+				if ext := ast.GetClassExtendsHeritageElement(declaration); ext != nil {
+					expr := ext.Expression()
+					if expr == nil || ast.SkipParentheses(expr).Kind != ast.KindNullKeyword {
+						clauses++
+					}
+				}
 			}
 		}
 	}
 	bases := e.checker.GetBaseTypes(t)
-	result := len(bases) < clauses || slices.ContainsFunc(bases, e.hasUnresolvedBase)
-	e.unresolvedBases[t] = result
-	return result
+	if len(bases) < clauses {
+		return memoize(true, false)
+	}
+	return memoize(checkAny(bases))
 }
 
 // propertyShape returns the type and marks of an object type property. An
