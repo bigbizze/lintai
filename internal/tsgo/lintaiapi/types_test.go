@@ -786,7 +786,13 @@ export function outer<T>(value: T) { class Inner { plain = 1; } return new Inner
 export function request(x: Request): void {}
 export interface ExtendsMissing extends MissingBase { ok: string }
 export class ExtendsMissingClass extends MissingBase { ok = ""; }
-export function unresolved(x: ExtendsMissing, y: ExtendsMissingClass): void {}
+export interface Leaf extends ExtendsMissing { l: string }
+export interface MidGen<T> extends MissingBase { m: T }
+export interface LeafGen extends MidGen<string> { l: string }
+export interface Other { o: string }
+export type BothMissing = ExtendsMissing & Other;
+export interface LeafInter extends BothMissing { l: string }
+export function unresolved(x: ExtendsMissing, y: ExtendsMissingClass, a: Leaf, b: LeafGen, c: LeafInter): void {}
 `,
 	}
 	x := newTypeIndex(t, buildTestSnapshot(t, files))
@@ -930,9 +936,13 @@ export function unresolved(x: ExtendsMissing, y: ExtendsMissingClass): void {}
 	// external declarations of a derived package interface.
 	expect("Request", x.param("request", 0), nil, IncompleteExternalMembers)
 
-	// A base that does not resolve prevents expansion.
-	expect("ExtendsMissing", x.param("unresolved", 0), nil, IncompleteMembersOmitted)
-	expect("ExtendsMissingClass", x.param("unresolved", 1), nil, IncompleteMembersOmitted)
+	// An unresolved base still lists resolved properties with /members_omitted,
+	// including through inherited, generic and intersection chains.
+	expect("ExtendsMissing", x.param("unresolved", 0), []string{"ok"}, IncompleteMembersOmitted)
+	expect("ExtendsMissingClass", x.param("unresolved", 1), []string{"ok"}, IncompleteMembersOmitted)
+	expect("Leaf", x.param("unresolved", 2), []string{"l", "ok"}, IncompleteMembersOmitted)
+	expect("LeafGen", x.param("unresolved", 3), []string{"l", "m"}, IncompleteMembersOmitted)
+	expect("LeafInter", x.param("unresolved", 4), []string{"l", "o", "ok"}, IncompleteMembersOmitted)
 }
 
 // 14. Ambient module declarations are classified by their containing file,
@@ -1226,5 +1236,54 @@ export function use(f: Functor<string>): void {}
 	}
 	if got := x.get(functorB.Props[0].Type).SigReturns; got != functorB.ID {
 		t.Fatalf("nested Functor<B> ID = %s, want %s", got, functorB.ID)
+	}
+}
+
+func TestTypeFactsUnresolvedErrorTypes(t *testing.T) {
+	snap := buildTestSnapshot(t, map[string]string{
+		"src/unresolved.ts": `export interface Base<T> { v: T }
+export interface Sub extends Base<Missing> { s: string }
+export type Broken = { x: Missing };
+export function withMissing(x: Missing): Missing { return x; }
+export function withAny(x: any): any { return x; }
+export function use(a: Broken, b: Sub): void {}
+`,
+	})
+	x := newTypeIndex(t, snap)
+	missingParam := x.param("withMissing", 0)
+	missingReturn := x.returns("withMissing")
+	anyParam := x.param("withAny", 0)
+	if missingParam.Kind != TypeKindOther || !slices.Equal(missingParam.Incomplete, []string{IncompleteUnresolved}) || missingParam.Display != "unresolved" {
+		t.Fatalf("withMissing param = %+v", missingParam)
+	}
+	if missingReturn.ID != missingParam.ID || missingParam.ID == anyParam.ID || anyParam.Kind != TypeKindAny {
+		t.Fatalf("missing=%+v return=%+v any=%+v", missingParam, missingReturn, anyParam)
+	}
+	reaches := func(root string) bool {
+		seen := map[string]bool{}
+		var visit func(id string) bool
+		visit = func(id string) bool {
+			if seen[id] {
+				return false
+			}
+			seen[id] = true
+			item := x.get(id)
+			if slices.Contains(item.Incomplete, IncompleteUnresolved) {
+				return true
+			}
+			for _, child := range item.children() {
+				if visit(child) {
+					return true
+				}
+			}
+			return false
+		}
+		return visit(root)
+	}
+	for index, label := range []string{"Broken", "Sub"} {
+		param := x.param("use", index)
+		if !reaches(param.ID) {
+			t.Errorf("%s does not reach /unresolved: %+v", label, param)
+		}
 	}
 }

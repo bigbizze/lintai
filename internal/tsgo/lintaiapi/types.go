@@ -51,6 +51,7 @@ const (
 	IncompleteMembersOmitted  = "members_omitted"
 	IncompleteMethodsOmitted  = "methods_omitted"
 	IncompleteExternalMembers = "external_members"
+	IncompleteUnresolved      = "unresolved"
 )
 
 // Marks of a tuple element or a signature parameter.
@@ -242,6 +243,9 @@ func (s *typeShape) children() []*checker.Type {
 
 func (e *extractor) newTypeFact(t *checker.Type, id string, display string) *TypeFact {
 	shape := e.typeShapeOf(t)
+	if slices.Contains(shape.incomplete, IncompleteUnresolved) {
+		display = "unresolved"
+	}
 	fact := &TypeFact{
 		ID:      id,
 		Named:   shape.named,
@@ -559,6 +563,9 @@ var keywordTypeKinds = []struct {
 // classifyType applies the classification of the structural type facts
 // spec, section 4.2. The first matching case wins.
 func (e *extractor) classifyType(t *checker.Type) *typeShape {
+	if unresolvedType(t) {
+		return &typeShape{kind: TypeKindOther, otherKey: jsonQuote("unresolved"), incomplete: []string{IncompleteUnresolved}}
+	}
 	flags := t.Flags()
 	for _, item := range keywordTypeKinds {
 		if flags&item.flag != 0 {
@@ -586,6 +593,19 @@ func (e *extractor) classifyType(t *checker.Type) *typeShape {
 	}
 	e.structureShape(shape, t)
 	return shape
+}
+
+// unresolvedType matches the checker's error and unresolved intrinsic types
+// and its isErrorType alias rule.
+func unresolvedType(t *checker.Type) bool {
+	if t.Flags()&checker.TypeFlagsAny == 0 {
+		return false
+	}
+	if t.Alias() != nil {
+		return true
+	}
+	name := t.AsIntrinsicType().IntrinsicName()
+	return name == "error" || name == "unresolved"
 }
 
 func literalShape(t *checker.Type) *typeShape {
@@ -762,11 +782,12 @@ func (e *extractor) anonymousObjectShape(shape *typeShape, t *checker.Type) {
 }
 
 // classOrInterfaceShape lists the properties of a class or interface that
-// has no type parameters or type arguments, whose declarations are all in
-// workspace source, and whose base types all resolve. Methods are not listed. Another class or interface
-// gets /external_members when every declaration is in a default library or
-// dependency file, and /members_omitted otherwise. The properties are not
-// part of the key, so they do not change the type ID.
+// has no type parameters or type arguments and whose declarations are all in
+// workspace source. Methods are not listed. If any inherited base does not
+// resolve, resolved properties are still listed alongside /members_omitted.
+// Another class or interface gets /external_members when every declaration is
+// in a default library or dependency file, and /members_omitted otherwise.
+// The properties are not part of the key, so they do not change the type ID.
 func (e *extractor) classOrInterfaceShape(shape *typeShape, t *checker.Type, target *checker.Type) {
 	var declarations []*ast.Node
 	if symbol := target.Symbol(); symbol != nil {
@@ -783,7 +804,6 @@ func (e *extractor) classOrInterfaceShape(shape *typeShape, t *checker.Type, tar
 		expand = expand && owner == ownerWorkspace
 		external = external && owner == ownerExternal
 	}
-	expand = expand && !e.hasUnresolvedBase(target, declarations)
 	if !expand {
 		if external {
 			shape.incomplete = append(shape.incomplete, IncompleteExternalMembers)
@@ -792,7 +812,7 @@ func (e *extractor) classOrInterfaceShape(shape *typeShape, t *checker.Type, tar
 		}
 		return
 	}
-	var methods, data bool
+	methods, data := false, e.hasUnresolvedBase(target)
 	for _, property := range e.checker.GetPropertiesOfType(t) {
 		switch {
 		case property.Flags()&ast.SymbolFlagsMethod != 0:
@@ -817,20 +837,43 @@ func (e *extractor) classOrInterfaceShape(shape *typeShape, t *checker.Type, tar
 	}
 }
 
-// hasUnresolvedBase reports whether an extends clause of a declaration has
-// no base type. The checker drops a base type that does not resolve, so the
-// type would otherwise look complete without the members of that base.
-func (e *extractor) hasUnresolvedBase(target *checker.Type, declarations []*ast.Node) bool {
-	bases := 0
-	for _, declaration := range declarations {
-		switch {
-		case ast.IsInterfaceDeclaration(declaration):
-			bases += len(ast.GetExtendsHeritageClauseElements(declaration))
-		case ast.IsClassLike(declaration) && ast.GetClassExtendsHeritageElement(declaration) != nil:
-			bases++
+// hasUnresolvedBase reports whether a class or interface, or a class or
+// interface that it inherits from, has an extends clause with no base type.
+// The checker drops a base type that does not resolve, so the type would
+// otherwise look complete without the members of that base.
+func (e *extractor) hasUnresolvedBase(t *checker.Type) bool {
+	if t.Flags()&checker.TypeFlagsIntersection != 0 {
+		return slices.ContainsFunc(t.Types(), e.hasUnresolvedBase)
+	}
+	if t.ObjectFlags()&checker.ObjectFlagsReference != 0 && t.Target() != nil {
+		t = t.Target()
+	}
+	if t.ObjectFlags()&checker.ObjectFlagsClassOrInterface == 0 {
+		return false
+	}
+	if result, ok := e.unresolvedBases[t]; ok {
+		return result
+	}
+	if e.unresolvedBases == nil {
+		e.unresolvedBases = make(map[*checker.Type]bool)
+	}
+	// A cycle is reported by the checker, which then gives no base types.
+	e.unresolvedBases[t] = false
+	clauses := 0
+	if symbol := t.Symbol(); symbol != nil {
+		for _, declaration := range symbol.Declarations() {
+			switch {
+			case ast.IsInterfaceDeclaration(declaration):
+				clauses += len(ast.GetExtendsHeritageClauseElements(declaration))
+			case ast.IsClassLike(declaration) && ast.GetClassExtendsHeritageElement(declaration) != nil:
+				clauses++
+			}
 		}
 	}
-	return bases > 0 && len(e.checker.GetBaseTypes(target)) < bases
+	bases := e.checker.GetBaseTypes(t)
+	result := len(bases) < clauses || slices.ContainsFunc(bases, e.hasUnresolvedBase)
+	e.unresolvedBases[t] = result
+	return result
 }
 
 // propertyShape returns the type and marks of an object type property. An

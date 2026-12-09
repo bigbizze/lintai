@@ -50,12 +50,14 @@ export function legacy(input) {
 `,
 		"src/unresolved.ts": `import type { Box, User } from "./types";
 declare const x: unknown;
+declare const boxOfMissing: Box<Missing>;
 const anyCast = x as any;
 const missing = x as Missing;
 const partial = x as Box<Missing>;
 const indexed = x as Box<User["missing"]>;
 const missingSource = missingName as User;
 const missingNonNull = missingName!;
+const partialSource = boxOfMissing as User;
 `,
 		"src/nesting.ts": `import type { User } from "./types";
 declare const x: string | undefined;
@@ -108,7 +110,6 @@ const branded = 'usr_a1' as SemanticUserId;
 		}
 		return items[0]
 	}
-	incomplete := func(items ...TypeAssertionUncertainty) []TypeAssertionUncertainty { return items }
 	site := func(id string) SourceSite {
 		t.Helper()
 		for _, item := range snap.Sites {
@@ -162,30 +163,60 @@ const branded = 'usr_a1' as SemanticUserId;
 	})
 
 	t.Run("any versus unresolved", func(t *testing.T) {
-		unresolvedTarget := TypeAssertionUncertainty{Part: "target", Reason: "unresolved"}
-		unresolvedSource := TypeAssertionUncertainty{Part: "source", Reason: "unresolved"}
-		anyCast := one("src/unresolved.ts", 3)
+		reachesUnresolved := func(root string) bool {
+			seen := map[string]bool{}
+			var visit func(id string) bool
+			visit = func(id string) bool {
+				if id == "" || seen[id] {
+					return false
+				}
+				seen[id] = true
+				item := types.get(id)
+				if slices.Contains(item.Incomplete, IncompleteUnresolved) {
+					return true
+				}
+				for _, child := range item.children() {
+					if visit(child) {
+						return true
+					}
+				}
+				return false
+			}
+			return visit(root)
+		}
+		anyCast := one("src/unresolved.ts", 4)
 		if anyCast.Target == "" || types.get(anyCast.Target).Kind != TypeKindAny || len(anyCast.Incomplete) != 0 {
 			t.Errorf("x as any: %+v", anyCast)
 		}
-		for _, tc := range []struct {
-			line       int
-			target     bool
-			source     bool
-			incomplete []TypeAssertionUncertainty
-		}{
-			{4, false, true, incomplete(unresolvedTarget)},
-			{5, true, true, incomplete(unresolvedTarget)},
-			{6, true, true, incomplete(unresolvedTarget)},
-			{7, true, false, incomplete(unresolvedSource)},
-			{8, false, false, incomplete(unresolvedSource, unresolvedTarget)},
-		} {
-			got := one("src/unresolved.ts", tc.line)
-			if (got.Target != "") != tc.target || (got.Source != "") != tc.source || !slices.Equal(got.Incomplete, tc.incomplete) {
-				t.Errorf("line %d: %+v", tc.line, got)
+		missing := one("src/unresolved.ts", 5)
+		partial := one("src/unresolved.ts", 6)
+		indexed := one("src/unresolved.ts", 7)
+		missingSource := one("src/unresolved.ts", 8)
+		missingNonNull := one("src/unresolved.ts", 9)
+		partialSource := one("src/unresolved.ts", 10)
+		for _, item := range []TypeAssertion{anyCast, missing, partial, indexed, missingSource, missingNonNull, partialSource} {
+			if len(item.Incomplete) != 0 {
+				t.Errorf("line %d: unexpected type_assertion_incomplete: %+v", item.Range.StartLine, item)
 			}
-			if got.Target != "" && types.get(got.Target).Kind == TypeKindAny {
-				t.Errorf("line %d: unresolved target published as any", tc.line)
+		}
+		unresolvedID := missing.Target
+		if unresolvedID == "" || unresolvedID == anyCast.Target {
+			t.Fatalf("missing target %q vs any %q", unresolvedID, anyCast.Target)
+		}
+		unresolvedEntity := types.get(unresolvedID)
+		if unresolvedEntity.Kind != TypeKindOther || !slices.Equal(unresolvedEntity.Incomplete, []string{IncompleteUnresolved}) || unresolvedEntity.Display != "unresolved" {
+			t.Errorf("unresolved entity: %+v", unresolvedEntity)
+		}
+		if missingSource.Source != unresolvedID || missingNonNull.Source != unresolvedID || missingNonNull.Target != unresolvedID {
+			t.Errorf("direct unresolved parts did not share entity %q: source=%+v nonNull=%+v", unresolvedID, missingSource, missingNonNull)
+		}
+		for label, id := range map[string]string{
+			"Box<Missing>":           partial.Target,
+			`Box<User["missing"]>`:   indexed.Target,
+			"boxOfMissing as User":   partialSource.Source,
+		} {
+			if id == "" || id == unresolvedID || !reachesUnresolved(id) {
+				t.Errorf("%s: id=%q does not reach /unresolved", label, id)
 			}
 		}
 	})

@@ -500,6 +500,7 @@ type extractor struct {
 	workspaceRoot               string
 	realWorkspaceRoot           string
 	fileOwners                  map[*ast.SourceFile]int
+	unresolvedBases             map[*checker.Type]bool
 	host                        compiler.CompilerHost
 	program                     *compiler.Program
 	resolver                    module.Resolver

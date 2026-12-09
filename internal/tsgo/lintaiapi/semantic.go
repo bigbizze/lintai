@@ -748,6 +748,13 @@ func (e *extractor) addDeclaration(origin observationOrigin, node *ast.Node, sym
 	case SpaceType:
 		typeValue = e.checker.GetDeclaredTypeOfSymbol(symbol)
 	case SpaceValue:
+		// A namespace that declares no values has no value type; the
+		// checker gives its error type.
+		if symbol.Flags()&ast.SymbolFlagsValue == 0 {
+			fact.TypesComplete = false
+			fact.TypeIncomplete = append(fact.TypeIncomplete, DeclarationTypeUncertainty{space, AssociationUnsupported})
+			return id, true
+		}
 		typeValue = e.checker.GetTypeOfSymbol(symbol)
 	}
 	if typeValue == nil {

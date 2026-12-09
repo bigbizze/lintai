@@ -1889,6 +1889,8 @@ export default rule<z.infer<typeof config>>("semantic.no-brand-casts")
 		violation(Site, File) :- scoped(Site, File), ts.type_assertion_target(Site, T),
 			contains_brand(T, B), !source_brand(Site, B).
 		Decl indeterminate(Site, File, Reason).
+		indeterminate(Site, File, /unresolved) :- scoped(Site, File),
+			ts.type_assertion_target(Site, T), ts.type_reaches_unresolved(T).
 		indeterminate(Site, File, Reason) :- scoped(Site, File),
 			ts.type_assertion_incomplete(Site, /target, Reason).
 	`)
@@ -1918,7 +1920,7 @@ export default rule("arch.no-as-any")
 	.message(() => "Do not assert a value to any");
 ```
 
-An unresolved target such as `x as Missing` has no target row, so it does not report. A JSDoc cast `/** @type {any} */ (x)` in a JavaScript file reports.
+An unresolved target such as `x as Missing` has kind `/other` with `ts.type_incomplete(T, /unresolved)` rather than `/any`, so it does not report. A JSDoc cast `/** @type {any} */ (x)` in a JavaScript file reports.
 
 ## 54. No casts through `unknown`
 

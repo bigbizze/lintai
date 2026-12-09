@@ -21,14 +21,13 @@ Generic rules need the same facts:
 
 1. Publish one site per assertion expression in a primary file, with its syntax form.
 2. Link the asserted (target) type and the operand (source) type to the existing `ts.type_*` entities by type ID.
-3. Make unresolved target and source types explicit. Do not publish an unresolved type as `/any`.
+3. Make unresolved target and source types explicit: they are the shared `/unresolved` type entity, never `/any`.
 4. Link an assertion to the assertion that is its direct operand, so a rule can find double casts.
 5. Keep the demand-gating invariant of `0.11.2`: the rows of a relation requested alone are equal to its rows in full collection, with equal anchor support.
 
 ### Not in this proposal
 
 * No data-flow analysis. `const u = x as unknown; u as T` is two unrelated assertions.
-* No change to how the type graph classifies error types outside assertions (see section 13, question 3).
 * No new entity ID scheme. Assertion sites use `site-v1`.
 * No patch to `internal/tsgo/internal/`. `scripts/sync-tsgo.sh` must stay clean.
 
@@ -63,11 +62,11 @@ Types are published only when a root reaches them. Today the roots are function 
 
 A type has location support only when it is a named type declared in a workspace source file (`typeLocation`, `types.go:315`). The schema marks types `arg_report_support(Type, "optional")`.
 
-### 3.3 Error types look like `any`
+### 3.3 Error types
 
-The checker represents an unresolved type with intrinsic types that have the `Any` flag: `errorType` ("error") and `unresolvedType` ("unresolved") (`checker.go:1015-1016`). Its own `isErrorType` also treats an `Any` type with an alias as an error type (`checker.go:27260`). `classifyType` checks `keywordTypeKinds` first, so it publishes all of these as `/any` (`types.go:531-556`). The demand oracle records the effect for signatures: "The checker normally supplies even unresolved annotations as error types" (`demand_oracle_test.go:76-81`).
+The checker represents an unresolved type with intrinsic types that have the `Any` flag: `errorType` ("error") and `unresolvedType` ("unresolved") (`checker.go:1015-1016`). Its own `isErrorType` also treats an `Any` type with an alias as an error type (`checker.go:27260`). The demand oracle records the effect for signatures: "The checker normally supplies even unresolved annotations as error types" (`demand_oracle_test.go:76-81`).
 
-For assertions this is not acceptable. A rule "no `as any`" would report `x as Missing`, and a fail-closed Brand rule could not tell a missing target from a real `any`. Section 6.3 defines explicit detection.
+`classifyType` publishes every error type as one type entity with kind `/other` and `type_incomplete(T, /unresolved)`, before the keyword kinds. Every root, including assertion targets and sources, reaches it through `type_child`.
 
 ### 3.4 Demand
 
@@ -98,7 +97,7 @@ Add a section "A.10 Type assertions" to `docs/api.md`:
 | `ts.type_assertion_const/1` | `Site:E!` | The assertion is a const assertion (`as const`, `<const>`, JSDoc `@type {const}`). It has no type rows. |
 | `ts.type_assertion_target/2` | `Site:E!, Type:E?` | Known asserted type: the written type, the `satisfies` constraint, or the non-null result type. |
 | `ts.type_assertion_source/2` | `Site:E!, Type:E?` | Known type of the operand at that location, before the assertion. |
-| `ts.type_assertion_incomplete/3` | `Site:E!, Part:N, Reason:N` | Part /target or /source is /unresolved or /unsupported. A known target row can remain when only part of the written type is unresolved. |
+| `ts.type_assertion_incomplete/3` | `Site:E!, Part:N, Reason:N` | Part /target or /source has no checker type (/unsupported). |
 | `ts.type_assertion_operand/2` | `Site:E!, Inner:E!` | The operand of Site, after parentheses are removed, is the assertion site Inner. |
 
 Cardinality:
@@ -106,7 +105,7 @@ Cardinality:
 * Each assertion site has exactly one `type_assertion` row.
 * `type_assertion_const` occurs only with Form /as, /angle_bracket or /jsdoc_type.
 * A const site has no `type_assertion_target`, `type_assertion_source` or `type_assertion_incomplete` rows.
-* A non-const site has at most one target row, at most one source row, and at most one incomplete row per part. When the target row is absent, a `type_assertion_incomplete(Site, /target, _)` row exists. The same applies to the source.
+* A non-const site has at most one target row, at most one source row, and at most one incomplete row per part. When the target row is absent, a `type_assertion_incomplete(Site, /target, /unsupported)` row exists. The same applies to the source. An unresolved target or source has a row whose type reaches `type_incomplete(_, /unresolved)`.
 * A site has at most one `type_assertion_operand` row. Inner is distinct from Site and always has a `type_assertion` row.
 * Every assertion site has a `ts.site` row and either `ts.site_owner` or `ts.site_attribution_unsupported`, through the existing site table.
 
@@ -168,7 +167,7 @@ Decl type_assertion_source(Site, Type)
 Decl type_assertion_incomplete(Site, Part, Reason)
   descr [
     extensional(),
-    doc("Target or source type evidence is /unresolved or /unsupported; a known target can remain."),
+    doc("Part /target or /source has no checker type (/unsupported)."),
     arg(Site, "Site"),
     arg_role(Site, "entity"),
     arg_report_support(Site, "required"),
@@ -178,7 +177,6 @@ Decl type_assertion_incomplete(Site, Part, Reason)
     arg_allowed_name(Part, "source"),
     arg(Reason, "Reason"),
     arg_representation(Reason, "name"),
-    arg_allowed_name(Reason, "unresolved"),
     arg_allowed_name(Reason, "unsupported")
   ].
 
@@ -199,21 +197,24 @@ Both `Site` and `Inner` are sites, so their support is required. A type is locat
 
 ### 4.3 `backend/typescript/prelude.mg`
 
-Add one helper:
+Add two helpers:
 
 ```prolog
+Decl type_reaches_unresolved(Type).
+type_reaches_unresolved(T) :- type_incomplete(T, /unresolved).
+type_reaches_unresolved(T) :- type_child(T, C), type_reaches_unresolved(C).
 Decl type_assertion_cast(Site).
 type_assertion_cast(Site) :- type_assertion(Site, /as), !type_assertion_const(Site).
 type_assertion_cast(Site) :- type_assertion(Site, /angle_bracket), !type_assertion_const(Site).
 type_assertion_cast(Site) :- type_assertion(Site, /jsdoc_type), !type_assertion_const(Site).
 ```
 
-`type_assertion_cast` holds for the forms that replace the operand type with a written type without an assignability check. `satisfies` checks assignability and keeps the operand type. `x!` removes `null` and `undefined` only. A const assertion writes no type. Rules that forbid casts use this helper. Rules that need another set join `type_assertion` directly.
+`type_reaches_unresolved` holds when a type or a represented descendant is the unresolved entity, so rules can check for unresolved types without matching other `type_incomplete` reasons. `type_assertion_cast` holds for the forms that replace the operand type with a written type without an assignability check. `satisfies` checks assignability and keeps the operand type. `x!` removes `null` and `undefined` only. A const assertion writes no type. Rules that forbid casts use this helper. Rules that need another set join `type_assertion` directly.
 
 ### 4.4 Documentation text that changes
 
 * In `docs/api.md` (lines 257 and 284) and `backend/typescript/schema.mg` (line 107), the paragraph "Source syntax has one `ts.site` identity..." and the `ts.site` doc string refer to the site population. State that assertion expressions are sites.
-* Add `ts.type_assertion_cast(Site)` to the prelude table.
+* Add `ts.type_reaches_unresolved(Type)` and `ts.type_assertion_cast(Site)` to the prelude table.
 * The sentence "Types are rooted in function-signature observations and exported-declaration type subjects" becomes "... exported-declaration type subjects and type assertion targets and sources."
 
 ## 5. Syntax forms and classification
@@ -229,7 +230,7 @@ type_assertion_cast(Site) :- type_assertion(Site, /jsdoc_type), !type_assertion_
 | `SatisfiesExpression` | otherwise | /satisfies | `GetTypeFromTypeNode(node.Type())` | `GetTypeAtLocation(node.Expression())` |
 | `NonNullExpression` | always, including optional chains such as `a?.b!` | /non_null | `GetTypeAtLocation(node)` | `GetTypeAtLocation(node.Expression())` |
 
-For a non-const `as` or angle-bracket assertion, `GetTypeAtLocation(node)` returns the same type as `GetTypeFromTypeNode(node.Type())`, because `checkAssertion` returns the type from the type node (`checker.go:12565`). Use `GetTypeFromTypeNode` so that the target and the partial unresolved check in section 6.3 read the same type node.
+For a non-const `as` or angle-bracket assertion, `GetTypeAtLocation(node)` returns the same type as `GetTypeFromTypeNode(node.Type())`, because `checkAssertion` returns the type from the type node (`checker.go:12565`). Use `GetTypeFromTypeNode` to read the target type directly from the written type node.
 
 `GetTypeAtLocation` on the operand gives the flow-narrowed type at that location. That is the type the assertion acts on.
 
@@ -301,11 +302,11 @@ New roots can add type rows and can add structure observations for an existing t
 
 ### 6.3 Unresolved and unsupported types
 
-Add one helper in `lintaiapi` that matches the checker's error types without patching the vendored checker:
+Add one helper in `internal/tsgo/lintaiapi/types.go` that matches the checker's error types without patching the vendored checker:
 
 ```go
 // unresolvedType matches the checker's error and unresolved intrinsic types
-// and its isErrorType alias rule. classifyType publishes them as /any.
+// and its isErrorType alias rule.
 func unresolvedType(t *checker.Type) bool {
 	if t.Flags()&checker.TypeFlagsAny == 0 {
 		return false
@@ -318,19 +319,18 @@ func unresolvedType(t *checker.Type) bool {
 }
 ```
 
-Apply it as follows:
+`classifyType` checks `unresolvedType(t)` before `keywordTypeKinds` and returns kind `/other`, canonical key `["unresolved",[]]`, and `type_incomplete(T, /unresolved)`. `newTypeFact` sets its display text to the fixed string `unresolved`. Every unresolved type shares that single entity ID across all roots (assertions, signatures, declarations, properties and type arguments).
+
+Assertion type resolution publishes a row whenever the checker type is not nil:
 
 | Case | Result |
 |---|---|
-| Target or source checker type is nil | No row for that part. `type_assertion_incomplete(Site, Part, /unsupported)`. |
-| Target type is unresolved, for example `x as Missing` | No target row. `type_assertion_incomplete(Site, /target, /unresolved)`. |
-| Target type resolves, but a type reference inside the type node is unresolved, for example `x as Box<Missing>` | Target row. Also `type_assertion_incomplete(Site, /target, /unresolved)`. |
-| Source type is unresolved, for example `missingName as T` | No source row. `type_assertion_incomplete(Site, /source, /unresolved)`. |
-| `x as any` | Target row with `type_kind /any`. No incomplete row. |
+| Checker type is nil | No row for that part. `/unsupported`. |
+| `x as Missing`, `missingName as T`, `missingName!` | Row whose type is the unresolved entity. |
+| `x as Box<Missing>`, `boxOfMissing as T` | Row whose type reaches the unresolved entity. |
+| `x as any` | Row with `type_kind /any`. |
 
-For the partial case, walk the target type node and call `GetTypeFromTypeNode` on each descendant `TypeReference`, `TypeQuery`, `ImportType`, `IndexedAccessType` and `ThisType` node. If any result is unresolved, add the incomplete row. (Const assertions do not enter this path; a bare `const` inside a non-const type node such as `Box<const>` is an unresolved type reference.) A source type has no type node, so an unresolved part inside a resolved source type is not detected. That is the same limit that signatures have today (section 13, question 3).
-
-/non_null has no type node. Its target is unresolved when its operand is unresolved, so both parts get a row.
+`/non_null` has no type node. Its target is the unresolved entity when its operand is unresolved.
 
 Sort and deduplicate the incomplete rows by part and reason, as `sortedAmbientOrigins` (`snapshot.go:1529`) does.
 
@@ -509,6 +509,8 @@ export default rule<z.infer<typeof config>>("semantic.no-brand-casts")
 		violation(Site, File) :- scoped(Site, File), ts.type_assertion_target(Site, T),
 			contains_brand(T, B), !source_brand(Site, B).
 		Decl indeterminate(Site, File, Reason).
+		indeterminate(Site, File, /unresolved) :- scoped(Site, File),
+			ts.type_assertion_target(Site, T), ts.type_reaches_unresolved(T).
 		indeterminate(Site, File, Reason) :- scoped(Site, File),
 			ts.type_assertion_incomplete(Site, /target, Reason).
 	`)
@@ -549,7 +551,7 @@ export default rule("arch.no-as-any")
 	.message(() => "Do not assert a value to any");
 ```
 
-`x as Missing` does not report, because an unresolved target has no row (section 6.3). JS `/** @type {any} */ (x)` reports.
+`x as Missing` does not report, because an unresolved target has kind `/other` with `type_incomplete /unresolved`, not `/any` (section 6.3). JS `/** @type {any} */ (x)` reports.
 
 ### 10.3 No `as unknown as T`
 
@@ -603,7 +605,7 @@ Add `assertions_test.go`, using the helpers of `types_test.go` and `facts_test.g
 
 1. **Forms.** `x as T`, `<T>x`, `x!`, `a?.b!`, `x satisfies T`, JS `/** @type {T} */ (x)`, JS `/** @type {T} */ return x;` and JS `/** @satisfies {T} */ const v = {...}` give exactly one row each, with the forms of section 5. JS `/** @type {T} */ const x = y;` gives no row.
 2. **Const.** `[1, 2] as const`, `<const>{ a: 1 }` and JS `/** @type {const} */ ([1])` give `type_assertion_const` and no target, source or incomplete rows.
-3. **Any versus unresolved.** `x as any` has a target with `type_kind /any` and no incomplete row. `x as Missing` has no target row and `/target /unresolved`. `x as Box<Missing>` and `x as Box<User["missing"]>` have a target row and `/target /unresolved`. `missingName as T` has no source row and `/source /unresolved`. `missingName!` has neither target nor source row, and both `/target /unresolved` and `/source /unresolved`. This protects section 6.3 against a change to `classifyType` or the checker's error types.
+3. **Any versus unresolved.** `x as any` has a `/any` target. `x as Missing`, `missingName as T` and `missingName!` have rows that point to one entity with kind `/other` and `type_incomplete /unresolved`, distinct from the `any` ID. `x as Box<Missing>`, `x as Box<User["missing"]>` and `boxOfMissing as T` have rows that satisfy `type_reaches_unresolved`. No site has `type_assertion_incomplete`.
 4. **Nesting.** Each row of the table in section 5.3 gives the listed operand rows. For `'a' as unknown as T`, the outer source ID equals the inner target ID. For `(x satisfies A) as B`, the outer source ID is the type of `x`, not `A`. For JS `/** @type {A} @type {B} */ (x)`, there is no self-loop in `type_assertion_operand`.
 5. **Ownership.** An assertion at module level is owned by the module. One in a function is owned by the function. One in an instance field initializer of a class with no constructor has `/instance_construction`.
 6. **JSDoc site identity.** `/** @type {T} */ (f())` gives a call site and an assertion site with equal ranges and different IDs. Only the call site has `call_site`.
@@ -619,7 +621,7 @@ Add `assertions_test.go`, using the helpers of `types_test.go` and `facts_test.g
 * Extend `TestDemandSkipsCollectors` (`internal/tsgo/lintaiapi/relation_operations_test.go`): add a non-const assertion to its `main.ts` fixture and assert `visits.assertionTypes > 0` and `len(full.TypeAssertions) > 0` in full collection; then check:
   * `"module"` and `"fn"` alone: the `assertionTypes` counter stays 0 and `walkFacts` is not called.
   * `"type_assertion"` alone: assertion sites are collected and the `assertionTypes` counter stays 0.
-* Extend the `src/main.ts` workspace in `testDemandOracleFixtures` (`backend/typescript/demand_oracle_test.go`) so that full collection populates every new relation: an `as` cast to a type not reachable from any function signature or exported declaration (to verify assertion type-root parity), a nested `as unknown as` cast, a const assertion, a non-null assertion, `satisfies`, and `value as MissingType` for `type_assertion_incomplete`. The existing row and anchor parity checks then cover the new relations, `ts.site`, `ts.location` and every `ts.type_*` relation with assertion roots. Do not add exemptions.
+* Extend the `src/main.ts` workspace in `testDemandOracleFixtures` (`backend/typescript/demand_oracle_test.go`) so that full collection populates every new relation with a source-level witness: an `as` cast to a type not reachable from any function signature or exported declaration (to verify assertion type-root parity), a nested `as unknown as` cast, a const assertion, a non-null assertion, `satisfies`, and `value as MissingType` (which populates `ts.type_incomplete` with `/unresolved`). The existing row and anchor parity checks then cover the new relations, `ts.site`, `ts.location` and every `ts.type_*` relation with assertion roots. `ts.type_assertion_incomplete` keeps only `/unsupported` (a nil checker type), which has no known source-level witness, so it has a demand-oracle exemption like `ts.signature_incomplete`.
 
 ### 11.3 Relation examples
 
@@ -660,15 +662,14 @@ Run `go test ./cmd/lintai -run TestGoldenParity`. If any golden in `testdata/gol
 
 1. **Const assertions have no type rows.** Section 5.1 gives the reasons. If a rule needs the type of a const literal, add the rows later as an additive change. The alternative is to publish them now and accept the extra type rows.
 2. **One family for four kinds of syntax.** `satisfies` and `x!` are not casts, but they share the target and source shape, and a single family lets rules choose with `Form`. The alternative is separate relations per kind.
-3. **Error types elsewhere stay `/any`.** Signature parameters, returns and declaration types still publish unresolved types as `/any` (section 3.3). This proposal handles only assertions. A follow-up could publish `type_incomplete(T, /unresolved)` for error types. That needs its own decision, because error types currently share the ID of `any`.
-4. **Type-root cost.** Section 8.2 adds assertion roots to every group with `typeStructure`, so type-only suites now walk source files. This follows the r6 rule that a type request collects every root. If the measured cost is too high, the alternative is a separate type population for assertions, but that breaks the join with the existing `ts.type_*` entities that this proposal exists to provide.
-5. **JSDoc cast range.** A JSDoc cast is reported at its operand range (section 5.2). Covering the comment needs a range that no current site uses.
-6. **Target release.** This is a contract change (`ts-vocabulary/5`). The release number is not set here.
+3. **Type-root cost.** Section 8.2 adds assertion roots to every group with `typeStructure`, so type-only suites now walk source files. This follows the r6 rule that a type request collects every root. If the measured cost is too high, the alternative is a separate type population for assertions, but that breaks the join with the existing `ts.type_*` entities that this proposal exists to provide.
+4. **JSDoc cast range.** A JSDoc cast is reported at its operand range (section 5.2). Covering the comment needs a range that no current site uses.
+5. **Target release.** This is a contract change (`ts-vocabulary/5`). The release number is not set here.
 
 ## 14. Done when
 
 * All tests and gates in section 11 pass on macOS arm64 and Linux.
-* The demand oracle covers every new relation with no exemption and passes with row and anchor parity.
+* The demand oracle covers every new relation with a source-level witness (with `ts.type_assertion_incomplete` exempted for the nil-checker-type case, like `ts.signature_incomplete`) and passes with row and anchor parity.
 * The `a10-type-assertions` family reports the planted violations of the four example rules, including the `semantic-values` brand case and `as unknown as T`.
 * `docs/api.md`, `docs/examples.md` and the prelude table describe the new relations and helper.
 * The PR description records the measurements of section 11.5.
