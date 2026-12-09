@@ -221,7 +221,7 @@ func TestResolvedPackageEvidence(t *testing.T) {
 			if test.original != "" {
 				resolved.OriginalPath = tspath.RootedFilePathFromAbsolute(test.original)
 			}
-			if got := packageNameForResolvedImport(resolved, test.specifier, test.internal); got != test.want {
+			if got := packageNameForResolvedImport(resolved, file, test.original, test.specifier, test.internal); got != test.want {
 				t.Errorf("package = %q, want %q", got, test.want)
 			}
 		})

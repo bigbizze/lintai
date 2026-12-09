@@ -15,7 +15,6 @@ import (
 	"github.com/bigbizze/lintai/internal/tsgo/internal/ast"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/checker"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/jsnum"
-	"github.com/bigbizze/lintai/internal/tsgo/internal/tspath"
 )
 
 const (
@@ -323,7 +322,8 @@ func (e *extractor) typeLocation(t *checker.Type) *SourceLocation {
 		return nil
 	}
 	file := ast.GetSourceFileOfNode(shape.nameDecl)
-	if file == nil || file.IsDeclarationFile || !isWithinRoot(e.workspaceRoot, file.FileName().AsString()) || e.relativePath(file.FileName().AsString()) != shape.origin {
+	info := e.fileInfo(file)
+	if shape.originKind != OriginKindSourceFile || info.class != fileWorkspaceSource || info.physical != shape.origin {
 		return nil
 	}
 	nameNode := ast.GetNameOfDeclaration(shape.nameDecl)
@@ -873,47 +873,14 @@ func (e *extractor) declarationOwner(decl *ast.Node) int {
 // a workspace package's source is workspace source, and an installed
 // dependency inside the workspace is not.
 func (e *extractor) fileOwner(file *ast.SourceFile) int {
-	if file == nil {
-		return ownerOther
-	}
-	if owner, ok := e.fileOwners[file]; ok {
-		return owner
-	}
-	owner := e.resolveFileOwner(file)
-	if e.fileOwners == nil {
-		e.fileOwners = make(map[*ast.SourceFile]int)
-	}
-	e.fileOwners[file] = owner
-	return owner
-}
-
-func (e *extractor) resolveFileOwner(file *ast.SourceFile) int {
-	if e.program.IsSourceFileDefaultLibrary(file.PathKey()) {
-		return ownerExternal
-	}
-	path := e.realPath(file.FileName().AsPath())
-	if e.realWorkspaceRoot == "" {
-		e.realWorkspaceRoot = e.realPath(tspath.RootedPathFromAbsolute(e.workspaceRoot))
-	}
-	inside := isWithinRoot(e.realWorkspaceRoot, path)
-	rest := path
-	if inside {
-		rest = strings.TrimPrefix(path, strings.TrimSuffix(e.realWorkspaceRoot, "/"))
-	}
-	switch {
-	case strings.Contains(rest+"/", "/node_modules/"):
-		return ownerExternal
-	case inside && !file.IsDeclarationFile:
+	switch e.fileInfo(file).class {
+	case fileWorkspaceSource:
 		return ownerWorkspace
+	case filePackage, fileLib:
+		return ownerExternal
 	default:
 		return ownerOther
 	}
-}
-
-// realPath resolves a path through the compiler's file system, so
-// ownership uses the link target that the snapshot observed.
-func (e *extractor) realPath(path tspath.RootedPath) string {
-	return normalizeSlash(e.host.FS().Realpath(path).AsString())
 }
 
 // setOther makes a shape /other. The key has the text of the type and the
@@ -1031,7 +998,7 @@ func (e *extractor) declarationOrigin(decl *ast.Node) (string, string) {
 	if file == nil {
 		return "", ""
 	}
-	return OriginKindSourceFile, e.relativePath(file.FileName().AsString())
+	return OriginKindSourceFile, e.fileInfo(file).physical
 }
 
 func (e *extractor) declarationIDs(declarations []*ast.Node) []string {

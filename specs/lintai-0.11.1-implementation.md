@@ -109,9 +109,9 @@ Extract a shared helper in `internal/tsgo/lintaiapi/snapshot.go`:
 func packageNameFromNodeModulesPath(fileName string, keepTypesPrefix bool) (string, bool)
 ```
 
-Use it in both `externalModule` (with `keepTypesPrefix = false`) and `collectImport`. Determine the workspace target independently of package classification, so an import can be both internal and a package:
+Use it in both `externalModule` (with `keepTypesPrefix = false`, through the shared per-file classification) and `collectImport`. Determine the workspace target by resolving symlinks and testing against the physical workspace root independently of package classification, so `preserveSymlinks` does not change `import_internal` or `ToPath` and an import can be both internal and a package:
 
-1. **Path first (aligned with `externalModule` / `external_call`):** Try `ResolvedFileName`, then `OriginalPath`, using `packageNameFromNodeModulesPath` and retaining `@types/` for direct `@types/` specifiers. `OriginalPath` retains the node_modules link name when resolution follows a symlink.
+1. **Path first (aligned with `externalModule` / `external_call`):** Try `ResolvedFileName`, then `OriginalPath`, each trimmed to the path below the workspace root when inside the workspace, using `packageNameFromNodeModulesPath` and retaining `@types/` for direct `@types/` specifiers. Trimming prevents an ancestor `node_modules` directory from counting as a package. `OriginalPath` retains the node_modules link name when resolution follows a symlink.
    - Fixes `paths` aliases like `"#pkg": ["./node_modules/realpkg/dist/index.d.ts"]` → `"realpkg"` (not `"#pkg"`).
    - Aligns npm aliases (`"my-alias": "npm:real-pkg"`) with `ts.external_call` when the declaration is under `node_modules`, because both use the last `/node_modules/` directory name.
    - Maps `node_modules/@types/foo` → `"foo"` and `node_modules/@types/scope__pkg` → `"@scope/pkg"`, while keeping `"@types/foo"` when the specifier itself starts with `"@types/"`.

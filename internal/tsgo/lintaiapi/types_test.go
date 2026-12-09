@@ -977,11 +977,48 @@ func TestTypeFactsNamedMembersOwnership(t *testing.T) {
 			t.Fatal(err)
 		}
 		x := newTypeIndex(t, snap)
-		for _, name := range []string{"linked", "physical"} {
-			if shared := x.param(name, 0); shared.Name != "Shared" || len(shared.Props) != 1 || len(shared.Incomplete) != 0 {
-				t.Errorf("preserveSymlinks=%t %s: %+v", preserve, name, shared)
+		linked, physical := x.param("linked", 0), x.param("physical", 0)
+		for _, pair := range []struct {
+			name string
+			typ  TypeFact
+		}{{"linked", linked}, {"physical", physical}} {
+			if pair.typ.Name != "Shared" || len(pair.typ.Props) != 1 || len(pair.typ.Incomplete) != 0 || pair.typ.Location == nil {
+				t.Errorf("preserveSymlinks=%t %s: %+v", preserve, pair.name, pair.typ)
 			}
 		}
+		if linked.OriginKind != OriginKindSourceFile || linked.Origin != "packages/shared/src/index.ts" ||
+			linked.OriginKind != physical.OriginKind || linked.Origin != physical.Origin ||
+			(linked.Location != nil && physical.Location != nil && *linked.Location != *physical.Location) {
+			t.Errorf("preserveSymlinks=%t linked=%+v physical=%+v", preserve, linked, physical)
+		}
+		if !slices.ContainsFunc(snap.ImportEdges, func(edge ImportEdge) bool {
+			return edge.Specifier == "@ws/shared" && edge.Internal && edge.ToPath == "packages/shared/src/index.ts" && edge.Package == "@ws/shared"
+		}) {
+			t.Errorf("preserveSymlinks=%t missing internal @ws/shared import: %+v", preserve, snap.ImportEdges)
+		}
+	}
+
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ancestorRoot := filepath.Join(base, "node_modules", "app")
+	paths := writeWorkspace(t, ancestorRoot, map[string]string{
+		"tsconfig.json": strictConfig,
+		"src/a.ts":      "export interface Local { name: string }\n",
+		"src/use.ts":    "import type { Local } from \"./a\";\nexport function local(x: Local): void {}\n",
+	})
+	snap, err := BuildSnapshot(context.Background(), BuildSnapshotRequest{WorkspaceRoot: ancestorRoot, Files: paths})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if local := newTypeIndex(t, snap).param("local", 0); local.OriginKind != OriginKindSourceFile || local.Origin != "src/a.ts" || local.Location == nil {
+		t.Errorf("ancestor node_modules local type: %+v", local)
+	}
+	if !slices.ContainsFunc(snap.ImportEdges, func(edge ImportEdge) bool {
+		return edge.Specifier == "./a" && edge.Internal && edge.ToPath == "src/a.ts" && edge.Package == ""
+	}) {
+		t.Errorf("ancestor node_modules ./a import: %+v", snap.ImportEdges)
 	}
 }
 
