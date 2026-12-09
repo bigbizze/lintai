@@ -85,12 +85,8 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 			b.output.Add(b.relations["fn_async"], id)
 		}
 		if fn.UnsupportedReason != "" {
-			reason, err := name(fn.UnsupportedReason)
-			if err != nil {
-				return err
-			}
-			b.output.Add(b.relations["fn_attribution_unsupported"], id, reason)
-		} else if fn.Owner != "" {
+			b.output.Add(b.relations["fn_attribution_unsupported"], id, facts.Name(fn.UnsupportedReason))
+		} else {
 			b.output.Add(b.relations["fn_owner"], id, str(fn.Owner))
 		}
 		if fn.SignatureOmitted {

@@ -594,7 +594,6 @@ type semanticOperations struct {
 	// argument identifiers and parameter assignments with the checker.
 	arguments               bool
 	parameterBindings       bool
-	functionOwners          bool
 	declarationInitializers bool
 
 	assertions       bool
@@ -617,7 +616,7 @@ type semanticOperationVisits struct {
 	walkFacts, matchFnRef, semanticExports, callDeclarations, assertionTypes int
 	parameterScans, argumentBindings                                         int
 
-	parameterBindings, functionOwners, declarationInitializers int
+	parameterBindings, declarationInitializers int
 }
 
 // snapshotExtraction belongs to one BuildSnapshot call, so concurrent
@@ -1951,33 +1950,26 @@ func (e *extractor) collectFunction(node *ast.Node, currentFunction *functionSta
 		value := e.functionSignatureObservation(node, parameterTypes, returnType)
 		observation = &value
 	}
+	source := e.callSourceFor(node, currentFunction)
+	owner := source.key
+	if source.module {
+		owner = moduleID(source.path)
+	}
 	semanticKey := stored.SemanticKey
 	record := Function{
-		EntityID:         semanticKey,
-		SemanticKey:      semanticKey,
-		Name:             displayName,
-		Kind:             meta.kind,
-		FilePath:         nameRange.File,
-		ContainerName:    containerName,
-		IsExported:       meta.exported || e.isExportedFunction(node, meta) || binding != nil && (binding.exported || e.isExportedFunction(node, binding)),
-		IsAsync:          ast.HasSyntacticModifier(node, ast.ModifierFlagsAsync),
-		Signature:        observation,
-		SignatureOmitted: omitted,
-		Range:            e.nodeLocation(file, node),
-	}
-	if e.operations.functionOwners {
-		if e.operations.visits != nil {
-			e.operations.visits.functionOwners++
-		}
-		source := e.callSourceFor(node, currentFunction)
-		switch {
-		case source.reason != "":
-			record.UnsupportedReason = source.reason
-		case source.module:
-			record.Owner = moduleID(source.path)
-		default:
-			record.Owner = source.key
-		}
+		EntityID:          semanticKey,
+		SemanticKey:       semanticKey,
+		Name:              displayName,
+		Kind:              meta.kind,
+		FilePath:          nameRange.File,
+		ContainerName:     containerName,
+		IsExported:        meta.exported || e.isExportedFunction(node, meta) || binding != nil && (binding.exported || e.isExportedFunction(node, binding)),
+		IsAsync:           ast.HasSyntacticModifier(node, ast.ModifierFlagsAsync),
+		Owner:             owner,
+		UnsupportedReason: source.reason,
+		Signature:         observation,
+		SignatureOmitted:  omitted,
+		Range:             e.nodeLocation(file, node),
 	}
 	e.trackNull(semanticKey, "function", node)
 	e.trackNamed(semanticKey, "function", node)

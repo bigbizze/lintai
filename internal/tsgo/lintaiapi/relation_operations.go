@@ -6,7 +6,7 @@ func allSemanticOperations() semanticOperations {
 		functionRefs: true, typeRefs: true, accesses: true, ambient: true,
 		suspensions: true, exports: true, signatures: true, declarationTypes: true,
 		typeStructure: true, sourceRecovery: true, arguments: true, parameterBindings: true,
-		functionOwners: true, declarationInitializers: true, assertions: true, assertionTypes: true,
+		declarationInitializers: true, assertions: true, assertionTypes: true,
 		parameterUses: true, argumentBindings: true, argumentFunctions: true,
 	}
 }
@@ -49,7 +49,6 @@ var (
 	}
 	argumentOperations               = semanticOperations{functions: true, calls: true, arguments: true}
 	parameterReferenceOperations     = semanticOperations{functions: true, calls: true, arguments: true, parameterBindings: true}
-	functionOwnerOperations          = semanticOperations{functions: true, functionOwners: true}
 	declarationInitializerOperations = semanticOperations{functions: true, exports: true, declarationInitializers: true}
 	assertionOperations              = semanticOperations{functions: true, assertions: true}
 	assertionTypeOperations          = semanticOperations{functions: true, assertions: true, assertionTypes: true}
@@ -76,8 +75,8 @@ var relationOperations = map[string]semanticOperations{
 	"fn_container":                    functionOperations,
 	"fn_exported":                     functionOperations,
 	"fn_async":                        functionOperations,
-	"fn_owner":                        functionOwnerOperations,
-	"fn_attribution_unsupported":      functionOwnerOperations,
+	"fn_owner":                        functionOperations,
+	"fn_attribution_unsupported":      functionOperations,
 	"site":                            siteOperations,
 	"site_owner":                      siteOperations,
 	"site_attribution_unsupported":    siteOperations,
@@ -224,7 +223,6 @@ func operationsForRelations(relations []string) semanticOperations {
 		operations.sourceRecovery = operations.sourceRecovery || demand.sourceRecovery
 		operations.arguments = operations.arguments || demand.arguments
 		operations.parameterBindings = operations.parameterBindings || demand.parameterBindings
-		operations.functionOwners = operations.functionOwners || demand.functionOwners
 		operations.declarationInitializers = operations.declarationInitializers || demand.declarationInitializers
 		operations.assertions = operations.assertions || demand.assertions
 		operations.assertionTypes = operations.assertionTypes || demand.assertionTypes

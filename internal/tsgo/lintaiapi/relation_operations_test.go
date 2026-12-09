@@ -17,7 +17,7 @@ func TestUnknownRelationEnablesAllOperations(t *testing.T) {
 		if !(ops.functions && ops.imports && ops.calls && ops.callDeclarations && ops.functionRefs &&
 			ops.typeRefs && ops.accesses && ops.ambient && ops.suspensions && ops.exports &&
 			ops.signatures && ops.declarationTypes && ops.typeStructure && ops.sourceRecovery &&
-			ops.arguments && ops.parameterBindings && ops.functionOwners && ops.declarationInitializers &&
+			ops.arguments && ops.parameterBindings && ops.declarationInitializers &&
 			ops.assertions && ops.assertionTypes && ops.parameterUses &&
 			ops.argumentBindings && ops.argumentFunctions) {
 			t.Fatalf("%v did not enable all operations: %+v", names, ops)
@@ -77,7 +77,7 @@ export const memoized = memo((value: number) => value);`})
 		len(full.FnRefs) == 0 || len(full.FunctionEscapes) == 0 || len(full.CallEdges) == 0 || len(full.CallDeclarations) == 0 ||
 		len(full.ImportEdges) == 0 || len(full.AmbientUses) == 0 || len(full.GlobalRefs) == 0 ||
 		len(full.ExportSites) == 0 || len(full.Types) == 0 || len(full.Declarations) == 0 ||
-		visits.parameterBindings == 0 || visits.functionOwners == 0 || visits.declarationInitializers == 0 ||
+		visits.parameterBindings == 0 || visits.declarationInitializers == 0 ||
 		len(full.CallArguments) == 0 || len(full.ParameterReferences) == 0 || len(full.ParameterAssignments) == 0 ||
 		!slices.ContainsFunc(full.Functions, func(item Function) bool { return item.Owner != "" }) ||
 		!slices.ContainsFunc(full.Declarations, func(item DeclarationFact) bool { return item.Initializer != "" }) ||
@@ -141,7 +141,7 @@ export const memoized = memo((value: number) => value);`})
 					t.Fatalf("call edges registered argument sites: %d of %d sites", len(snap.Sites), len(full.Sites))
 				}
 			case "call_arg":
-				if visits.parameterBindings != 0 || visits.functionOwners != 0 || !reflect.DeepEqual(snap.CallArguments, full.CallArguments) {
+				if visits.parameterBindings != 0 || !reflect.DeepEqual(snap.CallArguments, full.CallArguments) {
 					t.Fatalf("isolated call arguments: %+v", visits)
 				}
 			case "fn_owner":
@@ -151,7 +151,7 @@ export const memoized = memo((value: number) => value);`})
 						snap.Functions[i].Owner == full.Functions[i].Owner &&
 						snap.Functions[i].UnsupportedReason == full.Functions[i].UnsupportedReason
 				}
-				if visits.walkFacts != 0 || visits.functionOwners == 0 || visits.parameterBindings != 0 ||
+				if visits != (semanticOperationVisits{}) ||
 					len(snap.CallEdges) != 0 || len(snap.ExternalCalls) != 0 || len(snap.CallsUnresolved) != 0 || !ownersEqual {
 					t.Fatalf("isolated function owners: %+v", visits)
 				}

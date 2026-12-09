@@ -189,7 +189,7 @@ In `backend/typescript/backend.go`, bump the implementation stamp to `typescript
 
 ## 6. Prelude (`backend/typescript/prelude.mg`)
 
-Add after `module_has_unresolved_call`:
+After `site_attribution_unknown` (see also section 4.3 of `specs/argument-binding-facts.md`):
 
 ```
 Decl fn_within(Inner, Outer).
@@ -197,7 +197,11 @@ fn_within(F, F) :- fn(F, _, _).
 fn_within(Inner, Outer) :- fn_owner(Inner, Mid), fn(Mid, _, _), fn_within(Mid, Outer).
 Decl site_within_fn(Site, Fn).
 site_within_fn(Site, Fn) :- site_owner(Site, Inner), fn_within(Inner, Fn).
+```
 
+Add after `module_has_unresolved_call`:
+
+```
 Decl call_arg_bound(Site, Index).
 call_arg_bound(S, I) :- call_arg_fn(S, I, _).
 call_arg_bound(S, I) :- call_arg_param(S, I, _, _).

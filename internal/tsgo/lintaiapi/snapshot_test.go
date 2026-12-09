@@ -778,15 +778,6 @@ func moduleKeys(snapshot *Snapshot) []string {
 	return keys
 }
 
-func functionKeys(snapshot *Snapshot) []string {
-	keys := make([]string, 0, len(snapshot.Functions))
-	for _, item := range snapshot.Functions {
-		keys = append(keys, item.SemanticKey)
-	}
-	slices.Sort(keys)
-	return keys
-}
-
 func importKeys(snapshot *Snapshot) []string {
 	keys := make([]string, 0, len(snapshot.ImportEdges))
 	for _, item := range snapshot.ImportEdges {
