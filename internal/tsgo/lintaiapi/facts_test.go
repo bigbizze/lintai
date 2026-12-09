@@ -990,13 +990,15 @@ func describeCallbackBindings(t *testing.T, snapshot *Snapshot) []string {
 		rows = append(rows, fmt.Sprintf("arg_param %s #%d %s#%d", at(item.Site), item.Index, names[item.Function], item.ParamIndex))
 	}
 	for _, item := range snapshot.ArgumentFunctions {
-		rows = append(rows, fmt.Sprintf("arg_fn %s #%d %s", at(item.Site), item.Index, names[item.Target]))
 		call, ref := sites[item.Site], sites[item.Ref]
-		if !slices.ContainsFunc(snapshot.FnRefs, func(fnRef FnRef) bool {
-			return fnRef.SemanticKey == item.Ref && fnRef.ToSemanticKey == item.Target
-		}) || call.Owner != ref.Owner || call.UnsupportedReason != ref.UnsupportedReason {
+		index := slices.IndexFunc(snapshot.FnRefs, func(fnRef FnRef) bool {
+			return fnRef.SemanticKey == item.Ref
+		})
+		if index < 0 || call.Owner != ref.Owner || call.UnsupportedReason != ref.UnsupportedReason {
 			t.Errorf("function binding without a matching reference: %+v", item)
+			continue
 		}
+		rows = append(rows, fmt.Sprintf("arg_fn %s #%d %s", at(item.Site), item.Index, names[snapshot.FnRefs[index].ToSemanticKey]))
 	}
 	slices.Sort(rows)
 	return rows

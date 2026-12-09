@@ -528,7 +528,7 @@ type extractor struct {
 	parameterCalls              []ParameterUse
 	parameterEscapes            []ParameterUse
 	argumentFunctions           []ArgumentFunction
-	argumentCandidates          []ArgumentFunction
+	pendingArguments            map[*ast.Node]argumentSlot
 	argumentParameters          []ArgumentParameter
 	argumentNone                []ArgumentNone
 	parameters                  *parameterIndex
@@ -1118,11 +1118,8 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 				if ex.operations.ambient {
 					ex.beginAmbientFile(sourceFile)
 				}
-				refs := len(ex.refs)
 				ex.walkFacts(sourceFile.AsNode(), nil, observationOrigin{rootFile: file, context: ex.owner})
-				if ex.operations.argumentFunctions {
-					ex.keepArgumentFunctions(ex.refs[refs:])
-				}
+				clear(ex.pendingArguments)
 			})
 		}
 		ex.operations.functionRefs = functionRefs
@@ -1774,7 +1771,10 @@ func (e *extractor) walkFacts(node *ast.Node, currentFunction *functionState, or
 		record := e.functionNodes[node]
 		functionOwner = newFunctionState(node, record, currentFunction)
 		if record != nil && node.Body() != nil && e.operations.functionRefs && createsFunctionValue(node) {
-			e.recordFnRef(e.callSourceFor(node, currentFunction), record, node)
+			ref := e.recordFnRef(e.callSourceFor(node, currentFunction), record, node)
+			if slot, ok := e.pendingArguments[node]; ok {
+				e.argumentFunctions = append(e.argumentFunctions, ArgumentFunction{Site: slot.site, Index: slot.index, Ref: ref})
+			}
 		}
 	}
 	node.ForEachChild(func(child *ast.Node) bool {
@@ -2403,7 +2403,7 @@ func createsFunctionValue(node *ast.Node) bool {
 }
 
 // recordFnRef records a reference from source to a collected function.
-func (e *extractor) recordFnRef(source callSource, target *functionDescriptor, node *ast.Node) {
+func (e *extractor) recordFnRef(source callSource, target *functionDescriptor, node *ast.Node) string {
 	semanticKey := e.registerSite(node, source)
 	location := e.nodeLocation(ast.GetSourceFileOfNode(node), node)
 	e.refs = append(e.refs, FnRef{
@@ -2416,6 +2416,7 @@ func (e *extractor) recordFnRef(source callSource, target *functionDescriptor, n
 		ToPath:          target.FilePath,
 		Range:           location,
 	})
+	return semanticKey
 }
 
 // recordUnresolvedCall records a call whose target is not known: a call
@@ -2603,7 +2604,10 @@ func (e *extractor) matchFnRef(node *ast.Node, currentFunction *functionState, o
 	if target == nil {
 		return
 	}
-	e.recordFnRef(e.callSourceFor(reference, currentFunction), target, reference)
+	ref := e.recordFnRef(e.callSourceFor(reference, currentFunction), target, reference)
+	if slot, ok := e.pendingArguments[reference]; ok && e.certainBindingTarget(symbol) == target {
+		e.argumentFunctions = append(e.argumentFunctions, ArgumentFunction{Site: slot.site, Index: slot.index, Ref: ref})
+	}
 }
 
 // isCallee reports the callee of a call, new or tagged template expression,

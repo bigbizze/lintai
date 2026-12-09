@@ -16,12 +16,11 @@ type ParameterUse struct {
 }
 
 // ArgumentFunction binds a runtime argument of a call edge to a collected
-// function. Ref is the fn_ref site of the argument, and Target its function.
+// function. Ref is the fn_ref site of the argument.
 type ArgumentFunction struct {
-	Site   string
-	Index  int
-	Ref    string
-	Target string
+	Site  string
+	Index int
+	Ref   string
 }
 
 // ArgumentParameter binds a runtime argument of a call edge to eligible
@@ -38,6 +37,11 @@ type ArgumentParameter struct {
 type ArgumentNone struct {
 	Site  string
 	Index int
+}
+
+type argumentSlot struct {
+	site  string
+	index int
 }
 
 // parameterIndex tracks assigned or rebound parameter declarations and
@@ -268,8 +272,8 @@ func (e *extractor) recordParameterEscape(source callSource, value *ast.Node, si
 }
 
 // recordArgumentBindings classifies each fixed runtime parameter slot of the
-// call edge target. Function bindings stay candidates until the matching
-// fn_ref is known.
+// call edge target. Function arguments are registered as pending and bound
+// when walkFacts records their fn_ref.
 func (e *extractor) recordArgumentBindings(source callSource, node *ast.Node, site string, target *functionDescriptor) {
 	if target.node == nil || !(ast.IsCallExpression(node) || ast.IsNewExpression(node)) {
 		return
@@ -314,19 +318,11 @@ func (e *extractor) recordArgumentBindings(source callSource, node *ast.Node, si
 		if !e.operations.argumentFunctions {
 			continue
 		}
-		var function *functionDescriptor
-		switch {
-		case ast.IsFunctionExpressionOrArrowFunction(value):
-			if record := e.functionNodes[value]; record != nil && record.node == value {
-				function = record
+		if ast.IsFunctionExpressionOrArrowFunction(value) || ast.IsIdentifier(value) || ast.IsPropertyAccessExpression(value) {
+			if e.pendingArguments == nil {
+				e.pendingArguments = make(map[*ast.Node]argumentSlot)
 			}
-		case ast.IsIdentifier(value), ast.IsPropertyAccessExpression(value):
-			function = e.certainBindingTarget(e.checker.GetSymbolAtLocation(value))
-		}
-		if function != nil {
-			e.argumentCandidates = append(e.argumentCandidates, ArgumentFunction{
-				Site: site, Index: position, Ref: e.sourceNodeID("site", "site-v1", value), Target: function.SemanticKey,
-			})
+			e.pendingArguments[value] = argumentSlot{site: site, index: position}
 		}
 	}
 }
@@ -340,26 +336,6 @@ func (e *extractor) absentValue(value *ast.Node) bool {
 		return e.checker.IsUndefinedSymbol(e.checker.GetSymbolAtLocation(value))
 	}
 	return false
-}
-
-// keepArgumentFunctions keeps a candidate only when the file has its fn_ref
-// with the same target and the reference has the call's attribution.
-func (e *extractor) keepArgumentFunctions(refs []FnRef) {
-	if len(e.argumentCandidates) == 0 {
-		return
-	}
-	known := make(map[[2]string]bool, len(refs))
-	for _, ref := range refs {
-		known[[2]string{ref.SemanticKey, ref.ToSemanticKey}] = true
-	}
-	for _, candidate := range e.argumentCandidates {
-		call, callOK := e.sites[candidate.Site]
-		ref, refOK := e.sites[candidate.Ref]
-		if known[[2]string{candidate.Ref, candidate.Target}] && callOK && refOK && call.Owner == ref.Owner && call.UnsupportedReason == ref.UnsupportedReason {
-			e.argumentFunctions = append(e.argumentFunctions, candidate)
-		}
-	}
-	e.argumentCandidates = e.argumentCandidates[:0]
 }
 
 func mergeCallbackBindings(into, partial *Snapshot) {
@@ -379,7 +355,7 @@ func sortCallbackBindings(snap *Snapshot) {
 	slices.SortFunc(snap.ParameterEscapes, use)
 	snap.ParameterEscapes = slices.Compact(snap.ParameterEscapes)
 	slices.SortFunc(snap.ArgumentFunctions, func(a, b ArgumentFunction) int {
-		return cmp.Or(strings.Compare(a.Site, b.Site), cmp.Compare(a.Index, b.Index), strings.Compare(a.Ref, b.Ref), strings.Compare(a.Target, b.Target))
+		return cmp.Or(strings.Compare(a.Site, b.Site), cmp.Compare(a.Index, b.Index), strings.Compare(a.Ref, b.Ref))
 	})
 	snap.ArgumentFunctions = slices.Compact(snap.ArgumentFunctions)
 	slices.SortFunc(snap.ArgumentParameters, func(a, b ArgumentParameter) int {

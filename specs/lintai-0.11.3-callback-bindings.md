@@ -91,12 +91,10 @@ Let `args` be the call's arguments. Iterate over fixed runtime parameters, stopp
 - Otherwise let `v = ast.SkipOuterExpressions(args[i], ast.OEKAll)`, then:
   - **Null or undefined:** if `v` is `null`, `void <expression>`, or an identifier resolving to the global `undefined`, emit `call_arg_none(Site, i)`.
   - **Forwarded parameter:** if `v` is an identifier whose symbol is an eligible parameter `j` of a collected function `P`, and the call's owner is `P` or nested in `P`, emit `call_arg_param(Site, i, P, j)`.
-  - **Known function:** if `v` is an inline function expression or arrow function with a collected record, or an identifier or property access whose `certainBindingTarget` is non-nil, record a candidate `(Site, i, RefSiteID, Target)`. `RefSiteID` is `e.sourceNodeID("site", "site-v1", refNode)`, where `refNode` is the node `matchFnRef` or `createsFunctionValue` would pass to `recordFnRef` for this argument.
+  - **Known function:** if `v` is an inline function expression or arrow function, or an identifier or property access, register the unwrapped argument node as pending for `(Site, i)`. When `walkFacts` records the `fn_ref` of that node, emit `call_arg_fn(Site, i, RefSite)` if the target is certain (`certainBindingTarget`, or an inline function). The argument and its call share the same owner, so the reference has the call's attribution.
   - **Anything else:** emit nothing for `i`.
 
 Keep the actual function-like implementation node on the descriptor in `indexFunctions`, not a lookup alias. The parameter list must also be available for functions owned by another config group. For global `undefined`, use `e.checker.IsUndefinedSymbol`; a shadowing variable is not evidence of absence.
-
-After `walkFacts` has finished a file, keep a candidate only if its `FnRef` matches both the reference site ID and target, and both sites have the same attribution (owner or unsupported reason). Drop other candidates. Thus a binding on an owned call also has a reference from that owner.
 
 ### 4.5 Function containment
 
@@ -281,9 +279,9 @@ Add the new relations to `relationOperations`:
 | `param_escape` | `callOperations` |
 | `call_arg_param` | `callOperations` |
 | `call_arg_none` | `callOperations` |
-| `call_arg_fn` | `callOperations` plus `functionRefs: true` (the post-pass in section 4.4 needs `fn_ref` collection) |
+| `call_arg_fn` | `callOperations` plus `functionRefs: true` (the `fn_ref` hook in section 4.4 needs `fn_ref` collection) |
 
-The table lists prerequisites. Add explicit demand flags for the new work, including operation union and full collection. Existing relation requests other than parameter relations must not build the parameter index or allocate binding candidates. Gate both candidate collection and validation on demand for `call_arg_fn`. `fn_owner` alone must not start `walkFacts`.
+The table lists prerequisites. Add explicit demand flags for the new work, including operation union and full collection. Existing relation requests other than parameter relations must not build the parameter index or register pending argument bindings. Gate pending-argument registration on demand for `call_arg_fn`. `fn_owner` alone must not start `walkFacts`.
 
 ## 8. Documentation
 
