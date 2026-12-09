@@ -50,12 +50,14 @@ export function legacy(input) {
 `,
 		"src/unresolved.ts": `import type { Box, User } from "./types";
 declare const x: unknown;
+declare const boxOfMissing: Box<Missing>;
 const anyCast = x as any;
 const missing = x as Missing;
 const partial = x as Box<Missing>;
 const indexed = x as Box<User["missing"]>;
 const missingSource = missingName as User;
 const missingNonNull = missingName!;
+const partialSource = boxOfMissing as User;
 `,
 		"src/nesting.ts": `import type { User } from "./types";
 declare const x: string | undefined;
@@ -120,7 +122,6 @@ const branded = 'usr_a1' as SemanticUserId;
 		}
 		return items[0]
 	}
-	incomplete := func(items ...TypeAssertionUncertainty) []TypeAssertionUncertainty { return items }
 
 	t.Run("forms", func(t *testing.T) {
 		for _, tc := range []struct {
@@ -157,37 +158,41 @@ const branded = 'usr_a1' as SemanticUserId;
 			{"src/legacy.js", 8, AssertionFormJSDocType},
 		} {
 			got := one(tc.file, tc.line)
-			if got.Form != tc.form || !got.Const || got.Target != "" || got.Source != "" || len(got.Incomplete) != 0 {
+			if got.Form != tc.form || !got.Const || got.Target != "" || got.Source != "" {
 				t.Errorf("%s:%d: const assertion %+v", tc.file, tc.line, got)
 			}
 		}
 	})
 
 	t.Run("any versus unresolved", func(t *testing.T) {
-		unresolvedTarget := TypeAssertionUncertainty{Part: "target", Reason: "unresolved"}
-		unresolvedSource := TypeAssertionUncertainty{Part: "source", Reason: "unresolved"}
-		anyCast := one("src/unresolved.ts", 3)
-		if anyCast.Target == "" || types.get(anyCast.Target).Kind != TypeKindAny || len(anyCast.Incomplete) != 0 {
+		anyCast := one("src/unresolved.ts", 4)
+		if anyCast.Target == "" || types.get(anyCast.Target).Kind != TypeKindAny {
 			t.Errorf("x as any: %+v", anyCast)
 		}
-		for _, tc := range []struct {
-			line       int
-			target     bool
-			source     bool
-			incomplete []TypeAssertionUncertainty
-		}{
-			{4, false, true, incomplete(unresolvedTarget)},
-			{5, true, true, incomplete(unresolvedTarget)},
-			{6, true, true, incomplete(unresolvedTarget)},
-			{7, true, false, incomplete(unresolvedSource)},
-			{8, false, false, incomplete(unresolvedSource, unresolvedTarget)},
+		missing := one("src/unresolved.ts", 5)
+		partial := one("src/unresolved.ts", 6)
+		indexed := one("src/unresolved.ts", 7)
+		missingSource := one("src/unresolved.ts", 8)
+		missingNonNull := one("src/unresolved.ts", 9)
+		partialSource := one("src/unresolved.ts", 10)
+		unresolvedID := missing.Target
+		if unresolvedID == "" || unresolvedID == anyCast.Target {
+			t.Fatalf("missing target %q vs any %q", unresolvedID, anyCast.Target)
+		}
+		unresolvedEntity := types.get(unresolvedID)
+		if unresolvedEntity.Kind != TypeKindOther || !slices.Equal(unresolvedEntity.Incomplete, []string{IncompleteUnresolved}) || unresolvedEntity.Display != "unresolved" {
+			t.Errorf("unresolved entity: %+v", unresolvedEntity)
+		}
+		if missingSource.Source != unresolvedID || missingNonNull.Source != unresolvedID || missingNonNull.Target != unresolvedID {
+			t.Errorf("direct unresolved parts did not share entity %q: source=%+v nonNull=%+v", unresolvedID, missingSource, missingNonNull)
+		}
+		for label, id := range map[string]string{
+			"Box<Missing>":           partial.Target,
+			`Box<User["missing"]>`:   indexed.Target,
+			"boxOfMissing as User":   partialSource.Source,
 		} {
-			got := one("src/unresolved.ts", tc.line)
-			if (got.Target != "") != tc.target || (got.Source != "") != tc.source || !slices.Equal(got.Incomplete, tc.incomplete) {
-				t.Errorf("line %d: %+v", tc.line, got)
-			}
-			if got.Target != "" && types.get(got.Target).Kind == TypeKindAny {
-				t.Errorf("line %d: unresolved target published as any", tc.line)
+			if id == "" || id == unresolvedID || !types.reachesUnresolved(id) {
+				t.Errorf("%s: id=%q does not reach /unresolved", label, id)
 			}
 		}
 	})
@@ -292,23 +297,9 @@ const branded = 'usr_a1' as SemanticUserId;
 
 	t.Run("brand", func(t *testing.T) {
 		branded := one("src/join.ts", 7)
-		seen := map[string]bool{}
-		queue := []string{branded.Target}
-		found := false
-		for len(queue) > 0 {
-			id := queue[0]
-			queue = queue[1:]
-			if id == "" || seen[id] {
-				continue
-			}
-			seen[id] = true
-			item := types.get(id)
-			if item.Named && item.Origin == "semantic-values" && item.Name == "Nominal" && item.OriginKind == "package" {
-				found = true
-				break
-			}
-			queue = append(queue, typeChildren(item)...)
-		}
+		found := types.reaches(branded.Target, func(item TypeFact) bool {
+			return item.Named && item.Origin == "semantic-values" && item.Name == "Nominal" && item.OriginKind == "package"
+		})
 		if !found {
 			t.Errorf("brand target does not reach Nominal: %+v", types.get(branded.Target))
 		}

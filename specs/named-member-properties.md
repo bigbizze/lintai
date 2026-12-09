@@ -58,7 +58,7 @@ This part changes no vocabulary and no relation. Release it as a patch.
 A class or interface type gets property rows when all of these hold:
 
 1. **It has no type parameters or arguments.** Require zero own and enclosing parameters on the underlying declared type. For a reference, also require `len(e.checker.GetTypeArguments(t)) == 0`, before the key builder drops a trailing `this` argument. A declared class with `self: this` can qualify. A reference specialized with a `this` argument cannot.
-2. **Every declaration of the underlying symbol is in workspace source.** Check the containing file of each declaration and its enclosing syntax separately; `declarationOrigin` alone is not an eligibility test. Exclude default library files, dependencies, declaration files, and declarations inside ambient module or `declare global` blocks. Resolve symlinks before testing file ownership: a dependency link to a workspace package's own source counts as workspace, regardless of `preserveSymlinks`. An installed dependency does not count as workspace merely because its `node_modules` directory is inside the checkout. If ownership cannot be established, do not expand.
+2. **Every declaration of the underlying symbol is in workspace source.** Check the containing file of each declaration and its enclosing syntax separately; `declarationOrigin` alone is not an eligibility test. Exclude default library files, dependencies, declaration files, and declarations inside ambient module or `declare global` blocks. Resolve symlinks before testing file ownership: a dependency link to a workspace package's own source counts as workspace, regardless of `preserveSymlinks`. An installed dependency does not count as workspace merely because its `node_modules` directory is inside the checkout. If ownership cannot be established, do not expand. The same file classification drives `declarationOrigin`, type locations, `type_ref_target`, external-call classification and `import_internal`, so these facts never disagree with member eligibility.
 3. **It is not an enum.** Enums keep their current treatment.
 
 Decide eligibility and omission reason from the underlying target even when `shape.named` is already set by an alias. Preserve alias metadata supplied by the checker. If the checker erases the alias, use the target name; do not reconstruct an alias from a use site.
@@ -71,6 +71,7 @@ Use `e.checker.GetPropertiesOfType(t)`, as `anonymousObjectShape` does. It retur
 * **Skip on named types:** methods and names for which `isInternalSymbolName` is true. If a skipped instance field or accessor has an internal name (for example `#approval` or a `unique symbol` key), record `/members_omitted` even if methods were also skipped. Static members do not belong to the instance.
 * **Per property:** apply the same `RemoveMissingOrUndefinedType` for optional members, and the same optional and readonly marks, as `anonymousObjectShape`.
 * **Signatures:** if the type has call, construct or index signatures, add `/signatures`, as `anonymousObjectShape` does. Do not list them.
+* **Unresolved bases:** if the type or any class or interface that it inherits from (directly, through a type reference, through an intersection, or through a mapped type or type alias) has an `extends` clause whose base does not resolve, list the properties that resolve and record `/members_omitted`. The checker drops an unresolved base, so its members cannot be listed. `class X extends null` is valid and does not count as an unresolved base.
 
 Share the property type and mark extraction with `anonymousObjectShape`, not the named-type method filter. Preserve existing anonymous rows and keys: `{ run(): number }` must keep its `run` property and remain distinct from `{}`.
 
@@ -96,9 +97,9 @@ An expanded type with no skipped members has none of the three. `/signatures` is
 
 Classify ambient module declarations by their containing files: a block in a dependency file is external; an identical block in a workspace file is not. A wholly external derived interface can inherit a workspace property through an augmentation of its base without changing its own declaration set. Strict rules must therefore treat `/external_members` as unknown when there is no positive match. No proof of completeness for external containers is required or assumed.
 
-Enums and the other reasons keep their current meaning.
+Enums and the other reasons keep their current meaning. `/unresolved` marks an error type that the checker could not resolve (a missing name, module or member); it has kind `/other`, no structure, and display `unresolved`.
 
-Add `/methods_omitted` and `/external_members` to the `Reason` argument of `ts.type_incomplete` in `backend/typescript/schema.mg`, and the constants next to `IncompleteMembersOmitted` in `types.go`.
+Add `/methods_omitted`, `/external_members` and `/unresolved` to the `Reason` argument of `ts.type_incomplete` in `backend/typescript/schema.mg`, and the constants next to `IncompleteMembersOmitted` in `types.go`.
 
 ### Prelude
 
@@ -110,6 +111,9 @@ type_contents_unknown(T) :- type_incomplete(T, R), R != /methods_omitted.
 Decl type_reaches_unknown_contents(Type).
 type_reaches_unknown_contents(T) :- type_contents_unknown(T).
 type_reaches_unknown_contents(T) :- type_child(T, C), type_reaches_unknown_contents(C).
+Decl type_reaches_unresolved(Type).
+type_reaches_unresolved(T) :- type_incomplete(T, /unresolved).
+type_reaches_unresolved(T) :- type_child(T, C), type_reaches_unresolved(C).
 ```
 
 For a rule about stored data (not omitted methods), a positive match takes precedence over an omission. For example, `Approved[]` reaches `Approved` through its argument even though the array's external members are unknown. When there is no match, report “cannot tell” if `type_reaches_unknown_contents(P)` holds. This predicate interprets recorded omissions; it does not certify that the checker models every TypeScript construct.

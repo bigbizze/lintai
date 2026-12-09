@@ -213,15 +213,8 @@ func TestResolvedPackageEvidence(t *testing.T) {
 		{name: "outside source", specifier: "@shared/thing", packageID: "some-package", want: ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			file := test.file
-			if file == "" {
-				file = "/outside/index.d.ts"
-			}
-			resolved := &module.ResolvedModule{ResolvedFileName: tspath.RootedFilePathFromAbsolute(file), IsExternalLibraryImport: test.external, PackageId: module.PackageId{Name: test.packageID}}
-			if test.original != "" {
-				resolved.OriginalPath = tspath.RootedFilePathFromAbsolute(test.original)
-			}
-			if got := packageNameForResolvedImport(resolved, test.specifier, test.internal); got != test.want {
+			resolved := &module.ResolvedModule{IsExternalLibraryImport: test.external, PackageId: module.PackageId{Name: test.packageID}}
+			if got := packageNameForResolvedImport(resolved, test.file, test.original, test.specifier, test.internal, tspath.CaseSensitive); got != test.want {
 				t.Errorf("package = %q, want %q", got, test.want)
 			}
 		})
@@ -342,5 +335,37 @@ export const values = [original, augmented, text, json, lazy, required];
 		if !ok || edge.AmbientModule != expected.module || edge.Form != expected.form || !slices.Equal(edge.AmbientOrigins, expected.origins) || edge.Internal || edge.Unresolved || edge.Package != "" {
 			t.Errorf("line %d: edge = %+v, want %+v", edge.Range.StartLine, edge, expected)
 		}
+	}
+}
+
+func TestWorkspaceSymlinkIntoNodeModulesImportPackage(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeWorkspace(t, root, map[string]string{
+		"tsconfig.json":                   `{"compilerOptions":{"strict":true,"module":"preserve","moduleResolution":"bundler"},"include":["src"]}`,
+		"node_modules/realpkg/index.d.ts": "export interface PkgThing { v: number }\nexport declare function pkgFn(): PkgThing;\n",
+		"src/main.ts":                     "import { pkgFn, type PkgThing } from \"./link\";\nexport function f(x: PkgThing): number { return pkgFn().v + x.v; }\n",
+	})
+	if err := os.Symlink("../node_modules/realpkg/index.d.ts", filepath.Join(root, "src/link.d.ts")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	snapshot, err := BuildSnapshot(context.Background(), BuildSnapshotRequest{
+		WorkspaceRoot: root,
+		Files:         []string{filepath.Join(root, "src/main.ts")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(snapshot.ImportEdges, func(edge ImportEdge) bool {
+		return edge.Specifier == "./link" && !edge.Internal && !edge.Unresolved && edge.AmbientModule == "" && edge.Package == "realpkg"
+	}) {
+		t.Errorf("workspace symlink into node_modules missing import_package: %+v", snapshot.ImportEdges)
+	}
+	if !slices.ContainsFunc(snapshot.ExternalCalls, func(call ExternalCall) bool {
+		return call.OriginKind == OriginKindPackage && call.Module == "realpkg" && call.Name == "pkgFn"
+	}) {
+		t.Errorf("workspace symlink into node_modules missing external_call package: %+v", snapshot.ExternalCalls)
 	}
 }

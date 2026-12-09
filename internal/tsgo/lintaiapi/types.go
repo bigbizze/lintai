@@ -15,7 +15,6 @@ import (
 	"github.com/bigbizze/lintai/internal/tsgo/internal/ast"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/checker"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/jsnum"
-	"github.com/bigbizze/lintai/internal/tsgo/internal/tspath"
 )
 
 const (
@@ -51,6 +50,7 @@ const (
 	IncompleteMembersOmitted  = "members_omitted"
 	IncompleteMethodsOmitted  = "methods_omitted"
 	IncompleteExternalMembers = "external_members"
+	IncompleteUnresolved      = "unresolved"
 )
 
 // Marks of a tuple element or a signature parameter.
@@ -241,6 +241,9 @@ func (s *typeShape) children() []*checker.Type {
 
 func (e *extractor) newTypeFact(t *checker.Type, id string, display string) *TypeFact {
 	shape := e.typeShapeOf(t)
+	if slices.Contains(shape.incomplete, IncompleteUnresolved) {
+		display = "unresolved"
+	}
 	fact := &TypeFact{
 		ID:      id,
 		Named:   shape.named,
@@ -328,7 +331,8 @@ func (e *extractor) typeLocation(t *checker.Type) *SourceLocation {
 		return nil
 	}
 	file := ast.GetSourceFileOfNode(shape.nameDecl)
-	if file == nil || file.IsDeclarationFile || !isWithinRoot(e.workspaceRoot, file.FileName().AsString()) || e.relativePath(file.FileName().AsString()) != shape.origin {
+	info := e.fileInfo(file)
+	if shape.originKind != OriginKindSourceFile || info.class != fileWorkspaceSource || info.physical != shape.origin {
 		return nil
 	}
 	nameNode := ast.GetNameOfDeclaration(shape.nameDecl)
@@ -558,6 +562,9 @@ var keywordTypeKinds = []struct {
 // classifyType applies the classification of the structural type facts
 // spec, section 4.2. The first matching case wins.
 func (e *extractor) classifyType(t *checker.Type) *typeShape {
+	if unresolvedType(t) {
+		return &typeShape{kind: TypeKindOther, otherKey: jsonQuote("unresolved"), incomplete: []string{IncompleteUnresolved}}
+	}
 	flags := t.Flags()
 	for _, item := range keywordTypeKinds {
 		if flags&item.flag != 0 {
@@ -585,6 +592,19 @@ func (e *extractor) classifyType(t *checker.Type) *typeShape {
 	}
 	e.structureShape(shape, t)
 	return shape
+}
+
+// unresolvedType matches the checker's error and unresolved intrinsic types
+// and its isErrorType alias rule.
+func unresolvedType(t *checker.Type) bool {
+	if t.Flags()&checker.TypeFlagsAny == 0 {
+		return false
+	}
+	if t.Alias() != nil {
+		return true
+	}
+	name := t.AsIntrinsicType().IntrinsicName()
+	return name == "error" || name == "unresolved"
 }
 
 func literalShape(t *checker.Type) *typeShape {
@@ -761,11 +781,12 @@ func (e *extractor) anonymousObjectShape(shape *typeShape, t *checker.Type) {
 }
 
 // classOrInterfaceShape lists the properties of a class or interface that
-// has no type parameters or type arguments, whose declarations are all in
-// workspace source, and whose base types all resolve. Methods are not listed. Another class or interface
-// gets /external_members when every declaration is in a default library or
-// dependency file, and /members_omitted otherwise. The properties are not
-// part of the key, so they do not change the type ID.
+// has no type parameters or type arguments and whose declarations are all in
+// workspace source. Methods are not listed. If any inherited base does not
+// resolve, resolved properties are still listed alongside /members_omitted.
+// Another class or interface gets /external_members when every declaration is
+// in a default library or dependency file, and /members_omitted otherwise.
+// The properties are not part of the key, so they do not change the type ID.
 func (e *extractor) classOrInterfaceShape(shape *typeShape, t *checker.Type, target *checker.Type) {
 	var declarations []*ast.Node
 	if symbol := target.Symbol(); symbol != nil {
@@ -778,11 +799,18 @@ func (e *extractor) classOrInterfaceShape(shape *typeShape, t *checker.Type, tar
 	}
 	external := len(declarations) > 0
 	for _, declaration := range declarations {
-		owner := e.declarationOwner(declaration)
-		expand = expand && owner == ownerWorkspace
-		external = external && owner == ownerExternal
+		class := e.fileInfo(ast.GetSourceFileOfNode(declaration)).class
+		if class == fileWorkspaceSource {
+			for parent := declaration.Parent; parent != nil; parent = parent.Parent {
+				if ast.IsModuleDeclaration(parent) && (ast.IsStringLiteral(parent.Name()) || ast.IsGlobalScopeAugmentation(parent)) {
+					class = 0
+					break
+				}
+			}
+		}
+		expand = expand && class == fileWorkspaceSource
+		external = external && (class == filePackage || class == fileLib)
 	}
-	expand = expand && !e.hasUnresolvedBase(target, declarations)
 	if !expand {
 		if external {
 			shape.incomplete = append(shape.incomplete, IncompleteExternalMembers)
@@ -791,7 +819,7 @@ func (e *extractor) classOrInterfaceShape(shape *typeShape, t *checker.Type, tar
 		}
 		return
 	}
-	var methods, data bool
+	methods, data := false, e.hasUnresolvedBase(target)
 	for _, property := range e.checker.GetPropertiesOfType(t) {
 		switch {
 		case property.Flags()&ast.SymbolFlagsMethod != 0:
@@ -816,20 +844,126 @@ func (e *extractor) classOrInterfaceShape(shape *typeShape, t *checker.Type, tar
 	}
 }
 
-// hasUnresolvedBase reports whether an extends clause of a declaration has
-// no base type. The checker drops a base type that does not resolve, so the
-// type would otherwise look complete without the members of that base.
-func (e *extractor) hasUnresolvedBase(target *checker.Type, declarations []*ast.Node) bool {
-	bases := 0
-	for _, declaration := range declarations {
-		switch {
-		case ast.IsInterfaceDeclaration(declaration):
-			bases += len(ast.GetExtendsHeritageClauseElements(declaration))
-		case ast.IsClassLike(declaration) && ast.GetClassExtendsHeritageElement(declaration) != nil:
-			bases++
+// hasUnresolvedBase reports whether a class or interface, or a base that it
+// inherits from, has an extends clause with no base type. The checker drops a
+// base type that does not resolve, so the type would otherwise look complete
+// without the members of that base.
+func (e *extractor) hasUnresolvedBase(t *checker.Type) bool {
+	if result, ok := e.unresolvedBases[t]; ok {
+		return result
+	}
+	result, _ := e.checkUnresolvedBase(t, make(map[*checker.Type]bool))
+	if e.unresolvedBases == nil {
+		e.unresolvedBases = make(map[*checker.Type]bool)
+	}
+	e.unresolvedBases[t] = result
+	return result
+}
+
+func (e *extractor) checkUnresolvedBase(t *checker.Type, seen map[*checker.Type]bool) (bool, bool) {
+	if t == nil {
+		return false, false
+	}
+	if unresolvedType(t) {
+		return true, false
+	}
+	if result, ok := e.unresolvedBases[t]; ok {
+		return result, false
+	}
+	if seen[t] {
+		return false, true
+	}
+	seen[t] = true
+	checkAny := func(types []*checker.Type) (bool, bool) {
+		cycled := false
+		for _, item := range types {
+			found, itemCycled := e.checkUnresolvedBase(item, seen)
+			if found {
+				return true, false
+			}
+			cycled = cycled || itemCycled
+		}
+		return false, cycled
+	}
+	memoize := func(result, cycled bool) (bool, bool) {
+		if result || !cycled {
+			if e.unresolvedBases == nil {
+				e.unresolvedBases = make(map[*checker.Type]bool)
+			}
+			e.unresolvedBases[t] = result
+		}
+		return result, cycled
+	}
+	if t.Flags()&checker.TypeFlagsIntersection != 0 {
+		return memoize(checkAny(t.Types()))
+	}
+	if t.ObjectFlags()&checker.ObjectFlagsMapped != 0 {
+		var sources []*checker.Type
+		if alias := t.Alias(); alias != nil {
+			if args := alias.TypeArguments(); len(args) > 0 {
+				sources = append(sources, args...)
+			} else if sym := alias.Symbol(); sym != nil {
+				for _, decl := range sym.Declarations() {
+					if !ast.IsTypeAliasDeclaration(decl) || decl.Type() == nil {
+						continue
+					}
+					rhs := ast.SkipTypeParentheses(decl.Type())
+					sources = append(sources, e.checker.GetTypeFromTypeNode(rhs))
+					if ast.IsTypeReferenceNode(rhs) {
+						for _, argNode := range rhs.TypeArguments() {
+							sources = append(sources, e.checker.GetTypeFromTypeNode(argNode))
+						}
+					}
+				}
+			}
+		}
+		if constraint := t.AsMappedType().ConstraintType(); constraint != nil && constraint.Flags()&checker.TypeFlagsIndex != 0 {
+			sources = append(sources, constraint.AsIndexType().Target())
+		}
+		if symbol := t.Symbol(); symbol != nil {
+			for _, declaration := range symbol.Declarations() {
+				if !ast.IsMappedTypeNode(declaration) {
+					continue
+				}
+				tp := declaration.AsMappedTypeNode().TypeParameter
+				if tp == nil {
+					continue
+				}
+				constraint := tp.AsTypeParameterDeclaration().Constraint
+				if constraint != nil && ast.IsTypeOperatorNode(constraint) && constraint.AsTypeOperatorNode().Operator == ast.KindKeyOfKeyword && constraint.Type() != nil {
+					sources = append(sources, e.checker.GetTypeFromTypeNode(constraint.Type()))
+				}
+			}
+		}
+		return memoize(checkAny(sources))
+	}
+	if t.ObjectFlags()&checker.ObjectFlagsReference != 0 && t.Target() != nil && t.Target() != t {
+		return memoize(e.checkUnresolvedBase(t.Target(), seen))
+	}
+	if t.ObjectFlags()&checker.ObjectFlagsClassOrInterface == 0 {
+		return false, false
+	}
+	clauses := 0
+	if symbol := t.Symbol(); symbol != nil {
+		for _, declaration := range symbol.Declarations() {
+			switch {
+			case ast.IsInterfaceDeclaration(declaration):
+				clauses += len(ast.GetExtendsHeritageClauseElements(declaration))
+			case ast.IsClassLike(declaration):
+				if ext := ast.GetClassExtendsHeritageElement(declaration); ext != nil {
+					expr := ext.Expression()
+					if expr == nil || ast.SkipParentheses(expr).Kind != ast.KindNullKeyword {
+						clauses++
+					}
+				}
+			}
 		}
 	}
-	return bases > 0 && len(e.checker.GetBaseTypes(target)) < bases
+	bases := e.checker.GetBaseTypes(t)
+	if len(bases) < clauses {
+		return memoize(true, false)
+	}
+	return memoize(checkAny(bases))
 }
 
 // propertyShape returns the type and marks of an object type property. An
@@ -845,80 +979,6 @@ func (e *extractor) propertyShape(property *ast.Symbol) shapeProp {
 
 func sortProps(props []shapeProp) {
 	slices.SortFunc(props, func(a, b shapeProp) int { return strings.Compare(a.name, b.name) })
-}
-
-// Owners of a declaration, for property expansion.
-const (
-	// ownerOther is any other file, such as a workspace declaration file, a
-	// workspace declaration in an ambient block, or a file whose path does
-	// not resolve.
-	ownerOther = iota
-	// ownerWorkspace is a workspace source file, outside ambient module and
-	// declare global blocks.
-	ownerWorkspace
-	// ownerExternal is a default library file or a file of an installed
-	// dependency.
-	ownerExternal
-)
-
-func (e *extractor) declarationOwner(decl *ast.Node) int {
-	owner := e.fileOwner(ast.GetSourceFileOfNode(decl))
-	if owner != ownerWorkspace {
-		return owner
-	}
-	for parent := decl.Parent; parent != nil; parent = parent.Parent {
-		if ast.IsModuleDeclaration(parent) && (ast.IsStringLiteral(parent.Name()) || ast.IsGlobalScopeAugmentation(parent)) {
-			return ownerOther
-		}
-	}
-	return ownerWorkspace
-}
-
-// fileOwner classifies a file by its resolved path, so a dependency link to
-// a workspace package's source is workspace source, and an installed
-// dependency inside the workspace is not.
-func (e *extractor) fileOwner(file *ast.SourceFile) int {
-	if file == nil {
-		return ownerOther
-	}
-	if owner, ok := e.fileOwners[file]; ok {
-		return owner
-	}
-	owner := e.resolveFileOwner(file)
-	if e.fileOwners == nil {
-		e.fileOwners = make(map[*ast.SourceFile]int)
-	}
-	e.fileOwners[file] = owner
-	return owner
-}
-
-func (e *extractor) resolveFileOwner(file *ast.SourceFile) int {
-	if e.program.IsSourceFileDefaultLibrary(file.PathKey()) {
-		return ownerExternal
-	}
-	path := e.realPath(file.FileName().AsPath())
-	if e.realWorkspaceRoot == "" {
-		e.realWorkspaceRoot = e.realPath(tspath.RootedPathFromAbsolute(e.workspaceRoot))
-	}
-	inside := isWithinRoot(e.realWorkspaceRoot, path)
-	rest := path
-	if inside {
-		rest = strings.TrimPrefix(path, strings.TrimSuffix(e.realWorkspaceRoot, "/"))
-	}
-	switch {
-	case strings.Contains(rest+"/", "/node_modules/"):
-		return ownerExternal
-	case inside && !file.IsDeclarationFile:
-		return ownerWorkspace
-	default:
-		return ownerOther
-	}
-}
-
-// realPath resolves a path through the compiler's file system, so
-// ownership uses the link target that the snapshot observed.
-func (e *extractor) realPath(path tspath.RootedPath) string {
-	return normalizeSlash(e.host.FS().Realpath(path).AsString())
 }
 
 // setOther makes a shape /other. The key has the text of the type and the
@@ -1036,7 +1096,7 @@ func (e *extractor) declarationOrigin(decl *ast.Node) (string, string) {
 	if file == nil {
 		return "", ""
 	}
-	return OriginKindSourceFile, e.relativePath(file.FileName().AsString())
+	return OriginKindSourceFile, e.fileInfo(file).physical
 }
 
 func (e *extractor) declarationIDs(declarations []*ast.Node) []string {

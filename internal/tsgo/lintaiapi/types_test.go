@@ -75,6 +75,29 @@ func (x typeIndex) param(name string, index int) TypeFact {
 	return x.get(x.fn(name).Signature.ParameterTypes[index])
 }
 
+func (x typeIndex) reaches(root string, match func(TypeFact) bool) bool {
+	seen := map[string]bool{}
+	var visit func(id string) bool
+	visit = func(id string) bool {
+		if id == "" || seen[id] {
+			return false
+		}
+		seen[id] = true
+		item := x.get(id)
+		if match(item) {
+			return true
+		}
+		return slices.ContainsFunc(typeChildren(item), visit)
+	}
+	return visit(root)
+}
+
+func (x typeIndex) reachesUnresolved(root string) bool {
+	return x.reaches(root, func(item TypeFact) bool {
+		return slices.Contains(item.Incomplete, IncompleteUnresolved)
+	})
+}
+
 func hasStructure(item TypeFact) bool {
 	return len(item.Args) > 0 || len(item.Members) > 0 || len(item.Props) > 0 || len(item.SigParams) > 0 || item.SigReturns != "" || item.Literal != nil
 }
@@ -797,28 +820,16 @@ export function outer<T>(value: T) { class Inner { plain = 1; } return new Inner
 export function request(x: Request): void {}
 export interface ExtendsMissing extends MissingBase { ok: string }
 export class ExtendsMissingClass extends MissingBase { ok = ""; }
-export function unresolved(x: ExtendsMissing, y: ExtendsMissingClass): void {}
+export interface Leaf extends ExtendsMissing { l: string }
+export interface MidGen<T> extends MissingBase { m: T }
+export interface LeafGen extends MidGen<string> { l: string }
+export interface Other { o: string }
+export type BothMissing = ExtendsMissing & Other;
+export interface LeafInter extends BothMissing { l: string }
+export function unresolved(x: ExtendsMissing, y: ExtendsMissingClass, a: Leaf, b: LeafGen, c: LeafInter): void {}
 `,
 	}
 	x := newTypeIndex(t, buildTestSnapshot(t, files))
-	reaches := func(from, target string) bool {
-		seen := map[string]bool{}
-		var visit func(id string) bool
-		visit = func(id string) bool {
-			if seen[id] {
-				return false
-			}
-			seen[id] = true
-			item := x.get(id)
-			for _, child := range typeChildren(item) {
-				if child == target || visit(child) {
-					return true
-				}
-			}
-			return false
-		}
-		return visit(from)
-	}
 	props := func(item TypeFact) map[string]TypeProp {
 		result := map[string]TypeProp{}
 		for _, prop := range item.Props {
@@ -843,7 +854,7 @@ export function unresolved(x: ExtendsMissing, y: ExtendsMissingClass): void {}
 	// 1, 6. Every form reaches Approved; an interface with only data
 	// properties has property rows and no reason.
 	for _, name := range []string{"a", "b", "c", "d", "e"} {
-		if id := x.fn(name).Signature.ParameterTypes[0]; id != approved.ID && !reaches(id, approved.ID) {
+		if id := x.fn(name).Signature.ParameterTypes[0]; !x.reaches(id, func(item TypeFact) bool { return item.ID == approved.ID }) {
 			t.Errorf("%s does not reach Approved", name)
 		}
 	}
@@ -941,9 +952,13 @@ export function unresolved(x: ExtendsMissing, y: ExtendsMissingClass): void {}
 	// external declarations of a derived package interface.
 	expect("Request", x.param("request", 0), nil, IncompleteExternalMembers)
 
-	// A base that does not resolve prevents expansion.
-	expect("ExtendsMissing", x.param("unresolved", 0), nil, IncompleteMembersOmitted)
-	expect("ExtendsMissingClass", x.param("unresolved", 1), nil, IncompleteMembersOmitted)
+	// An unresolved base still lists resolved properties with /members_omitted,
+	// including through inherited, generic and intersection chains.
+	expect("ExtendsMissing", x.param("unresolved", 0), []string{"ok"}, IncompleteMembersOmitted)
+	expect("ExtendsMissingClass", x.param("unresolved", 1), []string{"ok"}, IncompleteMembersOmitted)
+	expect("Leaf", x.param("unresolved", 2), []string{"l", "ok"}, IncompleteMembersOmitted)
+	expect("LeafGen", x.param("unresolved", 3), []string{"l", "m"}, IncompleteMembersOmitted)
+	expect("LeafInter", x.param("unresolved", 4), []string{"l", "o", "ok"}, IncompleteMembersOmitted)
 }
 
 // 14. Ambient module declarations are classified by their containing file,
@@ -988,11 +1003,48 @@ func TestTypeFactsNamedMembersOwnership(t *testing.T) {
 			t.Fatal(err)
 		}
 		x := newTypeIndex(t, snap)
-		for _, name := range []string{"linked", "physical"} {
-			if shared := x.param(name, 0); shared.Name != "Shared" || len(shared.Props) != 1 || len(shared.Incomplete) != 0 {
-				t.Errorf("preserveSymlinks=%t %s: %+v", preserve, name, shared)
+		linked, physical := x.param("linked", 0), x.param("physical", 0)
+		for _, pair := range []struct {
+			name string
+			typ  TypeFact
+		}{{"linked", linked}, {"physical", physical}} {
+			if pair.typ.Name != "Shared" || len(pair.typ.Props) != 1 || len(pair.typ.Incomplete) != 0 || pair.typ.Location == nil {
+				t.Errorf("preserveSymlinks=%t %s: %+v", preserve, pair.name, pair.typ)
 			}
 		}
+		if linked.OriginKind != OriginKindSourceFile || linked.Origin != "packages/shared/src/index.ts" ||
+			linked.OriginKind != physical.OriginKind || linked.Origin != physical.Origin ||
+			(linked.Location != nil && physical.Location != nil && *linked.Location != *physical.Location) {
+			t.Errorf("preserveSymlinks=%t linked=%+v physical=%+v", preserve, linked, physical)
+		}
+		if !slices.ContainsFunc(snap.ImportEdges, func(edge ImportEdge) bool {
+			return edge.Specifier == "@ws/shared" && edge.Internal && edge.ToPath == "packages/shared/src/index.ts" && edge.Package == "@ws/shared"
+		}) {
+			t.Errorf("preserveSymlinks=%t missing internal @ws/shared import: %+v", preserve, snap.ImportEdges)
+		}
+	}
+
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ancestorRoot := filepath.Join(base, "node_modules", "app")
+	paths := writeWorkspace(t, ancestorRoot, map[string]string{
+		"tsconfig.json": strictConfig,
+		"src/a.ts":      "export interface Local { name: string }\n",
+		"src/use.ts":    "import type { Local } from \"./a\";\nexport function local(x: Local): void {}\n",
+	})
+	snap, err := BuildSnapshot(context.Background(), BuildSnapshotRequest{WorkspaceRoot: ancestorRoot, Files: paths})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if local := newTypeIndex(t, snap).param("local", 0); local.OriginKind != OriginKindSourceFile || local.Origin != "src/a.ts" || local.Location == nil {
+		t.Errorf("ancestor node_modules local type: %+v", local)
+	}
+	if !slices.ContainsFunc(snap.ImportEdges, func(edge ImportEdge) bool {
+		return edge.Specifier == "./a" && edge.Internal && edge.ToPath == "src/a.ts" && edge.Package == ""
+	}) {
+		t.Errorf("ancestor node_modules ./a import: %+v", snap.ImportEdges)
 	}
 }
 
@@ -1211,6 +1263,115 @@ func TestJSONQuoteMatchesEncoder(t *testing.T) {
 	}
 }
 
+func TestOutsideWorkspacePathsStayRelative(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeWorkspace(t, base, map[string]string{
+		"shared/thing.ts":     "export interface OutsideType { a: number }\nexport function outsideFn(): OutsideType { return { a: 1 }; }\n",
+		"shared/ambient.d.ts": "declare module \"outside-ambient\" { export const x: number; }\n",
+	})
+	root := filepath.Join(base, "app")
+	writeWorkspace(t, root, map[string]string{
+		"tsconfig.json": `{"compilerOptions":{"strict":true,"module":"preserve","moduleResolution":"bundler"},"include":["src","../shared/ambient.d.ts"]}`,
+		"src/main.ts":   "import { outsideFn, type OutsideType } from \"../../shared/thing\";\nimport { x } from \"outside-ambient\";\nexport function use(t: OutsideType): number { return outsideFn().a + x + t.a; }\n",
+	})
+	snap, err := BuildSnapshot(context.Background(), BuildSnapshotRequest{
+		WorkspaceRoot: root,
+		Files:         []string{filepath.Join(root, "src/main.ts")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(snap.ExternalCalls, func(call ExternalCall) bool {
+		return call.OriginKind == OriginKindDeclarationFile && call.Module == "../shared/thing.ts" && call.Name == "outsideFn"
+	}) {
+		t.Errorf("external call did not keep relative path: %+v", snap.ExternalCalls)
+	}
+	if typ := newTypeIndex(t, snap).param("use", 0); typ.OriginKind != OriginKindDeclarationFile || typ.Origin != "../shared/thing.ts" {
+		t.Errorf("outside type did not keep relative path: %+v", typ)
+	}
+	if !slices.ContainsFunc(snap.ImportEdges, func(edge ImportEdge) bool {
+		return edge.AmbientModule == "outside-ambient" && slices.Equal(edge.AmbientOrigins, []AmbientImportOrigin{{OriginKindDeclarationFile, "../shared/ambient.d.ts"}})
+	}) {
+		t.Errorf("ambient import origin did not keep relative path: %+v", snap.ImportEdges)
+	}
+	if !slices.ContainsFunc(snap.Declarations, func(decl DeclarationFact) bool {
+		return decl.Name == "outsideFn" && decl.OriginKind == OriginKindDeclarationFile && decl.Origin == "../shared/thing.ts"
+	}) {
+		t.Errorf("declaration origin did not keep relative path: %+v", snap.Declarations)
+	}
+}
+
+func TestCaseInsensitiveOwnershipMatching(t *testing.T) {
+	if rest, ok := trimRoot("/work/MixedApp", "/work/mixedapp/packages/shared/src/index.ts", tspath.CaseInsensitive); !ok || rest != "/packages/shared/src/index.ts" {
+		t.Errorf("case-insensitive trimRoot = (%q, %t), want (/packages/shared/src/index.ts, true)", rest, ok)
+	}
+	if _, ok := trimRoot("/work/MixedApp", "/work/mixedapp/packages/shared/src/index.ts", tspath.CaseSensitive); ok {
+		t.Errorf("case-sensitive trimRoot unexpectedly matched differing case")
+	}
+	if !hasNodeModulesSegment("/Node_Modules/dep/index.ts", tspath.CaseInsensitive) {
+		t.Errorf("case-insensitive hasNodeModulesSegment missed /Node_Modules/")
+	}
+	if hasNodeModulesSegment("/Node_Modules/dep/index.ts", tspath.CaseSensitive) {
+		t.Errorf("case-sensitive hasNodeModulesSegment matched /Node_Modules/")
+	}
+	if pkg, ok := packageNameFromNodeModulesPath("/Node_Modules/dep/index.ts", false, tspath.CaseInsensitive); !ok || pkg != "dep" {
+		t.Errorf("case-insensitive packageNameFromNodeModulesPath = (%q, %t), want (dep, true)", pkg, ok)
+	}
+
+	if !osvfs.FS().CaseSensitivity().IsCaseInsensitive() {
+		return
+	}
+
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(base, "MixedApp")
+	paths := writeWorkspace(t, root, map[string]string{
+		"tsconfig.json":                `{"compilerOptions":{"strict":true,"module":"preserve","moduleResolution":"bundler","preserveSymlinks":true},"include":["src","packages/shared/src"]}`,
+		"packages/shared/package.json": `{"name":"@ws/shared","types":"src/index.ts"}`,
+		"packages/shared/src/index.ts": "export interface Shared { value: string }\n",
+		"Node_Modules/dep/index.ts":    "export interface DepType { x: number }\n",
+		"src/main.ts":                  "import type { Shared } from \"@ws/shared\";\nimport type { DepType } from \"../Node_Modules/dep/index\";\nexport function f(s: Shared, d: DepType): void {}\n",
+	})
+	if err := os.MkdirAll(filepath.Join(root, "node_modules/@ws"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(base, "mixedapp", "packages", "shared"), filepath.Join(root, "node_modules/@ws/shared")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	var primary []string
+	for _, p := range paths {
+		if !strings.Contains(filepath.ToSlash(p), "/Node_Modules/") {
+			primary = append(primary, p)
+		}
+	}
+	snap, err := BuildSnapshot(context.Background(), BuildSnapshotRequest{WorkspaceRoot: root, Files: primary})
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := newTypeIndex(t, snap)
+	if shared := x.param("f", 0); shared.OriginKind != OriginKindSourceFile || shared.Origin != "packages/shared/src/index.ts" || len(shared.Props) != 1 || len(shared.Incomplete) != 0 {
+		t.Errorf("case-mismatched workspace symlink type: %+v", shared)
+	}
+	if !slices.ContainsFunc(snap.ImportEdges, func(edge ImportEdge) bool {
+		return edge.Specifier == "@ws/shared" && edge.Internal && edge.ToPath == "packages/shared/src/index.ts" && edge.Package == "@ws/shared"
+	}) {
+		t.Errorf("case-mismatched workspace symlink import: %+v", snap.ImportEdges)
+	}
+	if dep := x.param("f", 1); dep.OriginKind != OriginKindPackage || dep.Origin != "dep" || len(dep.Props) != 0 || !slices.Equal(dep.Incomplete, []string{IncompleteExternalMembers}) {
+		t.Errorf("capitalized Node_Modules type: %+v", dep)
+	}
+	if !slices.ContainsFunc(snap.ImportEdges, func(edge ImportEdge) bool {
+		return edge.Specifier == "../Node_Modules/dep/index" && !edge.Internal && edge.Package == "dep"
+	}) {
+		t.Errorf("capitalized Node_Modules import: %+v", snap.ImportEdges)
+	}
+}
+
 func TestRecursiveGenericFunctorTerminates(t *testing.T) {
 	snap := buildTestSnapshot(t, map[string]string{
 		"src/functor.ts": `export type Functor<A> = {
@@ -1240,6 +1401,102 @@ export function use(f: Functor<string>): void {}
 	}
 }
 
+func TestTypeFactsUnresolvedErrorTypes(t *testing.T) {
+	snap := buildTestSnapshot(t, map[string]string{
+		"src/unresolved.ts": `export interface Base<T> { v: T }
+export interface Sub extends Base<Missing> { s: string }
+export type Broken = { x: Missing };
+export function withMissing(x: Missing): Missing { return x; }
+export function withAny(x: any): any { return x; }
+export function use(a: Broken, b: Sub): void {}
+`,
+	})
+	x := newTypeIndex(t, snap)
+	missingParam := x.param("withMissing", 0)
+	missingReturn := x.returns("withMissing")
+	anyParam := x.param("withAny", 0)
+	if missingParam.Kind != TypeKindOther || !slices.Equal(missingParam.Incomplete, []string{IncompleteUnresolved}) || missingParam.Display != "unresolved" {
+		t.Fatalf("withMissing param = %+v", missingParam)
+	}
+	if missingReturn.ID != missingParam.ID || missingParam.ID == anyParam.ID || anyParam.Kind != TypeKindAny {
+		t.Fatalf("missing=%+v return=%+v any=%+v", missingParam, missingReturn, anyParam)
+	}
+	for index, label := range []string{"Broken", "Sub"} {
+		param := x.param("use", index)
+		if !x.reachesUnresolved(param.ID) {
+			t.Errorf("%s does not reach /unresolved: %+v", label, param)
+		}
+	}
+}
+
+func TestTypeFactsMappedUnresolvedBaseAndExtendsNull(t *testing.T) {
+	snap := buildTestSnapshot(t, map[string]string{
+		"src/bases.ts": `export interface BadBase extends MissingBase { bad: string }
+export interface SubOmit extends Omit<BadBase, "bad"> { x: string }
+export interface SubReadonly extends Readonly<BadBase> { x: string }
+export interface SubPartial extends Partial<BadBase> { x: string }
+export type OmitAlias = Omit<BadBase, "bad">;
+export interface SubOmitAlias extends OmitAlias { x: string }
+export type InlineMapped = { [K in keyof BadBase]: BadBase[K] };
+export interface SubInlineMapped extends InlineMapped { x: string }
+export interface GoodBase { ok: string }
+export interface SubGoodOmit extends Omit<GoodBase, "ok"> { x: string }
+export interface CycA extends Readonly<CycB> { a: string }
+export interface CycB extends CycA { b: string }
+export interface CycBadA extends Readonly<CycBadB>, BadBase { a: string }
+export interface CycBadB extends CycBadA { b: string }
+export class ExtNull extends null { ok = 1; }
+export class ExtNullParen extends (null) { ok = 1; }
+export class SubExtNull extends ExtNull { y = 2; }
+export function use(
+	a: SubOmit,
+	b: SubReadonly,
+	c: SubPartial,
+	d: SubOmitAlias,
+	e: SubInlineMapped,
+	f: SubGoodOmit,
+	g: CycA,
+	h: CycB,
+	i: CycBadA,
+	j: CycBadB,
+	k: ExtNull,
+	l: ExtNullParen,
+	m: SubExtNull
+): void {}
+`,
+	})
+	x := newTypeIndex(t, snap)
+	expect := func(label string, index int, props []string, incomplete ...string) {
+		t.Helper()
+		item := x.param("use", index)
+		var got []string
+		for _, prop := range item.Props {
+			got = append(got, prop.Name)
+		}
+		if !slices.Equal(got, props) || !slices.Equal(item.Incomplete, incomplete) {
+			t.Errorf("%s: props %v incomplete %v, want %v %v: %+v", label, got, item.Incomplete, props, incomplete, item)
+		}
+	}
+	expect("SubOmit", 0, []string{"x"}, IncompleteMembersOmitted)
+	expect("SubReadonly", 1, []string{"bad", "x"}, IncompleteMembersOmitted)
+	expect("SubPartial", 2, []string{"bad", "x"}, IncompleteMembersOmitted)
+	expect("SubOmitAlias", 3, []string{"x"}, IncompleteMembersOmitted)
+	expect("SubInlineMapped", 4, []string{"bad", "x"}, IncompleteMembersOmitted)
+	expect("SubGoodOmit", 5, []string{"x"})
+	expect("CycA", 6, []string{"a", "b"})
+	expect("CycB", 7, []string{"a", "b"})
+	for _, tc := range []struct {
+		label string
+		index int
+	}{{"CycBadA", 8}, {"CycBadB", 9}} {
+		if item := x.param("use", tc.index); !slices.Equal(item.Incomplete, []string{IncompleteMembersOmitted}) {
+			t.Errorf("%s: incomplete %v, want [%s]: %+v", tc.label, item.Incomplete, IncompleteMembersOmitted, item)
+		}
+	}
+	expect("ExtNull", 10, []string{"ok"})
+	expect("ExtNullParen", 11, []string{"ok"})
+	expect("SubExtNull", 12, []string{"ok", "y"})
+}
 func TestSameIDDistinctPointersOrderIndependent(t *testing.T) {
 	const header = `type Wrap<F> = { ctx: ThisParameterType<F> };
 type Outer<F> = { w: Wrap<F> };

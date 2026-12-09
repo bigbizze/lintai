@@ -150,7 +150,7 @@ Add to section "A.3 Invocation, provenance and function-value evidence", after `
 | `ts.call_args_incomplete/2` | `Site:E!, Reason:N` | The argument list is not fully represented: /spread (a spread argument exists) or /unsupported (tagged template). |
 | `ts.param_ref/3` | `Site:E!, Fn:E!, Position:I` | The argument at Site, without parentheses and type-only wrappers, is a plain identifier bound to the parameter at Position of collected function Fn. A binding, not a value claim; see `param_assigned`. |
 | `ts.param_ref_unsupported/2` | `Site:E!, Reason:N` | The argument is a plain identifier that can hold a parameter value, but lintai does not track it: /alias, /destructured, /unresolved or /unsupported. |
-| `ts.param_assigned/2` | `Fn:E!, Position:I` | The parameter at Position of Fn is the target of an assignment somewhere in its file, including from nested functions. |
+| `ts.param_assigned/2` | `Fn:E!, Position:I` | The parameter at Position of Fn is the target of an assignment somewhere in its file, including from nested functions, or its name is bound again by another parameter or a body-level function declaration. |
 
 Add to section "A.6 Declaration metadata and optional evidence", after `ts.declaration_fn`:
 
@@ -396,7 +396,7 @@ A `const` outside every function is initialized once when its scope runs, so it 
 
 ### 6.3 Parameter assignments
 
-When the `parameterBindings` operation is on, `walkFacts` checks each `Identifier` node:
+When a parameter relation is requested, `walkFunctions` checks each `Identifier` node whose name is a parameter name of an enclosing function:
 
 1. Let `target` be the node. While `target.Parent` is an outer expression of kind `OEKAll` and `target.Parent.Expression() == target`, set `target = target.Parent`. This is the loop that `functionSyntax` uses (`snapshot.go:1809`). It covers `(p as T) = x`, which `ast.GetAssignmentTarget` does not follow through an `AsExpression`.
 2. If `ast.IsAssignmentTarget(target)` is false, stop. `GetAssignmentTarget` covers `=`, compound assignments, `++`, `--`, array and object destructuring assignments, and `for-in` and `for-of` heads (`ast/utilities.go:235-275`).
@@ -404,6 +404,8 @@ When the `parameterBindings` operation is on, `walkFacts` checks each `Identifie
 4. If the value declaration is a `Parameter` with an `Identifier` name and a collected function, publish `param_assigned(Fn, Position)`.
 
 A `var` declaration in the function body with the same name as a parameter also assigns the parameter. The binder merges the `var` into the parameter's symbol and keeps the `Parameter` as its value declaration (`binder.go:2562-2571`), so section 6.1 binds later references to the parameter. `ast.IsAssignmentTarget` is false for the name of a `VariableDeclaration` or `BindingElement`, so the steps above do not see these writes. Therefore, when the `Identifier` is the name of a `VariableDeclaration` or `BindingElement`, apply step 3 with `checker.GetSymbolAtLocation(node)` and step 4, but only when the root declaration (`ast.GetRootDeclaration`) is a `VariableDeclaration` that has an initializer or is the variable of a `ForInStatement` or `ForOfStatement`. Examples: `var p = other`, `var [p] = xs`, `var { p } = obj` and `for (var p of xs)`. `var p;` without an initializer does not change the value and gives no row.
+
+A name that the parameter list binds more than once (`function f(a, a)`, `function f(a, { a })`), or that a function declaration directly in the body binds again, leaves the checker one symbol for several bindings. Publish `param_assigned(Fn, Position)` for every identifier parameter with that name. `param_ref` still names the parameter that the checker resolves.
 
 Assignments in nested functions count. This matches the checker's own rule, which treats an assignment in a nested function as an assignment at an unknown time (`flow.go`, comment at line 2696). `param_assigned` is a fact about the parameter, not about a position in the body. A rule that needs "assigned before this call" is out of scope.
 
@@ -546,13 +548,7 @@ if e.operations.arguments && site != "" {
 
 `collectCallArguments` applies sections 5.1 and 5.2, including the import tracking key of section 5.2. For each published argument, when `e.operations.parameterBindings` is on, it calls `e.bindArgument(argumentSite, argument)`, which applies section 6.1.
 
-In `walkFacts`, add a guarded block matching the existing `suspensions`, `accesses` and `functionRefs` guards:
-
-```go
-if e.operations.parameterBindings && ast.IsIdentifier(node) {
-	e.collectParameterAssignment(node)
-}
-```
+In `walkFunctions`, when `needsParameterIndex()` is true (`parameterBindings || parameterUses || argumentBindings`), build the shared parameter index: push/pop each function body and its identifier parameter names, mark rebound parameters, check writes and initialized `var` bindings for names in scope, and mark dynamic functions (`with`, `arguments`, `eval`). After `walkFunctions` finishes, when `e.operations.parameterBindings` is on, emit `ParameterAssignment` rows from the index through `parameterOf`.
 
 In `walkFunctions`, track `currentFunction` through the shared `newFunctionState` and `childFunctionOwner` helpers, and in `collectFunction`, populate `record.Owner` or `record.UnsupportedReason` from `e.callSourceFor(node, currentFunction)`.
 
@@ -566,7 +562,7 @@ if e.operations.declarationInitializers {
 
 `classifyDeclarationInitializer` returns at once unless the node is a `VariableDeclaration` or `BindingElement` in a primary file. It applies section 8.2. It does not run inside `walkFacts`, so `needsWalkFacts` does not change for it.
 
-Each new collector calls `e.validateOrigin` first. The `walkFacts` collectors pass the node as `direct`, as `collectSuspension` does. `classifyDeclarationInitializer` passes `nil`, as `addDeclarationMetadata` and `addDeclarationType` do (`semantic.go:626`, `semantic.go:770`), because a re-export such as `export { insert } from "./store"` gives it a node in another file than `origin.rootFile`, and a direct check would set `e.originError`. Add `parameterBindings` and `declarationInitializers` counters to `semanticOperationVisits`. Increment `parameterBindings` for each symbol lookup in `bindArgument` and `collectParameterAssignment`, and `declarationInitializers` for each declaration that `classifyDeclarationInitializer` classifies.
+Each new collector calls `e.validateOrigin` first. The `walkFacts` collectors pass the node as `direct`, as `collectSuspension` does. `classifyDeclarationInitializer` passes `nil`, as `addDeclarationMetadata` and `addDeclarationType` do (`semantic.go:626`, `semantic.go:770`), because a re-export such as `export { insert } from "./store"` gives it a node in another file than `origin.rootFile`, and a direct check would set `e.originError`. Add `parameterBindings`, `parameterIndex` and `declarationInitializers` counters to `semanticOperationVisits`. Increment `parameterBindings` for each symbol lookup in `bindArgument`, `parameterIndex` for each primary file indexed during `walkFunctions`, and `declarationInitializers` for each declaration that `classifyDeclarationInitializer` classifies.
 
 ### 9.3 Emission (`backend/typescript/facts.go`)
 
@@ -625,7 +621,7 @@ Add three flags to `semanticOperations` and set them in `allSemanticOperations`:
 * `parameterBindings`: resolve argument identifiers (section 6.1) when `arguments` is on, and record parameter assignments (section 6.3). It needs `functions` for `functionNodes`.
 * `declarationInitializers`: classify variable declarations (section 8). It runs inside `addDeclaration`. `/variable` declarations come only from export targets (section 3.7), so it needs `exports`, and `functions` for `functionNodes`. It does not need `calls` or `callDeclarations`.
 
-Update `operationsForRelations` to combine the three flags. Update `needsWalkFacts` to include `arguments` and `parameterBindings`. `declarationInitializers` does not need `walkFacts`.
+Update `operationsForRelations` to combine the three flags. Update `needsWalkFacts` to include `arguments`. `parameterBindings` and `declarationInitializers` do not need `walkFacts` (`param_ref` and `param_ref_unsupported` still run `walkFacts` through `calls` and `arguments`).
 
 ### 10.2 Table entries
 
@@ -651,7 +647,7 @@ The reasons:
 ### 10.3 Cost
 
 * Suites that demand `ts.site`, `ts.site_owner`, `ts.location` or a prelude helper built on them (`ts.calls`, `ts.references`, `ts.calls_reach` and others) now register one site per argument. On typical code this is more than one extra site per call site. Sites are hashes and map entries, with no checker work.
-* `param_ref` adds one `GetSymbolAtLocation` call per identifier argument. `param_assigned` adds one per assignment-target identifier.
+* `param_ref` adds one `GetSymbolAtLocation` call per identifier argument. `param_assigned` adds one per assignment-target identifier that names a parameter of an enclosing function, and does not run `walkFacts`.
 * `fn_owner` does no checker work and does not run `walkFacts`.
 * `declaration_initializer_fn` does no checker work for a variable whose initializer is a function value. For every other exported variable in a primary file it adds one `GetTypeOfSymbol` call and up to two `GetSignaturesOfType` calls and one `IsTypeAssignableTo` call per union member, per root that exports it. It does not run `walkFacts`. The checker caches the type of a symbol, and `declaration_type` already asks for the same type when `declarationTypes` is on.
 
@@ -909,7 +905,7 @@ Add `arguments_test.go`, using the helpers of `facts_test.go` and `snapshot_test
 4. **Argument owners.** An argument has the owner of its call. In a field initializer of a class with no constructor, the argument has `/instance_construction`. In a parameter decorator, the argument has the decorator owner.
 5. **Bindings.** `function f(this: X, a, b) { g(b) }` gives `param_ref(Arg, f, 1)`. `g((a))`, `g(a as T)`, `g(<T>a)`, `g(a!)` and `g(a satisfies T)` give `param_ref`. A rest parameter gives its own position. A constructor parameter property binds. A reference to an outer parameter in a nested arrow binds to the outer function. A shadowing inner parameter binds to the inner function. JS `g(/** @type {T} */ (a))` binds.
 6. **Unsupported and absent.** `const m = a; g(m)`, `for (const x of xs) g(x)` and `catch (e) { g(e) }` inside a function, and module-scope `let current; g(current)`, a `let` in a top-level `if` block and a `let` in `namespace N { ... }` give `/alias`. `function f({ m }) { g(m) }` and `function f([m]) { g(m) }` give `/destructured`. `g(missing)` gives `/unresolved`. Module-scope `const LIMIT = 1; g(LIMIT)`, an imported binding, `g(Math)`, `g(process)` with `declare var process` in a fixture `.d.ts`, `declare var flag` in a `.ts` file with `g(flag)`, `g(undefined)`, `g(a.b)`, `g(a ?? b)` and `g(helper)` for a function declaration give no binding row. No fixture gives `/unsupported`.
-7. **Assignments.** `a = x`, `a += 1`, `a++`, `--a`, `[a] = xs`, `({ a } = o)`, `({ k: a } = o)`, `for (a of xs)`, `(a as T) = x`, an assignment in a nested callback, `var a = x`, `var [a] = xs`, `var { a } = o` and `for (var a of xs)` in the body of `f` each give `param_assigned(f, 0)`. Reads only, a property write `a.k = x`, `var a;` without an initializer, and an assignment to a shadowing local give no row.
+7. **Assignments.** `a = x`, `a += 1`, `a++`, `--a`, `[a] = xs`, `({ a } = o)`, `({ k: a } = o)`, `for (a of xs)`, `(a as T) = x`, an assignment in a nested callback, `var a = x`, `var [a] = xs`, `var { a } = o`, `for (var a of xs)` and a body-level `function a() {}` in `f` each give `param_assigned(f, 0)`. A duplicate parameter name (`function dup(a, a) { g(a); }`) gives `param_ref(dup, 0)` and `param_assigned(dup, 0)`. Reads only, a property write `a.k = x`, `var a;` without an initializer, and an assignment to a shadowing local give no row.
 8. **Function owners.** Each row of the table in section 7.2 gives the listed owner or reason. Every `ts.fn` row has exactly one `fn_owner` row, or exactly one `fn_attribution_unsupported` row and no owner.
 9. **Owner equality.** For every collected inline function value F with an `fn_ref` creation site S, `fn_owner(F)` equals `site_owner(S)`. This protects section 7.2 against a change to one of the two owner paths.
 10. **Signature join.** For `function f(a: string, b: Approved) { confirm(b, s) }`, the `param_ref` position equals the `signature_param` position whose type is `Approved`.
@@ -928,7 +924,7 @@ Add `TestDeclarationInitializerClassification` to `semantic_exports_test.go`, ne
   * `"call_edge"` alone: no argument sites are registered, so `len(snap.Sites)` is smaller than in full collection.
   * `"call_arg"` alone: the `parameterBindings` counter stays 0.
   * `"fn_owner"` alone: `walkFacts` is not called, no call sites are collected, and all `semanticOperationVisits` counters stay 0.
-  * `"param_assigned"` alone: no call sites and no argument sites are collected.
+  * `"param_assigned"` alone: `walkFacts` is not called, `parameterIndex` is nonzero, and no call sites and no argument sites are collected.
   * `"declaration"` and `"declaration_fn"` alone: the `declarationInitializers` counter stays 0.
   * `"declaration_initializer_fn"` alone: `walkFacts` is not called, and the counter is nonzero.
   * `"location"`: `locationOperations` does not have `declarationInitializers`, so the `Initializer` and `InitializerIncomplete` fields stay empty. Change the existing `reflect.DeepEqual(snap.Declarations, full.Declarations)` check to compare the declarations after it clears these two fields in a copy of `full.Declarations`. The other fields must still be equal.

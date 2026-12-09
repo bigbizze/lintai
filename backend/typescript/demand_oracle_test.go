@@ -198,7 +198,7 @@ export const bound = apply(helper);
 			}
 		}
 	}
-	for _, reason := range []string{"methods_omitted", "external_members"} {
+	for _, reason := range []string{"methods_omitted", "external_members", "unresolved"} {
 		if !reasons[facts.Name(reason)] {
 			t.Errorf("no fixture populated ts.type_incomplete with /%s", reason)
 		}
