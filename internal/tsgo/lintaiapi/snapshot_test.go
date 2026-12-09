@@ -759,15 +759,6 @@ func importKeys(snapshot *Snapshot) []string {
 	return keys
 }
 
-func callKeys(snapshot *Snapshot) []string {
-	keys := make([]string, 0, len(snapshot.CallEdges))
-	for _, item := range snapshot.CallEdges {
-		keys = append(keys, item.SemanticKey)
-	}
-	slices.Sort(keys)
-	return keys
-}
-
 func typeRefKeys(snapshot *Snapshot) []string {
 	keys := make([]string, 0, len(snapshot.TypeRefs))
 	for _, item := range snapshot.TypeRefs {

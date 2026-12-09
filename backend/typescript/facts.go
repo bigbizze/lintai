@@ -328,11 +328,7 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 		}
 		b.output.Add(b.relations["declaration"], id, str(item.Name), kind)
 		if item.OriginKind != "" {
-			originKind, err := name(item.OriginKind)
-			if err != nil {
-				return err
-			}
-			b.output.Add(b.relations["declaration_origin"], id, originKind, str(item.Origin))
+			b.output.Add(b.relations["declaration_origin"], id, facts.Name(item.OriginKind), str(item.Origin))
 		}
 		for _, space := range item.TypeSubjects {
 			b.output.Add(b.relations["declaration_type_subject"], id, facts.Name(space))
@@ -573,11 +569,7 @@ func (b *projection) typeFacts(item lintaiapi.TypeFact) error {
 	if item.Named {
 		b.output.Add(b.relations["type_named"], id, str(item.Origin), str(item.Name))
 		if item.OriginKind != "" {
-			originKind, err := name(item.OriginKind)
-			if err != nil {
-				return err
-			}
-			b.output.Add(b.relations["type_origin_kind"], id, originKind)
+			b.output.Add(b.relations["type_origin_kind"], id, facts.Name(item.OriginKind))
 		}
 	}
 	for index, arg := range item.Args {

@@ -229,12 +229,9 @@ func TestConfigLocations(t *testing.T) {
 	}
 
 	t.Run("position parser failure", func(t *testing.T) {
-		locations := indexConfigLocations("lintai.toml", []byte("x = = 1\n"))
-		if _, found := locations.Option("a", "/x"); found {
-			t.Fatal("expected no option location on position parser failure")
-		}
-		if _, found := locations.RuleTable("a"); found {
-			t.Fatal("expected no rule table location on position parser failure")
+		locations := indexConfigLocations("lintai.toml", []byte("[rule.\"a\".options]\nx = 1\ny = = 2\n"))
+		if locations.File != "" {
+			t.Fatalf("locations.File = %q, want empty on position parser failure", locations.File)
 		}
 	})
 

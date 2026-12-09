@@ -50,9 +50,6 @@ func (e *extractor) collectTypeAssertion(node *ast.Node, owner *functionState, o
 		return
 	}
 	key := e.registerSite(node, e.callSourceFor(node, owner))
-	if key == "" {
-		return
-	}
 	// A JSDoc cast can wrap an assertion of the same kind and span. Both
 	// nodes have one site ID; keep the outer one, which is visited first.
 	if _, ok := e.typeAssertionKeys[key]; ok {
