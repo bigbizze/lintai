@@ -468,9 +468,6 @@ type Snapshot struct {
 	trackingKeyBuilds   int
 	trackingConflict    string
 	trackingCache       map[string]TrackingSupport
-	// typeConflictChildren maps a conflicted type ID to the children of
-	// the observations that the conflict merged.
-	typeConflictChildren map[string][]string
 }
 
 // validatedContribution is produced by buildSnapshotForGroup only after its
@@ -561,7 +558,6 @@ type extractor struct {
 	ambientDone                 map[*ast.Node]struct{}
 	globalSyms                  map[string]*ast.Symbol
 	typeFacts                   map[string]*TypeFact
-	typeConflictChildren        map[string][]string
 	typeIDs                     map[*checker.Type]string
 	typeKeys                    map[typeKeyAt]typeKeyResult
 	typeFactSeen                map[*checker.Type]struct{}
@@ -884,9 +880,6 @@ func buildSnapshotAttempt(ctx context.Context, req BuildSnapshotRequest, extract
 		finalizeCallDeclarationObservations(merged)
 	}
 	keepRetainedSemantics(merged)
-	if req.TsconfigFiles {
-		keepReachableTypes(merged)
-	}
 	for i := range merged.Exports {
 		merged.Exports[i].typeSubjects = nil
 	}
@@ -1147,7 +1140,6 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 		instanceOwners: make(map[*ast.Node]*functionState),
 		operations:     operationsForRelations(nil),
 	}
-	ex.typeConflictChildren = make(map[string][]string)
 	if len(demand) != 0 {
 		ex.operations = demand[0]
 	}
@@ -1306,7 +1298,6 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 		Directives:                  directives,
 		ParseErrors:                 parseErrors,
 		Types:                       ex.sortedTypeFacts(),
-		typeConflictChildren:        ex.typeConflictChildren,
 		Exports:                     ex.sortedExports(),
 		ModuleExportObservations:    ex.moduleExportObservations,
 		ExportSites:                 ex.exportSites,
@@ -1650,13 +1641,7 @@ func mergeSnapshot(into *Snapshot, contribution *validatedContribution) error {
 	into.GlobalRefs = mergeByEntityID(into.GlobalRefs, partial.GlobalRefs, func(item GlobalRef) string { return item.EntityID })
 	into.Directives = mergeByEntityID(into.Directives, partial.Directives, func(item ModuleDirective) string { return item.EntityID })
 	into.ParseErrors = mergeByEntityID(into.ParseErrors, partial.ParseErrors, func(item ParseError) string { return item.EntityID })
-	if into.typeConflictChildren == nil {
-		into.typeConflictChildren = make(map[string][]string)
-	}
-	for id, children := range partial.typeConflictChildren {
-		into.typeConflictChildren[id] = append(into.typeConflictChildren[id], children...)
-	}
-	into.Types = mergeTypes(into.Types, partial.Types, into.typeConflictChildren)
+	into.Types = mergeTypes(into.Types, partial.Types)
 	into.Declarations = append(into.Declarations, partial.Declarations...)
 	into.Exports = append(into.Exports, partial.Exports...)
 	into.ModuleExportObservations = append(into.ModuleExportObservations, partial.ModuleExportObservations...)
