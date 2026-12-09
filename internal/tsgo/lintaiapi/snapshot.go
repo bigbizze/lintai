@@ -880,9 +880,6 @@ func buildSnapshotAttempt(ctx context.Context, req BuildSnapshotRequest, extract
 		finalizeCallDeclarationObservations(merged)
 	}
 	keepRetainedSemantics(merged)
-	if req.TsconfigFiles {
-		keepReachableTypes(merged)
-	}
 	for i := range merged.Exports {
 		merged.Exports[i].typeSubjects = nil
 	}
