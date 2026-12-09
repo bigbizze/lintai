@@ -383,15 +383,12 @@ type TypeAssertion struct {
 	Form        string
 	Const       bool
 	// Target and Source are type IDs, or "" when the type is not known.
-	Target     string
-	Source     string
-	Incomplete []TypeAssertionUncertainty
+	Target string
+	Source string
 	// Operand is the site ID of the assertion that is the operand, or "".
 	Operand string
 	Range   SourceLocation
 }
-
-type TypeAssertionUncertainty struct{ Part, Reason string }
 
 type Snapshot struct {
 	// SourceDigests identifies the decoded compiler text from which locations were computed.
@@ -495,6 +492,7 @@ type extractor struct {
 	callDeclarationObservations []callDeclarationObservation
 	workspaceRoot               string
 	realWorkspaceRoot           string
+	unresolvedBases             map[*checker.Type]bool
 	host                        compiler.CompilerHost
 	program                     *compiler.Program
 	resolver                    module.Resolver
@@ -596,7 +594,6 @@ type semanticOperations struct {
 	declarationInitializers bool
 
 	assertions       bool
-	assertionTypes   bool
 	trackingCache    map[string]TrackingSupport
 	trackingPrevious map[string]TrackingSupport
 	plan             *ordinaryPlan

@@ -78,14 +78,14 @@ ts.declaration_origin("ts:decl:61a3e17333520da79ae2eb4e1a87835f1c5aa0c017c8f2c8d
 ts.declaration_origin("ts:decl:6cd8dd0f228ffa3234c19fdae0fc14b3ca7bff1ba2918484d7327db5f833df14",/source_file,"src/actions/save.ts").
 ts.declaration_origin("ts:decl:d4772330080602261326b8c22a25d7a06d89173296ac2a7721074f071797350c",/source_file,"src/actions/save.ts").
 ts.declaration_origin("ts:decl:f22ccf29860fa7fdda21f135dccbe3ff52e6b5b67498918fcd6700eaf28d440e",/source_file,"lintai-rules/no-async.ts").
-ts.declaration_type("ts:decl:01daa0d5d644efab67258b54300d5c186388fec380f9d346e6a8a1632c3dc477",/value,"ts:type:c47aecfffdf8e75f3aee92f370238c70cced3349f6981e91e570fa69046deba4").
+ts.declaration_type("ts:decl:01daa0d5d644efab67258b54300d5c186388fec380f9d346e6a8a1632c3dc477",/value,"ts:type:ab1a31e3d356402d5d1263c37a963a21c1b12cbb095dfd42209eadfcba946d16").
 ts.declaration_type("ts:decl:1bccf1edcd97955dd6d6526dc25a363925c5553cfb95bc202df4bb07935594f8",/value,"ts:type:67d28d864aef062d37f288af62caea1117055dbd4236a80baf4666ec6a2b9362").
 ts.declaration_type("ts:decl:2322ee7423caa3dc321df5effb8f031e549b8ee7fefe693ba3b44d61886c52a7",/value,"ts:type:67d28d864aef062d37f288af62caea1117055dbd4236a80baf4666ec6a2b9362").
 ts.declaration_type("ts:decl:2624b52cea24e788545585acd9b8dbe2be98348f47aedf7b7c92c7fdca496d7d",/value,"ts:type:67d28d864aef062d37f288af62caea1117055dbd4236a80baf4666ec6a2b9362").
 ts.declaration_type("ts:decl:61a3e17333520da79ae2eb4e1a87835f1c5aa0c017c8f2c8d91be521c72e37a4",/type,"ts:type:8a1a18ebe566de603eeebdb536b95599c5a58449579f5e019bc3ef1f1b1e5a69").
 ts.declaration_type("ts:decl:6cd8dd0f228ffa3234c19fdae0fc14b3ca7bff1ba2918484d7327db5f833df14",/value,"ts:type:67d28d864aef062d37f288af62caea1117055dbd4236a80baf4666ec6a2b9362").
 ts.declaration_type("ts:decl:d4772330080602261326b8c22a25d7a06d89173296ac2a7721074f071797350c",/value,"ts:type:7e76f15f71824bb6e8cfd3f49d8db5258f8978cd96fc23f0d4817b355c645319").
-ts.declaration_type("ts:decl:f22ccf29860fa7fdda21f135dccbe3ff52e6b5b67498918fcd6700eaf28d440e",/value,"ts:type:c47aecfffdf8e75f3aee92f370238c70cced3349f6981e91e570fa69046deba4").
+ts.declaration_type("ts:decl:f22ccf29860fa7fdda21f135dccbe3ff52e6b5b67498918fcd6700eaf28d440e",/value,"ts:type:ab1a31e3d356402d5d1263c37a963a21c1b12cbb095dfd42209eadfcba946d16").
 ts.declaration_type_subject("ts:decl:01daa0d5d644efab67258b54300d5c186388fec380f9d346e6a8a1632c3dc477",/value).
 ts.declaration_type_subject("ts:decl:1bccf1edcd97955dd6d6526dc25a363925c5553cfb95bc202df4bb07935594f8",/value).
 ts.declaration_type_subject("ts:decl:2322ee7423caa3dc321df5effb8f031e549b8ee7fefe693ba3b44d61886c52a7",/value).
@@ -364,11 +364,12 @@ ts.type_display("ts:type:769dfe178577ba2663581bd37a3c69d42d94282011f2089d548292e
 ts.type_display("ts:type:7e76f15f71824bb6e8cfd3f49d8db5258f8978cd96fc23f0d4817b355c645319","() => Promise<ActionResult<number>>").
 ts.type_display("ts:type:8a1a18ebe566de603eeebdb536b95599c5a58449579f5e019bc3ef1f1b1e5a69","ActionResult<T>").
 ts.type_display("ts:type:91bff5d455a8755ae4618bb44d1a75384f3d9fa907a59b8325427ecb9fdf3976","false").
+ts.type_display("ts:type:ab1a31e3d356402d5d1263c37a963a21c1b12cbb095dfd42209eadfcba946d16","unresolved").
 ts.type_display("ts:type:afee16c6300cb6143c2fc6884441ff5c739bd69abbe5dc8a6d751d0484129bb9","{ ok: false; error: string; }").
 ts.type_display("ts:type:b0b6b18a30e7b7fc6c199ef5695e3d78ab78465a69c6097aa0061aae02ba5276","ActionResult<number>").
-ts.type_display("ts:type:c47aecfffdf8e75f3aee92f370238c70cced3349f6981e91e570fa69046deba4","any").
 ts.type_display("ts:type:f3defe0d9a6139df39cdf91a0c4ae8577e7e95c2fa0eb3d814c5c3567a54ff68","Promise<number>").
 ts.type_incomplete("ts:type:769dfe178577ba2663581bd37a3c69d42d94282011f2089d548292ef1e872e7d",/external_members).
+ts.type_incomplete("ts:type:ab1a31e3d356402d5d1263c37a963a21c1b12cbb095dfd42209eadfcba946d16",/unresolved).
 ts.type_incomplete("ts:type:f3defe0d9a6139df39cdf91a0c4ae8577e7e95c2fa0eb3d814c5c3567a54ff68",/external_members).
 ts.type_kind("ts:type:07375bc54afc99527d12b1f00f0182ba93d41b34a6e068377fa152a60533cb08",/object).
 ts.type_kind("ts:type:0786c5eed2d4b16938f8c5b5d1e61094072e1b374e0c53a64ef2a9d77bc7cd63",/object).
@@ -381,9 +382,9 @@ ts.type_kind("ts:type:769dfe178577ba2663581bd37a3c69d42d94282011f2089d548292ef1e
 ts.type_kind("ts:type:7e76f15f71824bb6e8cfd3f49d8db5258f8978cd96fc23f0d4817b355c645319",/function).
 ts.type_kind("ts:type:8a1a18ebe566de603eeebdb536b95599c5a58449579f5e019bc3ef1f1b1e5a69",/union).
 ts.type_kind("ts:type:91bff5d455a8755ae4618bb44d1a75384f3d9fa907a59b8325427ecb9fdf3976",/literal).
+ts.type_kind("ts:type:ab1a31e3d356402d5d1263c37a963a21c1b12cbb095dfd42209eadfcba946d16",/other).
 ts.type_kind("ts:type:afee16c6300cb6143c2fc6884441ff5c739bd69abbe5dc8a6d751d0484129bb9",/object).
 ts.type_kind("ts:type:b0b6b18a30e7b7fc6c199ef5695e3d78ab78465a69c6097aa0061aae02ba5276",/union).
-ts.type_kind("ts:type:c47aecfffdf8e75f3aee92f370238c70cced3349f6981e91e570fa69046deba4",/any).
 ts.type_kind("ts:type:f3defe0d9a6139df39cdf91a0c4ae8577e7e95c2fa0eb3d814c5c3567a54ff68",/object).
 ts.type_literal("ts:type:59ca9e0c97f5a44b895617160dab8fcdd8687bb7f9d9f0b99af4a8e65f32c15e",/boolean,/true).
 ts.type_literal("ts:type:91bff5d455a8755ae4618bb44d1a75384f3d9fa907a59b8325427ecb9fdf3976",/boolean,/false).

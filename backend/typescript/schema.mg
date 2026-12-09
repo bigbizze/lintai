@@ -458,7 +458,7 @@ Decl type_assertion(Site, Form)
 Decl type_assertion_const(Site)
   descr [
     extensional(),
-    doc("Const assertion; it has no target, source or incomplete rows."),
+    doc("Const assertion; it has no target or source rows."),
     arg(Site, "Site"),
     arg_role(Site, "entity"),
     arg_report_support(Site, "required")
@@ -486,23 +486,6 @@ Decl type_assertion_source(Site, Type)
     arg(Type, "Type"),
     arg_role(Type, "entity"),
     arg_report_support(Type, "optional")
-  ].
-
-Decl type_assertion_incomplete(Site, Part, Reason)
-  descr [
-    extensional(),
-    doc("Target or source type evidence is /unresolved or /unsupported; a known target can remain."),
-    arg(Site, "Site"),
-    arg_role(Site, "entity"),
-    arg_report_support(Site, "required"),
-    arg(Part, "Part"),
-    arg_representation(Part, "name"),
-    arg_allowed_name(Part, "target"),
-    arg_allowed_name(Part, "source"),
-    arg(Reason, "Reason"),
-    arg_representation(Reason, "name"),
-    arg_allowed_name(Reason, "unresolved"),
-    arg_allowed_name(Reason, "unsupported")
   ].
 
 Decl type_assertion_operand(Site, Inner)
@@ -1117,7 +1100,7 @@ Decl type_sig_returns(Type, ReturnType)
 Decl type_incomplete(Type, Reason)
   descr [
     extensional(),
-    doc("/truncated, /unsupported, /signatures, /constraint, /conflict, /members_omitted, /methods_omitted or /external_members."),
+    doc("/truncated, /unsupported, /signatures, /constraint, /conflict, /members_omitted, /methods_omitted, /external_members or /unresolved."),
     arg(Type, "Type"),
     arg_role(Type, "entity"),
     arg_report_support(Type, "optional"),
@@ -1130,7 +1113,8 @@ Decl type_incomplete(Type, Reason)
     arg_allowed_name(Reason, "conflict"),
     arg_allowed_name(Reason, "members_omitted"),
     arg_allowed_name(Reason, "methods_omitted"),
-    arg_allowed_name(Reason, "external_members")
+    arg_allowed_name(Reason, "external_members"),
+    arg_allowed_name(Reason, "unresolved")
   ].
 
 Decl type_display(Type, Text)

@@ -18,22 +18,18 @@ func TestUnknownRelationEnablesAllOperations(t *testing.T) {
 			ops.typeRefs && ops.accesses && ops.ambient && ops.suspensions && ops.exports &&
 			ops.signatures && ops.declarationTypes && ops.typeStructure && ops.sourceRecovery &&
 			ops.arguments && ops.parameterBindings && ops.declarationInitializers &&
-			ops.assertions && ops.assertionTypes && ops.parameterUses &&
+			ops.assertions && ops.parameterUses &&
 			ops.argumentBindings && ops.argumentFunctions) {
 			t.Fatalf("%v did not enable all operations: %+v", names, ops)
 		}
 	}
 }
 
-// A type request must collect every type root, including assertion roots, and
-// assertion types are resolved only while walking assertion nodes.
+// A type request must collect every type root, including assertion roots.
 func TestTypeOperationsIncludeAssertionRoots(t *testing.T) {
 	for name, ops := range relationOperations {
-		if ops.typeStructure && !ops.assertionTypes {
-			t.Errorf("%s has typeStructure without assertionTypes", name)
-		}
-		if ops.assertionTypes && !ops.assertions {
-			t.Errorf("%s has assertionTypes without assertions", name)
+		if ops.typeStructure && !ops.assertions {
+			t.Errorf("%s has typeStructure without assertions", name)
 		}
 	}
 }
