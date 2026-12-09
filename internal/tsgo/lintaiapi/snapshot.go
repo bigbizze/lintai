@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/bigbizze/lintai/internal/tsgo/internal/ast"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/bundled"
@@ -1996,7 +1995,13 @@ func (e *extractor) collectImport(node *ast.Node, moduleSpecifier *ast.Node, for
 		if sf := e.program.GetSourceFile(resolved.ResolvedFileName); sf != nil {
 			info = e.fileInfo(sf)
 		} else {
-			info = e.classifyPath(resolvedPath, tspath.IsDeclarationFileName(resolvedPath), false)
+			path := resolvedPath
+			if e.plan != nil {
+				if planned, ok := e.plan.ownedByKey[cs.PathKey(tspath.RootedPath(resolved.ResolvedFileName))]; ok {
+					path = planned
+				}
+			}
+			info = e.classifyPath(path, tspath.IsDeclarationFileName(path), false)
 		}
 		if info.class == fileWorkspaceSource || info.class == fileWorkspaceDeclaration {
 			internal = true
@@ -2144,25 +2149,12 @@ func hasNodeModulesSegment(path string, cs tspath.CaseSensitivity) bool {
 
 func afterLastNodeModules(fileName string, cs tspath.CaseSensitivity) (string, bool) {
 	const marker = "/node_modules/"
-	if cs.IsCaseSensitive() {
-		index := strings.LastIndex(fileName, marker)
-		if index < 0 {
-			return "", false
-		}
-		return fileName[index+len(marker):], true
-	}
-	key := cs.PathKey(tspath.RootedPath(fileName)).AsString()
+	key := cs.Canonicalize(fileName)
 	index := strings.LastIndex(key, marker)
 	if index < 0 {
 		return "", false
 	}
-	runes := utf8.RuneCountInString(key[:index+len(marker)])
-	offset := 0
-	for range runes {
-		_, size := utf8.DecodeRuneInString(fileName[offset:])
-		offset += size
-	}
-	return fileName[offset:], true
+	return cs.TrimPrefix(fileName, key[:index+len(marker)])
 }
 
 // packageNameFromNodeModulesPath extracts the npm package name from the last
@@ -3295,7 +3287,11 @@ func (e *extractor) fileInfo(file *ast.SourceFile) fileInfo {
 	}
 	entry := e.sourceFilePath(file)
 	if entry.info.class == 0 {
-		entry.info = e.classifyPath(file.FileName().AsString(), file.IsDeclarationFile, e.program.IsSourceFileDefaultLibrary(file.PathKey()))
+		name := file.FileName().AsString()
+		if planned, ok := e.plan.ownedPath(file); ok {
+			name = planned
+		}
+		entry.info = e.classifyPath(name, file.IsDeclarationFile, e.program.IsSourceFileDefaultLibrary(file.PathKey()))
 	}
 	return entry.info
 }
@@ -3360,15 +3356,10 @@ func trimRoot(root, path string, cs tspath.CaseSensitivity) (string, bool) {
 	}
 	root = strings.TrimSuffix(normalizeSlash(root), "/")
 	path = normalizeSlash(path)
-	rootKey := normalizeSlash(cs.PathKey(tspath.RootedPath(root)).AsString())
-	pathKey := normalizeSlash(cs.PathKey(tspath.RootedPath(path)).AsString())
-	if !isWithinRoot(rootKey, pathKey) {
-		return "", false
-	}
-	if rest, ok := cs.TrimPrefix(path, root); ok {
+	if rest, ok := cs.TrimPrefix(path, root); ok && (rest == "" || strings.HasPrefix(rest, "/")) {
 		return rest, true
 	}
-	return strings.TrimPrefix(pathKey, rootKey), true
+	return "", false
 }
 
 func (e *extractor) relativePath(fileName string) string {

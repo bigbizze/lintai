@@ -443,7 +443,7 @@ The ownership is lexical and describes where a function value is created. It doe
 
 ### 8.1 Population
 
-`addDeclaration` is the only path that creates `/variable` declarations (section 3.7). When the `declarationInitializers` operation is on, and the declaration node is a `VariableDeclaration` or `BindingElement` in a primary file (`e.operations.moduleFiles`), `addDeclaration` classifies the node after the existing `linkDeclarationFunction` block. A declaration that more than one root exports is classified in each root. The classification is syntactic except for the type test in step 1 below, and step 1 never applies to a function value. So two roots can differ only when one root gives a reason and the other gives no row. The merged result is the reason. Equal observations deduplicate.
+`addDeclaration` is the only path that creates `/variable` declarations (section 3.7). When the `declarationInitializers` operation is on, and the declaration node is a `VariableDeclaration` or `BindingElement` in a primary file (`e.plan.ownedPath(file)`), `addDeclaration` classifies the node after the existing `linkDeclarationFunction` block. A declaration that more than one root exports is classified in each root. The classification is syntactic except for the type test in step 1 below, and step 1 never applies to a function value. So two roots can differ only when one root gives a reason and the other gives no row. The merged result is the reason. Equal observations deduplicate.
 
 ### 8.2 Classification
 

@@ -452,10 +452,10 @@ func TestFactsCrossConfigCaseMismatchedImport(t *testing.T) {
 	workspace := t.TempDir()
 	files := map[string]string{
 		"a/tsconfig.json": `{"compilerOptions":{"module":"preserve","moduleResolution":"bundler","noEmit":true},"files":["main.ts"]}`,
-		"a/main.ts":       `import { foo } from "./FOO"; export function main() { return foo(); }`,
-		"a/foo.ts":        `export function foo() { return 1; } export const arrow = () => foo();`,
+		"a/main.ts":       `import { foo, type Box } from "./FOO"; export function main(box: Box) { return foo() + box.value; }`,
+		"a/foo.ts":        `export interface Box { value: number; } export function foo() { return 1; } export const arrow = () => foo();`,
 		"b/tsconfig.json": `{"compilerOptions":{"module":"preserve","moduleResolution":"bundler","noEmit":true},"files":["caller.ts"]}`,
-		"b/caller.ts":     `import { foo, arrow } from "../a/foo"; function take(fn: () => number) { return fn(); } export function caller() { setTimeout(foo, 0); return take(foo) + arrow(); } export { foo, arrow };`,
+		"b/caller.ts":     `import { foo, arrow, type Box } from "../a/foo"; function take(fn: () => number) { return fn(); } export function caller(box: Box) { setTimeout(foo, 0); return take(foo) + arrow() + box.value; } export { foo, arrow };`,
 	}
 	for rel, content := range files {
 		full := filepath.Join(workspace, filepath.FromSlash(rel))
@@ -481,6 +481,8 @@ func TestFactsCrossConfigCaseMismatchedImport(t *testing.T) {
 			}
 			lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
 			var hasModulePath, hasOwner, hasFoo, hasArrow, hasSite bool
+			var hasImportEdge, hasTypeRefTarget, hasDeclOrigin, hasTypeProp bool
+			var boxTypeID string
 			for _, line := range lines {
 				if line == `ts.module_path("ts:module:a/foo.ts","a/foo.ts").` {
 					hasModulePath = true
@@ -507,10 +509,57 @@ func TestFactsCrossConfigCaseMismatchedImport(t *testing.T) {
 						hasSite = true
 					}
 				}
+				if strings.HasPrefix(line, "ts.import_edge(") {
+					if strings.Contains(line, `"a/FOO.ts"`) {
+						t.Fatalf("import edge used non-planned casing: %s", line)
+					}
+					if strings.HasSuffix(line, `,"a/main.ts","a/foo.ts","./FOO").`) {
+						hasImportEdge = true
+					}
+				}
+				if strings.HasPrefix(line, "ts.type_ref_target(") {
+					if strings.Contains(line, `"a/FOO.ts"`) {
+						t.Fatalf("type ref target used non-planned casing: %s", line)
+					}
+					if strings.HasSuffix(line, `,"a/foo.ts").`) {
+						hasTypeRefTarget = true
+					}
+				}
+				if strings.HasPrefix(line, "ts.declaration_origin(") {
+					if strings.Contains(line, `"a/FOO.ts"`) {
+						t.Fatalf("declaration origin used non-planned casing: %s", line)
+					}
+					if strings.HasSuffix(line, `,/source_file,"a/foo.ts").`) {
+						hasDeclOrigin = true
+					}
+				}
+				if strings.HasPrefix(line, "ts.type_named(") {
+					if strings.Contains(line, `"a/FOO.ts"`) {
+						t.Fatalf("named type used non-planned casing: %s", line)
+					}
+					if rest, ok := strings.CutPrefix(line, `ts.type_named("`); ok && strings.HasSuffix(rest, `","a/foo.ts","Box").`) {
+						boxTypeID = strings.TrimSuffix(rest, `","a/foo.ts","Box").`)
+					}
+				}
+				if strings.HasPrefix(line, "ts.declaration_metadata_incomplete(") && strings.Contains(line, ",/conflict)") {
+					t.Fatalf("unexpected declaration metadata conflict: %s", line)
+				}
+				if strings.HasPrefix(line, "ts.type_incomplete(") && strings.Contains(line, ",/conflict)") {
+					t.Fatalf("unexpected type conflict: %s", line)
+				}
 			}
-			if !hasModulePath || !hasOwner || !hasFoo || !hasArrow || !hasSite {
-				t.Fatalf("missing expected facts (modulePath=%v owner=%v foo=%v arrow=%v site=%v):\n%s",
-					hasModulePath, hasOwner, hasFoo, hasArrow, hasSite, stdout.String())
+			if boxTypeID != "" {
+				propPrefix := `ts.type_prop("` + boxTypeID + `","value",`
+				for _, line := range lines {
+					if strings.HasPrefix(line, propPrefix) {
+						hasTypeProp = true
+						break
+					}
+				}
+			}
+			if !hasModulePath || !hasOwner || !hasFoo || !hasArrow || !hasSite || !hasImportEdge || !hasTypeRefTarget || !hasDeclOrigin || boxTypeID == "" || !hasTypeProp {
+				t.Fatalf("missing expected facts (modulePath=%v owner=%v foo=%v arrow=%v site=%v importEdge=%v typeRefTarget=%v declOrigin=%v boxTypeID=%q typeProp=%v):\n%s",
+					hasModulePath, hasOwner, hasFoo, hasArrow, hasSite, hasImportEdge, hasTypeRefTarget, hasDeclOrigin, boxTypeID, hasTypeProp, stdout.String())
 			}
 		})
 	}
