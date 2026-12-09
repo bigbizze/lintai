@@ -403,7 +403,7 @@ func TestObservationOriginValidation(t *testing.T) {
 	}
 	typ := typeChecker.GetReturnTypeOfSignature(signature)
 	ex := &extractor{
-		workspaceRoot: root, program: a.prepared.program, checker: typeChecker, plan: plan, owner: a,
+		workspaceRoot: root, host: host, program: a.prepared.program, checker: typeChecker, plan: plan, owner: a,
 		operations: semanticOperations{typeStructure: true},
 		typeFacts:  make(map[string]*TypeFact), typeIDs: make(map[*checker.Type]string),
 		typeKeys: make(map[typeKeyAt]typeKeyResult), typeFactSeen: make(map[*checker.Type]struct{}),

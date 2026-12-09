@@ -106,12 +106,12 @@ Extract a shared helper in `internal/tsgo/lintaiapi/snapshot.go`:
 // packageNameFromNodeModulesPath extracts the npm package name from the last
 // "/node_modules/" segment of fileName, normalizing @types/scope__name -> @scope/name
 // and @types/name -> name unless keepTypesPrefix is true.
-func packageNameFromNodeModulesPath(fileName string, keepTypesPrefix bool) (string, bool)
+func packageNameFromNodeModulesPath(fileName string, keepTypesPrefix bool, cs tspath.CaseSensitivity) (string, bool)
 ```
 
 Use it in both `externalModule` (with `keepTypesPrefix = false`, through the shared per-file classification) and `collectImport`. Determine the workspace target by resolving symlinks and testing against the physical workspace root independently of package classification, so `preserveSymlinks` does not change `import_internal` or `ToPath` and an import can be both internal and a package:
 
-1. **Path first (aligned with `externalModule` / `external_call`):** Try `ResolvedFileName`, then `OriginalPath`, each trimmed to the path below the workspace root when inside the workspace, using `packageNameFromNodeModulesPath` and retaining `@types/` for direct `@types/` specifiers. Trimming prevents an ancestor `node_modules` directory from counting as a package. `OriginalPath` retains the node_modules link name when resolution follows a symlink.
+1. **Path first (aligned with `externalModule` / `external_call`):** Try `ResolvedFileName`, then `OriginalPath`, each trimmed to the path below the workspace root when inside the workspace, using `packageNameFromNodeModulesPath` (case-aware via `CaseSensitivity`) and retaining `@types/` for direct `@types/` specifiers. Trimming prevents an ancestor `node_modules` directory from counting as a package. `OriginalPath` retains the node_modules link name when resolution follows a symlink. If neither path names a package but the resolved physical file is classified as a `node_modules` package (for example, a workspace symlink pointing into `node_modules`), fall back to the physical `node_modules` package name (retaining `@types/` for direct `@types/` specifiers).
    - Fixes `paths` aliases like `"#pkg": ["./node_modules/realpkg/dist/index.d.ts"]` → `"realpkg"` (not `"#pkg"`).
    - Aligns npm aliases (`"my-alias": "npm:real-pkg"`) with `ts.external_call` when the declaration is under `node_modules`, because both use the last `/node_modules/` directory name.
    - Maps `node_modules/@types/foo` → `"foo"` and `node_modules/@types/scope__pkg` → `"@scope/pkg"`, while keeping `"@types/foo"` when the specifier itself starts with `"@types/"`.

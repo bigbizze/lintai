@@ -1236,3 +1236,112 @@ func TestJSONQuoteMatchesEncoder(t *testing.T) {
 		}
 	}
 }
+
+func TestOutsideWorkspacePathsStayRelative(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeWorkspace(t, base, map[string]string{
+		"shared/thing.ts":     "export interface OutsideType { a: number }\nexport function outsideFn(): OutsideType { return { a: 1 }; }\n",
+		"shared/ambient.d.ts": "declare module \"outside-ambient\" { export const x: number; }\n",
+	})
+	root := filepath.Join(base, "app")
+	writeWorkspace(t, root, map[string]string{
+		"tsconfig.json": `{"compilerOptions":{"strict":true,"module":"preserve","moduleResolution":"bundler"},"include":["src","../shared/ambient.d.ts"]}`,
+		"src/main.ts":   "import { outsideFn, type OutsideType } from \"../../shared/thing\";\nimport { x } from \"outside-ambient\";\nexport function use(t: OutsideType): number { return outsideFn().a + x + t.a; }\n",
+	})
+	snap, err := BuildSnapshot(context.Background(), BuildSnapshotRequest{
+		WorkspaceRoot: root,
+		Files:         []string{filepath.Join(root, "src/main.ts")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(snap.ExternalCalls, func(call ExternalCall) bool {
+		return call.OriginKind == OriginKindDeclarationFile && call.Module == "../shared/thing.ts" && call.Name == "outsideFn"
+	}) {
+		t.Errorf("external call did not keep relative path: %+v", snap.ExternalCalls)
+	}
+	if typ := newTypeIndex(t, snap).param("use", 0); typ.OriginKind != OriginKindDeclarationFile || typ.Origin != "../shared/thing.ts" {
+		t.Errorf("outside type did not keep relative path: %+v", typ)
+	}
+	if !slices.ContainsFunc(snap.ImportEdges, func(edge ImportEdge) bool {
+		return edge.AmbientModule == "outside-ambient" && slices.Equal(edge.AmbientOrigins, []AmbientImportOrigin{{OriginKindDeclarationFile, "../shared/ambient.d.ts"}})
+	}) {
+		t.Errorf("ambient import origin did not keep relative path: %+v", snap.ImportEdges)
+	}
+	if !slices.ContainsFunc(snap.Declarations, func(decl DeclarationFact) bool {
+		return decl.Name == "outsideFn" && decl.OriginKind == OriginKindDeclarationFile && decl.Origin == "../shared/thing.ts"
+	}) {
+		t.Errorf("declaration origin did not keep relative path: %+v", snap.Declarations)
+	}
+}
+
+func TestCaseInsensitiveOwnershipMatching(t *testing.T) {
+	if rest, ok := trimRoot("/work/MixedApp", "/work/mixedapp/packages/shared/src/index.ts", tspath.CaseInsensitive); !ok || rest != "/packages/shared/src/index.ts" {
+		t.Errorf("case-insensitive trimRoot = (%q, %t), want (/packages/shared/src/index.ts, true)", rest, ok)
+	}
+	if _, ok := trimRoot("/work/MixedApp", "/work/mixedapp/packages/shared/src/index.ts", tspath.CaseSensitive); ok {
+		t.Errorf("case-sensitive trimRoot unexpectedly matched differing case")
+	}
+	if !hasNodeModulesSegment("/Node_Modules/dep/index.ts", tspath.CaseInsensitive) {
+		t.Errorf("case-insensitive hasNodeModulesSegment missed /Node_Modules/")
+	}
+	if hasNodeModulesSegment("/Node_Modules/dep/index.ts", tspath.CaseSensitive) {
+		t.Errorf("case-sensitive hasNodeModulesSegment matched /Node_Modules/")
+	}
+	if pkg, ok := packageNameFromNodeModulesPath("/Node_Modules/dep/index.ts", false, tspath.CaseInsensitive); !ok || pkg != "dep" {
+		t.Errorf("case-insensitive packageNameFromNodeModulesPath = (%q, %t), want (dep, true)", pkg, ok)
+	}
+
+	if !osvfs.FS().CaseSensitivity().IsCaseInsensitive() {
+		return
+	}
+
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(base, "MixedApp")
+	paths := writeWorkspace(t, root, map[string]string{
+		"tsconfig.json":                `{"compilerOptions":{"strict":true,"module":"preserve","moduleResolution":"bundler","preserveSymlinks":true},"include":["src","packages/shared/src"]}`,
+		"packages/shared/package.json": `{"name":"@ws/shared","types":"src/index.ts"}`,
+		"packages/shared/src/index.ts": "export interface Shared { value: string }\n",
+		"Node_Modules/dep/index.ts":    "export interface DepType { x: number }\n",
+		"src/main.ts":                  "import type { Shared } from \"@ws/shared\";\nimport type { DepType } from \"../Node_Modules/dep/index\";\nexport function f(s: Shared, d: DepType): void {}\n",
+	})
+	if err := os.MkdirAll(filepath.Join(root, "node_modules/@ws"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(base, "mixedapp", "packages", "shared"), filepath.Join(root, "node_modules/@ws/shared")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	var primary []string
+	for _, p := range paths {
+		if !strings.Contains(filepath.ToSlash(p), "/Node_Modules/") {
+			primary = append(primary, p)
+		}
+	}
+	snap, err := BuildSnapshot(context.Background(), BuildSnapshotRequest{WorkspaceRoot: root, Files: primary})
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := newTypeIndex(t, snap)
+	if shared := x.param("f", 0); shared.OriginKind != OriginKindSourceFile || shared.Origin != "packages/shared/src/index.ts" || len(shared.Props) != 1 || len(shared.Incomplete) != 0 {
+		t.Errorf("case-mismatched workspace symlink type: %+v", shared)
+	}
+	if !slices.ContainsFunc(snap.ImportEdges, func(edge ImportEdge) bool {
+		return edge.Specifier == "@ws/shared" && edge.Internal && edge.ToPath == "packages/shared/src/index.ts" && edge.Package == "@ws/shared"
+	}) {
+		t.Errorf("case-mismatched workspace symlink import: %+v", snap.ImportEdges)
+	}
+	if dep := x.param("f", 1); dep.OriginKind != OriginKindPackage || dep.Origin != "dep" || len(dep.Props) != 0 || !slices.Equal(dep.Incomplete, []string{IncompleteExternalMembers}) {
+		t.Errorf("capitalized Node_Modules type: %+v", dep)
+	}
+	if !slices.ContainsFunc(snap.ImportEdges, func(edge ImportEdge) bool {
+		return edge.Specifier == "../Node_Modules/dep/index" && !edge.Internal && edge.Package == "dep"
+	}) {
+		t.Errorf("capitalized Node_Modules import: %+v", snap.ImportEdges)
+	}
+}

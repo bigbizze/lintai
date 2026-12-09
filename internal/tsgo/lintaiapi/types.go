@@ -773,9 +773,17 @@ func (e *extractor) classOrInterfaceShape(shape *typeShape, t *checker.Type, tar
 	}
 	external := len(declarations) > 0
 	for _, declaration := range declarations {
-		owner := e.declarationOwner(declaration)
-		expand = expand && owner == ownerWorkspace
-		external = external && owner == ownerExternal
+		class := e.fileInfo(ast.GetSourceFileOfNode(declaration)).class
+		if class == fileWorkspaceSource {
+			for parent := declaration.Parent; parent != nil; parent = parent.Parent {
+				if ast.IsModuleDeclaration(parent) && (ast.IsStringLiteral(parent.Name()) || ast.IsGlobalScopeAugmentation(parent)) {
+					class = 0
+					break
+				}
+			}
+		}
+		expand = expand && class == fileWorkspaceSource
+		external = external && (class == filePackage || class == fileLib)
 	}
 	expand = expand && !e.hasUnresolvedBase(target, declarations)
 	if !expand {
@@ -840,47 +848,6 @@ func (e *extractor) propertyShape(property *ast.Symbol) shapeProp {
 
 func sortProps(props []shapeProp) {
 	slices.SortFunc(props, func(a, b shapeProp) int { return strings.Compare(a.name, b.name) })
-}
-
-// Owners of a declaration, for property expansion.
-const (
-	// ownerOther is any other file, such as a workspace declaration file, a
-	// workspace declaration in an ambient block, or a file whose path does
-	// not resolve.
-	ownerOther = iota
-	// ownerWorkspace is a workspace source file, outside ambient module and
-	// declare global blocks.
-	ownerWorkspace
-	// ownerExternal is a default library file or a file of an installed
-	// dependency.
-	ownerExternal
-)
-
-func (e *extractor) declarationOwner(decl *ast.Node) int {
-	owner := e.fileOwner(ast.GetSourceFileOfNode(decl))
-	if owner != ownerWorkspace {
-		return owner
-	}
-	for parent := decl.Parent; parent != nil; parent = parent.Parent {
-		if ast.IsModuleDeclaration(parent) && (ast.IsStringLiteral(parent.Name()) || ast.IsGlobalScopeAugmentation(parent)) {
-			return ownerOther
-		}
-	}
-	return ownerWorkspace
-}
-
-// fileOwner classifies a file by its resolved path, so a dependency link to
-// a workspace package's source is workspace source, and an installed
-// dependency inside the workspace is not.
-func (e *extractor) fileOwner(file *ast.SourceFile) int {
-	switch e.fileInfo(file).class {
-	case fileWorkspaceSource:
-		return ownerWorkspace
-	case filePackage, fileLib:
-		return ownerExternal
-	default:
-		return ownerOther
-	}
 }
 
 // setOther makes a shape /other. The key has the text of the type and the

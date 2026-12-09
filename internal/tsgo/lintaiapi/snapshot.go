@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bigbizze/lintai/internal/tsgo/internal/ast"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/bundled"
@@ -2102,6 +2103,7 @@ func (e *extractor) collectImport(node *ast.Node, moduleSpecifier *ast.Node, for
 	var ambientModule string
 	var ambientOrigins []AmbientImportOrigin
 	if resolved := e.resolveModuleSpecifier(file, moduleSpecifier); resolved.IsResolved() {
+		cs := e.host.FS().CaseSensitivity()
 		resolvedPath := normalizeSlash(resolved.ResolvedFileName.AsString())
 		var info fileInfo
 		if sf := e.program.GetSourceFile(resolved.ResolvedFileName); sf != nil {
@@ -2119,7 +2121,16 @@ func (e *extractor) collectImport(node *ast.Node, moduleSpecifier *ast.Node, for
 			e.trimWorkspaceRoot(resolved.OriginalPath.AsString()),
 			specifier,
 			internal,
+			cs,
 		)
+		if packageName == "" && info.class == filePackage {
+			packageName = info.packageName
+			if strings.HasPrefix(specifier, "@types/") {
+				if pkg, ok := packageNameFromNodeModulesPath(e.trimWorkspaceRoot(e.realPath(resolvedPath)), true, cs); ok {
+					packageName = pkg
+				}
+			}
+		}
 	} else {
 		// The checker derives import attributes from the actual specifier. Its
 		// location lookup does not recognize every require() expression.
@@ -2175,13 +2186,7 @@ func (e *extractor) ambientImport(symbol *ast.Symbol) (string, []AmbientImportOr
 		if decl == nil {
 			continue
 		}
-		kind, origin := e.externalModule(decl)
-		if kind == "" && origin == "" {
-			if file := ast.GetSourceFileOfNode(decl); file != nil {
-				kind = OriginKindSourceFile
-				origin = e.fileInfo(file).physical
-			}
-		}
+		kind, origin := e.declarationOrigin(decl)
 		if kind != "" && origin != "" && kind != OriginKindAmbientModule {
 			origins = append(origins, AmbientImportOrigin{OriginKind: kind, Origin: origin})
 		}
@@ -2245,27 +2250,55 @@ func normalizeTypesPackageName(packageName string, keepTypesPrefix bool) string 
 	return typed
 }
 
-// packageNameFromNodeModulesPath extracts the npm package name from the last
-// "/node_modules/" segment of fileName, normalizing @types/scope__name -> @scope/name
-// and @types/name -> name unless keepTypesPrefix is true.
-func packageNameFromNodeModulesPath(fileName string, keepTypesPrefix bool) (string, bool) {
-	index := strings.LastIndex(fileName, "/node_modules/")
+func hasNodeModulesSegment(path string, cs tspath.CaseSensitivity) bool {
+	key := cs.PathKey(tspath.RootedPath(path)).AsString()
+	return strings.Contains(key+"/", "/node_modules/")
+}
+
+func afterLastNodeModules(fileName string, cs tspath.CaseSensitivity) (string, bool) {
+	const marker = "/node_modules/"
+	if cs.IsCaseSensitive() {
+		index := strings.LastIndex(fileName, marker)
+		if index < 0 {
+			return "", false
+		}
+		return fileName[index+len(marker):], true
+	}
+	key := cs.PathKey(tspath.RootedPath(fileName)).AsString()
+	index := strings.LastIndex(key, marker)
 	if index < 0 {
 		return "", false
 	}
-	packageName := packageNameFromSpecifier(fileName[index+len("/node_modules/"):])
+	runes := utf8.RuneCountInString(key[:index+len(marker)])
+	offset := 0
+	for range runes {
+		_, size := utf8.DecodeRuneInString(fileName[offset:])
+		offset += size
+	}
+	return fileName[offset:], true
+}
+
+// packageNameFromNodeModulesPath extracts the npm package name from the last
+// "/node_modules/" segment of fileName, normalizing @types/scope__name -> @scope/name
+// and @types/name -> name unless keepTypesPrefix is true.
+func packageNameFromNodeModulesPath(fileName string, keepTypesPrefix bool, cs tspath.CaseSensitivity) (string, bool) {
+	after, ok := afterLastNodeModules(fileName, cs)
+	if !ok {
+		return "", false
+	}
+	packageName := packageNameFromSpecifier(after)
 	if packageName == "" || strings.HasSuffix(packageName, "/") || strings.HasPrefix(packageName, "@") && !strings.Contains(packageName, "/") {
 		return "", false
 	}
 	return normalizeTypesPackageName(packageName, keepTypesPrefix), true
 }
 
-func packageNameForResolvedImport(resolved *module.ResolvedModule, resolvedPath, originalPath, specifier string, internal bool) string {
+func packageNameForResolvedImport(resolved *module.ResolvedModule, resolvedPath, originalPath, specifier string, internal bool, cs tspath.CaseSensitivity) string {
 	keepTypesPrefix := strings.HasPrefix(specifier, "@types/")
-	if pkg, ok := packageNameFromNodeModulesPath(resolvedPath, keepTypesPrefix); ok {
+	if pkg, ok := packageNameFromNodeModulesPath(resolvedPath, keepTypesPrefix, cs); ok {
 		return pkg
 	}
-	if pkg, ok := packageNameFromNodeModulesPath(originalPath, keepTypesPrefix); ok {
+	if pkg, ok := packageNameFromNodeModulesPath(originalPath, keepTypesPrefix, cs); ok {
 		return pkg
 	}
 	if (internal || resolved.IsExternalLibraryImport) && resolved.PackageId.Name != "" {
@@ -3284,15 +3317,11 @@ func (e *extractor) nodeTargetPath(node *ast.Node) string {
 	if node == nil {
 		return ""
 	}
-	file := ast.GetSourceFileOfNode(node)
-	if file == nil {
-		return ""
+	info := e.fileInfo(ast.GetSourceFileOfNode(node))
+	if info.class == fileWorkspaceSource || info.class == fileWorkspaceDeclaration {
+		return info.physical
 	}
-	fileName := normalizeSlash(file.FileName().AsString())
-	if !isWithinRoot(e.workspaceRoot, fileName) {
-		return ""
-	}
-	return e.relativePath(fileName)
+	return ""
 }
 
 func (e *extractor) moduleRange(file *ast.SourceFile) SourceLocation {
@@ -3344,7 +3373,7 @@ const (
 
 type fileInfo struct {
 	class       fileClass
-	physical    string // workspace-relative real path; absolute when outside the root
+	physical    string // workspace-relative real path (../... when outside the root, or normalized absolute when no relative path exists)
 	packageName string // for filePackage: from the raw path, root-relative when inside the root
 }
 
@@ -3387,8 +3416,7 @@ func (e *extractor) fileInfo(file *ast.SourceFile) fileInfo {
 	}
 	entry := e.sourceFilePath(file)
 	if entry.info.class == 0 {
-		isDefaultLib := e.program != nil && e.program.IsSourceFileDefaultLibrary(file.PathKey())
-		entry.info = e.classifyPath(file.FileName().AsString(), file.IsDeclarationFile, isDefaultLib)
+		entry.info = e.classifyPath(file.FileName().AsString(), file.IsDeclarationFile, e.program.IsSourceFileDefaultLibrary(file.PathKey()))
 	}
 	return entry.info
 }
@@ -3398,21 +3426,21 @@ func (e *extractor) classifyPath(rawPath string, isDeclaration bool, isDefaultLi
 	if isDefaultLib {
 		return fileInfo{class: fileLib, physical: e.relativePath(rawPath)}
 	}
+	cs := e.host.FS().CaseSensitivity()
 	realRoot := e.realRoot()
-	realPath := e.realPath(tspath.RootedPathFromAbsolute(rawPath))
-	inside := realRoot != "" && isWithinRoot(realRoot, realPath)
-	realRest := realPath
-	physical := realPath
-	if inside {
-		realRest = strings.TrimPrefix(realPath, strings.TrimSuffix(realRoot, "/"))
-		if rel, err := filepath.Rel(filepath.FromSlash(realRoot), filepath.FromSlash(realPath)); err == nil {
-			physical = filepath.ToSlash(rel)
-		}
+	realPath := e.realPath(rawPath)
+	realRest, inside := trimRoot(realRoot, realPath, cs)
+	if !inside {
+		realRest = realPath
 	}
-	if strings.Contains(realRest+"/", "/node_modules/") {
-		pkg, ok := packageNameFromNodeModulesPath(e.trimWorkspaceRoot(rawPath), false)
+	physical := tspath.GetRelativePathFromDirectory(realRoot, realPath, cs)
+	if physical == "" {
+		physical = "."
+	}
+	if hasNodeModulesSegment(realRest, cs) {
+		pkg, ok := packageNameFromNodeModulesPath(e.trimWorkspaceRoot(rawPath), false, cs)
 		if !ok {
-			pkg, _ = packageNameFromNodeModulesPath(realRest, false)
+			pkg, _ = packageNameFromNodeModulesPath(realRest, false, cs)
 		}
 		return fileInfo{class: filePackage, physical: physical, packageName: pkg}
 	}
@@ -3426,31 +3454,42 @@ func (e *extractor) classifyPath(rawPath string, isDeclaration bool, isDefaultLi
 }
 
 func (e *extractor) realRoot() string {
-	if e.realWorkspaceRoot == "" && e.workspaceRoot != "" {
-		e.realWorkspaceRoot = e.realPath(tspath.RootedPathFromAbsolute(e.workspaceRoot))
+	if e.realWorkspaceRoot == "" {
+		e.realWorkspaceRoot = e.realPath(e.workspaceRoot)
 	}
 	return e.realWorkspaceRoot
 }
 
-func (e *extractor) realPath(path tspath.RootedPath) string {
-	if e.host == nil {
-		return normalizeSlash(path.AsString())
-	}
-	return normalizeSlash(e.host.FS().Realpath(path).AsString())
+func (e *extractor) realPath(path string) string {
+	return normalizeSlash(e.host.FS().Realpath(tspath.RootedPathFromAbsolute(path)).AsString())
 }
 
 func (e *extractor) trimWorkspaceRoot(path string) string {
-	if path == "" {
-		return ""
+	cs := e.host.FS().CaseSensitivity()
+	if rest, ok := trimRoot(e.workspaceRoot, path, cs); ok {
+		return rest
 	}
+	if rest, ok := trimRoot(e.realRoot(), path, cs); ok {
+		return rest
+	}
+	return normalizeSlash(path)
+}
+
+func trimRoot(root, path string, cs tspath.CaseSensitivity) (string, bool) {
+	if root == "" || path == "" {
+		return "", false
+	}
+	root = strings.TrimSuffix(normalizeSlash(root), "/")
 	path = normalizeSlash(path)
-	if e.workspaceRoot != "" && isWithinRoot(e.workspaceRoot, path) {
-		return strings.TrimPrefix(path, strings.TrimSuffix(e.workspaceRoot, "/"))
+	rootKey := normalizeSlash(cs.PathKey(tspath.RootedPath(root)).AsString())
+	pathKey := normalizeSlash(cs.PathKey(tspath.RootedPath(path)).AsString())
+	if !isWithinRoot(rootKey, pathKey) {
+		return "", false
 	}
-	if realRoot := e.realRoot(); realRoot != "" && isWithinRoot(realRoot, path) {
-		return strings.TrimPrefix(path, strings.TrimSuffix(realRoot, "/"))
+	if rest, ok := cs.TrimPrefix(path, root); ok {
+		return rest, true
 	}
-	return path
+	return strings.TrimPrefix(pathKey, rootKey), true
 }
 
 func (e *extractor) relativePath(fileName string) string {
