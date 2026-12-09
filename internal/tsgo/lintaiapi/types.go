@@ -605,7 +605,18 @@ func literalKey(kind string, value string) string {
 	return jsonList(jsonQuote("lit"), jsonQuote(kind), jsonQuote(value))
 }
 
+// jsonQuote returns the JSON string encoding of value without HTML escaping.
+// Printable ASCII without quotes or backslashes encodes as itself.
 func jsonQuote(value string) string {
+	for i := 0; i < len(value); i++ {
+		if c := value[i]; c < 0x20 || c > 0x7e || c == '"' || c == '\\' {
+			return jsonEncodeString(value)
+		}
+	}
+	return `"` + value + `"`
+}
+
+func jsonEncodeString(value string) string {
 	var buffer bytes.Buffer
 	encoder := json.NewEncoder(&buffer)
 	encoder.SetEscapeHTML(false)

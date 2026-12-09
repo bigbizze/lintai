@@ -495,6 +495,7 @@ type extractor struct {
 	trackingKeyBuilds           int
 	trackingConflict            string
 	sourceFileDigests           map[*ast.SourceFile]string
+	sourceFilePaths             map[*ast.SourceFile]sourceFilePath
 	callDeclarationObservations []callDeclarationObservation
 	workspaceRoot               string
 	realWorkspaceRoot           string
@@ -659,7 +660,10 @@ func (e *extractor) validateOrigin(origin observationOrigin, family string, dire
 	valid := origin.context != nil && expected == origin.context && e.owner == origin.context && origin.context.prepared.program == e.program
 	if valid && direct != nil {
 		file := ast.GetSourceFileOfNode(direct)
-		valid = file != nil && e.program.PathKeyForFileName(file.FileName()) == e.program.PathKeyForFileName(tspath.RootedFilePathFromAbsolute(origin.rootFile))
+		if valid = file != nil; valid {
+			name, root := file.FileName(), tspath.RootedFilePathFromAbsolute(origin.rootFile)
+			valid = name == root || e.program.PathKeyForFileName(name) == e.program.PathKeyForFileName(root)
+		}
 	}
 	if !valid && e.originError == nil {
 		e.originError = fmt.Errorf("invalid %s origin: root %s, actual context %p, expected context %p", family, origin.rootFile, origin.context, expected)
@@ -3292,7 +3296,7 @@ func (e *extractor) nodeLocation(file *ast.SourceFile, node *ast.Node) SourceLoc
 }
 
 func (e *extractor) location(file *ast.SourceFile, start int, end int) SourceLocation {
-	relative := e.relativePath(file.FileName().AsString())
+	relative := e.sourceFilePath(file).relative
 	e.sourceDigest(file)
 	if start < 0 || end < 0 {
 		return SourceLocation{
@@ -3316,6 +3320,26 @@ func (e *extractor) location(file *ast.SourceFile, start int, end int) SourceLoc
 		EndLine:     endLine + 1,
 		EndColumn:   utf16Column(file.Text(), lineStarts, endLine, endOffset),
 	}
+}
+
+// sourceFilePath holds the path forms of a source file that every location
+// and site ID in the file uses.
+type sourceFilePath struct {
+	relative       string
+	quotedIdentity string
+}
+
+func (e *extractor) sourceFilePath(file *ast.SourceFile) sourceFilePath {
+	path, ok := e.sourceFilePaths[file]
+	if !ok {
+		name := file.FileName().AsString()
+		path = sourceFilePath{relative: e.relativePath(name), quotedIdentity: jsonQuote(e.canonicalFileIdentity(name))}
+		if e.sourceFilePaths == nil {
+			e.sourceFilePaths = make(map[*ast.SourceFile]sourceFilePath)
+		}
+		e.sourceFilePaths[file] = path
+	}
+	return path
 }
 
 func (e *extractor) relativePath(fileName string) string {
