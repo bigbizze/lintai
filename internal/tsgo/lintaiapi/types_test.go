@@ -64,6 +64,29 @@ func (x typeIndex) param(name string, index int) TypeFact {
 	return x.get(x.fn(name).Signature.ParameterTypes[index])
 }
 
+func (x typeIndex) reaches(root string, match func(TypeFact) bool) bool {
+	seen := map[string]bool{}
+	var visit func(id string) bool
+	visit = func(id string) bool {
+		if id == "" || seen[id] {
+			return false
+		}
+		seen[id] = true
+		item := x.get(id)
+		if match(item) {
+			return true
+		}
+		return slices.ContainsFunc(item.children(), visit)
+	}
+	return visit(root)
+}
+
+func (x typeIndex) reachesUnresolved(root string) bool {
+	return x.reaches(root, func(item TypeFact) bool {
+		return slices.Contains(item.Incomplete, IncompleteUnresolved)
+	})
+}
+
 func hasStructure(item TypeFact) bool {
 	return len(item.Args) > 0 || len(item.Members) > 0 || len(item.Props) > 0 || len(item.SigParams) > 0 || item.SigReturns != "" || item.Literal != nil
 }
@@ -786,28 +809,16 @@ export function outer<T>(value: T) { class Inner { plain = 1; } return new Inner
 export function request(x: Request): void {}
 export interface ExtendsMissing extends MissingBase { ok: string }
 export class ExtendsMissingClass extends MissingBase { ok = ""; }
-export function unresolved(x: ExtendsMissing, y: ExtendsMissingClass): void {}
+export interface Leaf extends ExtendsMissing { l: string }
+export interface MidGen<T> extends MissingBase { m: T }
+export interface LeafGen extends MidGen<string> { l: string }
+export interface Other { o: string }
+export type BothMissing = ExtendsMissing & Other;
+export interface LeafInter extends BothMissing { l: string }
+export function unresolved(x: ExtendsMissing, y: ExtendsMissingClass, a: Leaf, b: LeafGen, c: LeafInter): void {}
 `,
 	}
 	x := newTypeIndex(t, buildTestSnapshot(t, files))
-	reaches := func(from, target string) bool {
-		seen := map[string]bool{}
-		var visit func(id string) bool
-		visit = func(id string) bool {
-			if seen[id] {
-				return false
-			}
-			seen[id] = true
-			item := x.get(id)
-			for _, child := range item.children() {
-				if child == target || visit(child) {
-					return true
-				}
-			}
-			return false
-		}
-		return visit(from)
-	}
 	props := func(item TypeFact) map[string]TypeProp {
 		result := map[string]TypeProp{}
 		for _, prop := range item.Props {
@@ -832,7 +843,7 @@ export function unresolved(x: ExtendsMissing, y: ExtendsMissingClass): void {}
 	// 1, 6. Every form reaches Approved; an interface with only data
 	// properties has property rows and no reason.
 	for _, name := range []string{"a", "b", "c", "d", "e"} {
-		if id := x.fn(name).Signature.ParameterTypes[0]; id != approved.ID && !reaches(id, approved.ID) {
+		if id := x.fn(name).Signature.ParameterTypes[0]; !x.reaches(id, func(item TypeFact) bool { return item.ID == approved.ID }) {
 			t.Errorf("%s does not reach Approved", name)
 		}
 	}
@@ -930,9 +941,13 @@ export function unresolved(x: ExtendsMissing, y: ExtendsMissingClass): void {}
 	// external declarations of a derived package interface.
 	expect("Request", x.param("request", 0), nil, IncompleteExternalMembers)
 
-	// A base that does not resolve prevents expansion.
-	expect("ExtendsMissing", x.param("unresolved", 0), nil, IncompleteMembersOmitted)
-	expect("ExtendsMissingClass", x.param("unresolved", 1), nil, IncompleteMembersOmitted)
+	// An unresolved base still lists resolved properties with /members_omitted,
+	// including through inherited, generic and intersection chains.
+	expect("ExtendsMissing", x.param("unresolved", 0), []string{"ok"}, IncompleteMembersOmitted)
+	expect("ExtendsMissingClass", x.param("unresolved", 1), []string{"ok"}, IncompleteMembersOmitted)
+	expect("Leaf", x.param("unresolved", 2), []string{"l", "ok"}, IncompleteMembersOmitted)
+	expect("LeafGen", x.param("unresolved", 3), []string{"l", "m"}, IncompleteMembersOmitted)
+	expect("LeafInter", x.param("unresolved", 4), []string{"l", "o", "ok"}, IncompleteMembersOmitted)
 }
 
 // 14. Ambient module declarations are classified by their containing file,
@@ -1196,6 +1211,183 @@ func TestJSONQuoteMatchesEncoder(t *testing.T) {
 	for _, value := range []string{"", "site-v1", "packages/zod/src/index.ts", "a<b>&c", "tab\there", "quote\"", "back\\slash", "del\x7f", "caf\u00e9", "line\u2028sep", "bad\xffutf8"} {
 		if got, want := jsonQuote(value), jsonEncodeString(value); got != want {
 			t.Errorf("jsonQuote(%q) = %s, want %s", value, got, want)
+		}
+	}
+}
+
+func TestRecursiveGenericFunctorTerminates(t *testing.T) {
+	snap := buildTestSnapshot(t, map[string]string{
+		"src/functor.ts": `export type Functor<A> = {
+	"fantasy-land/map"<B>(fn: (a: A) => B): Functor<B>;
+};
+export function use(f: Functor<string>): void {}
+`,
+	})
+	x := newTypeIndex(t, snap)
+	functor := x.param("use", 0)
+	if !functor.Named || functor.Name != "Functor" || len(functor.Args) != 1 || x.get(functor.Args[0]).Kind != TypeKindString {
+		t.Fatalf("Functor<string> = %+v", functor)
+	}
+	if len(functor.Props) != 1 || functor.Props[0].Name != "fantasy-land/map" {
+		t.Fatalf("Functor<string> props = %+v", functor.Props)
+	}
+	mapFn := x.get(functor.Props[0].Type)
+	functorB := x.get(mapFn.SigReturns)
+	if !functorB.Named || functorB.Name != "Functor" || len(functorB.Args) != 1 || x.get(functorB.Args[0]).Kind != TypeKindTypeParam {
+		t.Fatalf("Functor<B> = %+v", functorB)
+	}
+	if len(functorB.Props) != 1 || functorB.Props[0].Name != "fantasy-land/map" {
+		t.Fatalf("Functor<B> props = %+v", functorB.Props)
+	}
+	if got := x.get(functorB.Props[0].Type).SigReturns; got != functorB.ID {
+		t.Fatalf("nested Functor<B> ID = %s, want %s", got, functorB.ID)
+	}
+}
+
+func TestTypeFactsUnresolvedErrorTypes(t *testing.T) {
+	snap := buildTestSnapshot(t, map[string]string{
+		"src/unresolved.ts": `export interface Base<T> { v: T }
+export interface Sub extends Base<Missing> { s: string }
+export type Broken = { x: Missing };
+export function withMissing(x: Missing): Missing { return x; }
+export function withAny(x: any): any { return x; }
+export function use(a: Broken, b: Sub): void {}
+`,
+	})
+	x := newTypeIndex(t, snap)
+	missingParam := x.param("withMissing", 0)
+	missingReturn := x.returns("withMissing")
+	anyParam := x.param("withAny", 0)
+	if missingParam.Kind != TypeKindOther || !slices.Equal(missingParam.Incomplete, []string{IncompleteUnresolved}) || missingParam.Display != "unresolved" {
+		t.Fatalf("withMissing param = %+v", missingParam)
+	}
+	if missingReturn.ID != missingParam.ID || missingParam.ID == anyParam.ID || anyParam.Kind != TypeKindAny {
+		t.Fatalf("missing=%+v return=%+v any=%+v", missingParam, missingReturn, anyParam)
+	}
+	for index, label := range []string{"Broken", "Sub"} {
+		param := x.param("use", index)
+		if !x.reachesUnresolved(param.ID) {
+			t.Errorf("%s does not reach /unresolved: %+v", label, param)
+		}
+	}
+}
+
+func TestTypeFactsMappedUnresolvedBaseAndExtendsNull(t *testing.T) {
+	snap := buildTestSnapshot(t, map[string]string{
+		"src/bases.ts": `export interface BadBase extends MissingBase { bad: string }
+export interface SubOmit extends Omit<BadBase, "bad"> { x: string }
+export interface SubReadonly extends Readonly<BadBase> { x: string }
+export interface SubPartial extends Partial<BadBase> { x: string }
+export type OmitAlias = Omit<BadBase, "bad">;
+export interface SubOmitAlias extends OmitAlias { x: string }
+export type InlineMapped = { [K in keyof BadBase]: BadBase[K] };
+export interface SubInlineMapped extends InlineMapped { x: string }
+export interface GoodBase { ok: string }
+export interface SubGoodOmit extends Omit<GoodBase, "ok"> { x: string }
+export interface CycA extends Readonly<CycB> { a: string }
+export interface CycB extends CycA { b: string }
+export interface CycBadA extends Readonly<CycBadB>, BadBase { a: string }
+export interface CycBadB extends CycBadA { b: string }
+export class ExtNull extends null { ok = 1; }
+export class ExtNullParen extends (null) { ok = 1; }
+export class SubExtNull extends ExtNull { y = 2; }
+export function use(
+	a: SubOmit,
+	b: SubReadonly,
+	c: SubPartial,
+	d: SubOmitAlias,
+	e: SubInlineMapped,
+	f: SubGoodOmit,
+	g: CycA,
+	h: CycB,
+	i: CycBadA,
+	j: CycBadB,
+	k: ExtNull,
+	l: ExtNullParen,
+	m: SubExtNull
+): void {}
+`,
+	})
+	x := newTypeIndex(t, snap)
+	expect := func(label string, index int, props []string, incomplete ...string) {
+		t.Helper()
+		item := x.param("use", index)
+		var got []string
+		for _, prop := range item.Props {
+			got = append(got, prop.Name)
+		}
+		if !slices.Equal(got, props) || !slices.Equal(item.Incomplete, incomplete) {
+			t.Errorf("%s: props %v incomplete %v, want %v %v: %+v", label, got, item.Incomplete, props, incomplete, item)
+		}
+	}
+	expect("SubOmit", 0, []string{"x"}, IncompleteMembersOmitted)
+	expect("SubReadonly", 1, []string{"bad", "x"}, IncompleteMembersOmitted)
+	expect("SubPartial", 2, []string{"bad", "x"}, IncompleteMembersOmitted)
+	expect("SubOmitAlias", 3, []string{"x"}, IncompleteMembersOmitted)
+	expect("SubInlineMapped", 4, []string{"bad", "x"}, IncompleteMembersOmitted)
+	expect("SubGoodOmit", 5, []string{"x"})
+	expect("CycA", 6, []string{"a", "b"})
+	expect("CycB", 7, []string{"a", "b"})
+	for _, tc := range []struct {
+		label string
+		index int
+	}{{"CycBadA", 8}, {"CycBadB", 9}} {
+		if item := x.param("use", tc.index); !slices.Equal(item.Incomplete, []string{IncompleteMembersOmitted}) {
+			t.Errorf("%s: incomplete %v, want [%s]: %+v", tc.label, item.Incomplete, IncompleteMembersOmitted, item)
+		}
+	}
+	expect("ExtNull", 10, []string{"ok"})
+	expect("ExtNullParen", 11, []string{"ok"})
+	expect("SubExtNull", 12, []string{"ok", "y"})
+}
+func TestSameIDDistinctPointersOrderIndependent(t *testing.T) {
+	const header = `type Wrap<F> = { ctx: ThisParameterType<F> };
+type Outer<F> = { w: Wrap<F> };
+type Inspect<F> = { result: F extends (x: unknown) => x is string ? { left: number } : { right: boolean } };
+`
+	const first = `export function outerA(p: Outer<(this: { a: number }, x: string) => void>): void {}
+export function cbA(p: { cb: (alpha: string) => void }): void {}
+export function inspectA(p: Inspect<(x: unknown) => x is string>): void {}
+`
+	const second = `export function outerB(p: Outer<(this: { b: boolean }, x: string) => void>): void {}
+export function cbB(p: { cb: (beta: string) => void }): void {}
+export function inspectB(p: Inspect<(x: unknown) => boolean>): void {}
+`
+	forward := buildTestSnapshot(t, map[string]string{"src/same_id.ts": header + first + second})
+	reversed := buildTestSnapshot(t, map[string]string{"src/same_id.ts": header + second + first})
+
+	if !reflect.DeepEqual(forward.Types, reversed.Types) {
+		t.Fatalf("declaration order changed type facts:\nforward=%+v\nreversed=%+v", forward.Types, reversed.Types)
+	}
+
+	x := newTypeIndex(t, forward)
+
+	outer := x.param("outerA", 0)
+	if len(outer.Props) != 1 || outer.Props[0].Name != "w" {
+		t.Fatalf("Outer props = %+v", outer.Props)
+	}
+	wrap := x.get(outer.Props[0].Type)
+	if len(wrap.Props) != 0 || !slices.Equal(wrap.Incomplete, []string{IncompleteConflict}) {
+		t.Fatalf("nested Wrap = %+v, want /conflict with no props", wrap)
+	}
+
+	cbHolder := x.param("cbA", 0)
+	if len(cbHolder.Props) != 1 || cbHolder.Props[0].Name != "cb" {
+		t.Fatalf("cbHolder props = %+v", cbHolder.Props)
+	}
+	if got := x.get(cbHolder.Props[0].Type).Display; got != "(alpha: string) => void" {
+		t.Fatalf("merged child display = %q, want %q", got, "(alpha: string) => void")
+	}
+
+	inspect := x.param("inspectA", 0)
+	if len(inspect.Props) != 0 || !slices.Equal(inspect.Incomplete, []string{IncompleteConflict}) {
+		t.Fatalf("Inspect = %+v, want /conflict with no props", inspect)
+	}
+	for _, propName := range []string{"a", "b", "left", "right"} {
+		if !slices.ContainsFunc(forward.Types, func(item TypeFact) bool {
+			return len(item.Props) == 1 && item.Props[0].Name == propName
+		}) {
+			t.Fatalf("missing child object type with property %q", propName)
 		}
 	}
 }

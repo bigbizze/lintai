@@ -320,14 +320,14 @@ func (e *extractor) collectSemanticExports(file *ast.SourceFile, origin observat
 	if !ast.IsExternalOrCommonJSModule(file) || file.Symbol == nil {
 		if commonJSInventoryUnsupported(file) {
 			e.moduleExportObservations = append(e.moduleExportObservations, ModuleExportObservation{
-				File: e.relativePath(file.FileName().AsString()), Reasons: []string{AssociationUnsupported},
+				File: e.sourceFilePath(file).relative, Reasons: []string{AssociationUnsupported},
 			})
 		}
 		return
 	}
 	inventory := e.checkedBindings(file)
 	moduleIdentity := e.canonicalFileIdentity(file.FileName().AsString())
-	moduleFile := e.relativePath(file.FileName().AsString())
+	moduleFile := e.sourceFilePath(file).relative
 	// Register the same syntax site even when this file was not an import root
 	// in this compiler group.
 	registerSite := func(item syntaxExportContribution) {
@@ -748,6 +748,13 @@ func (e *extractor) addDeclaration(origin observationOrigin, node *ast.Node, sym
 	case SpaceType:
 		typeValue = e.checker.GetDeclaredTypeOfSymbol(symbol)
 	case SpaceValue:
+		// A namespace that declares no values has no value type; the
+		// checker gives its error type.
+		if symbol.Flags()&ast.SymbolFlagsValue == 0 {
+			fact.TypesComplete = false
+			fact.TypeIncomplete = append(fact.TypeIncomplete, DeclarationTypeUncertainty{space, AssociationUnsupported})
+			return id, true
+		}
 		typeValue = e.checker.GetTypeOfSymbol(symbol)
 	}
 	if typeValue == nil {

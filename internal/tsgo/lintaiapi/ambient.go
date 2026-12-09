@@ -114,7 +114,7 @@ func (e *extractor) beginAmbientFile(file *ast.SourceFile) {
 	}
 	state := &ambientFileState{
 		file:          file,
-		relative:      e.relativePath(normalizeSlash(file.FileName().AsString())),
+		relative:      e.sourceFilePath(file).relative,
 		importedNames: make(map[string]struct{}),
 	}
 	e.ambientFile = state

@@ -85,12 +85,8 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 			b.output.Add(b.relations["fn_async"], id)
 		}
 		if fn.UnsupportedReason != "" {
-			reason, err := name(fn.UnsupportedReason)
-			if err != nil {
-				return err
-			}
-			b.output.Add(b.relations["fn_attribution_unsupported"], id, reason)
-		} else if fn.Owner != "" {
+			b.output.Add(b.relations["fn_attribution_unsupported"], id, facts.Name(fn.UnsupportedReason))
+		} else {
 			b.output.Add(b.relations["fn_owner"], id, str(fn.Owner))
 		}
 		if fn.SignatureOmitted {
@@ -303,17 +299,6 @@ func emitSnapshot(ctx context.Context, output *facts.Builder, description facts.
 		}
 		if item.Source != "" {
 			b.output.Add(b.relations["type_assertion_source"], id, str(item.Source))
-		}
-		for _, uncertainty := range item.Incomplete {
-			part, err := name(uncertainty.Part)
-			if err != nil {
-				return err
-			}
-			reason, err := name(uncertainty.Reason)
-			if err != nil {
-				return err
-			}
-			b.output.Add(b.relations["type_assertion_incomplete"], id, part, reason)
 		}
 		if item.Operand != "" {
 			b.output.Add(b.relations["type_assertion_operand"], id, str(item.Operand))

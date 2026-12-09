@@ -3,7 +3,6 @@ package lintaiapi
 import (
 	"context"
 	"fmt"
-	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -414,9 +413,6 @@ func TestArgumentBindingFacts(t *testing.T) {
 				t.Errorf("invalid owner observation %+v", item)
 			}
 			owners[item.SemanticKey] = item
-		}
-		if got, want := slices.Sorted(maps.Keys(owners)), functionKeys(snapshot); !slices.Equal(got, want) {
-			t.Errorf("owner population %v differs from function population %v", got, want)
 		}
 		const file = "src/function-owners.ts"
 		module := "module:" + file

@@ -49,7 +49,7 @@ A third gap is in declaration facts. The `semantic-values` rule `semantic.writes
 * `backend/typescript/schema.mg`: base relations and reporting roles, in particular `site_owner`, `site_attribution_unsupported`, `signature_param` and `fn_value_escape`.
 * `backend/typescript/prelude.mg`: `site_in_fn`, `calls`, `references`.
 * `backend/typescript/facts.go`: `emitSnapshot`, the function loop (line 74), the site loop (line 115), the call and escape loops (lines 173-197).
-* `internal/tsgo/lintaiapi/snapshot.go`: `semanticOperations` (line 496), `indexFunctions` (line 1589), `walkFacts` (line 1618), `instanceInitializerOwner` (line 1710), `classConstructorOwner` (line 1723), `functionSyntax` (line 1784), `collectFunction` (line 1831), `callSourceFor` (line 2066), `collectCall` (line 2116), `recordRuntimeCall` (line 2126), `collectEscapingCallbacks` (line 2206), `createsFunctionValue` (line 2258), `matchFnRef` (line 2428), `functionTypes` (line 2843), `mergeSnapshot` (line 1423), `sortSnapshot` (line 1504), `mergeByEntityID` (line 1557), `expressionFunctionBinding` (line 3205), and the retained-function filter for `DeclarationFact.Function` (lines 854-857).
+* `internal/tsgo/lintaiapi/snapshot.go`: `semanticOperations` (line 496), `indexFunctions` (line 1589), `walkFacts` (line 1618), `instanceInitializerOwner` (line 1710), `classConstructorOwner` (line 1723), `functionSyntax` (line 1784), `collectFunction` (line 1831), `callSourceFor` (line 2066), `collectCall` (line 2116), `recordRuntimeCall` (line 2126), `collectEscapingCallbacks` (line 2206), `createsFunctionValue` (line 2258), `matchFnRef` (line 2428), `functionTypes` (line 2843), `mergeSnapshot` (line 1423), `sortSnapshot` (line 1504), `mergeByEntityID` (line 1557), and `expressionFunctionBinding` (line 3205).
 * `internal/tsgo/lintaiapi/semantic.go`: `collectSemanticExports` (line 310), `addDeclarationMetadata` (line 625), `addDeclaration` (line 702), `linkDeclarationFunction` (line 759), `declarationKind` (line 1236).
 * `packages/sdk/src/ts.ts`: `resolveExportedDecl` (line 117).
 * `internal/tsgo/lintaiapi/source_sites.go`: `sourceNodeID` (line 19), `registerSite` (line 35).
@@ -550,7 +550,7 @@ if e.operations.arguments && site != "" {
 
 In `walkFunctions`, when `needsParameterIndex()` is true (`parameterBindings || parameterUses || argumentBindings`), build the shared parameter index: push/pop each function body and its identifier parameter names, mark rebound parameters, check writes and initialized `var` bindings for names in scope, and mark dynamic functions (`with`, `arguments`, `eval`). After `walkFunctions` finishes, when `e.operations.parameterBindings` is on, emit `ParameterAssignment` rows from the index through `parameterOf`.
 
-In `walkFunctions`, track `currentFunction` through the shared `newFunctionState` and `childFunctionOwner` helpers, and in `collectFunction`, when `e.operations.functionOwners` is on, populate `record.Owner` or `record.UnsupportedReason` from `e.callSourceFor(node, currentFunction)`.
+In `walkFunctions`, track `currentFunction` through the shared `newFunctionState` and `childFunctionOwner` helpers, and in `collectFunction`, populate `record.Owner` or `record.UnsupportedReason` from `e.callSourceFor(node, currentFunction)`.
 
 In `addDeclaration` (`semantic.go:702`), after the `linkDeclarationFunction` block and before the `declarationTypes` check:
 
@@ -562,11 +562,11 @@ if e.operations.declarationInitializers {
 
 `classifyDeclarationInitializer` returns at once unless the node is a `VariableDeclaration` or `BindingElement` in a primary file. It applies section 8.2. It does not run inside `walkFacts`, so `needsWalkFacts` does not change for it.
 
-Each new collector calls `e.validateOrigin` first. The `walkFacts` collectors pass the node as `direct`, as `collectSuspension` does. `classifyDeclarationInitializer` passes `nil`, as `addDeclarationMetadata` and `addDeclarationType` do (`semantic.go:626`, `semantic.go:770`), because a re-export such as `export { insert } from "./store"` gives it a node in another file than `origin.rootFile`, and a direct check would set `e.originError`. Add `parameterBindings`, `parameterIndex`, `functionOwners` and `declarationInitializers` counters to `semanticOperationVisits`. Increment `parameterBindings` for each symbol lookup in `bindArgument`, `parameterIndex` for each primary file indexed during `walkFunctions`, `functionOwners` for each owner record, and `declarationInitializers` for each declaration that `classifyDeclarationInitializer` classifies.
+Each new collector calls `e.validateOrigin` first. The `walkFacts` collectors pass the node as `direct`, as `collectSuspension` does. `classifyDeclarationInitializer` passes `nil`, as `addDeclarationMetadata` and `addDeclarationType` do (`semantic.go:626`, `semantic.go:770`), because a re-export such as `export { insert } from "./store"` gives it a node in another file than `origin.rootFile`, and a direct check would set `e.originError`. Add `parameterBindings`, `parameterIndex` and `declarationInitializers` counters to `semanticOperationVisits`. Increment `parameterBindings` for each symbol lookup in `bindArgument`, `parameterIndex` for each primary file indexed during `walkFunctions`, and `declarationInitializers` for each declaration that `classifyDeclarationInitializer` classifies.
 
 ### 9.3 Emission (`backend/typescript/facts.go`)
 
-In the function loop, emit `fn_owner` or `fn_attribution_unsupported` for each `Function` with an owner or reason. After the `fn_value_escape` loop:
+In the function loop, emit `fn_attribution_unsupported` when `UnsupportedReason` is set, or `fn_owner` otherwise. After the `fn_value_escape` loop:
 
 ```go
 for _, item := range snapshot.CallArguments {
@@ -615,14 +615,13 @@ The site table supplies locations for argument sites. The function loop supplies
 
 ### 10.1 New operation flags
 
-Add four flags to `semanticOperations` and set them in `allSemanticOperations`:
+Add three flags to `semanticOperations` and set them in `allSemanticOperations`:
 
 * `arguments`: register argument sites and record `call_arg` and `call_args_incomplete`. It runs inside `collectCall`, so it needs `calls` and `functions`.
 * `parameterBindings`: resolve argument identifiers (section 6.1) when `arguments` is on, and record parameter assignments (section 6.3). It needs `functions` for `functionNodes`.
-* `functionOwners`: record function owners (section 7). It needs `functions`.
 * `declarationInitializers`: classify variable declarations (section 8). It runs inside `addDeclaration`. `/variable` declarations come only from export targets (section 3.7), so it needs `exports`, and `functions` for `functionNodes`. It does not need `calls` or `callDeclarations`.
 
-Update `operationsForRelations` to combine the four flags. Update `needsWalkFacts` to include `arguments`. `parameterBindings`, `functionOwners` and `declarationInitializers` do not need `walkFacts` (`param_ref` and `param_ref_unsupported` still run `walkFacts` through `calls` and `arguments`).
+Update `operationsForRelations` to combine the three flags. Update `needsWalkFacts` to include `arguments`. `parameterBindings` and `declarationInitializers` do not need `walkFacts` (`param_ref` and `param_ref_unsupported` still run `walkFacts` through `calls` and `arguments`).
 
 ### 10.2 Table entries
 
@@ -631,7 +630,7 @@ Update `operationsForRelations` to combine the four flags. Update `needsWalkFact
 | `call_arg`, `call_args_incomplete` | `{functions, calls, arguments}` |
 | `param_ref`, `param_ref_unsupported` | `{functions, calls, arguments, parameterBindings}` |
 | `param_assigned` | `{functions, parameterBindings}` |
-| `fn_owner`, `fn_attribution_unsupported` | `{functions, functionOwners}` |
+| `fn_owner`, `fn_attribution_unsupported` | `{functions}` |
 | `declaration_initializer_fn`, `declaration_initializer_fn_incomplete` | `{functions, exports, declarationInitializers}` |
 | `siteOperations` | add `arguments` |
 | `locationOperations` | add `arguments` |
@@ -641,7 +640,7 @@ The reasons:
 * `call_arg` rows exist only for call sites. The `calls` family registers call sites and supplies their anchor support.
 * Symbol lookups are the expensive part of bindings. A separate `parameterBindings` flag keeps `call_arg` alone free of them.
 * `param_assigned` reads assignment targets, not calls. It does not need `calls` or `arguments`.
-* `ts.site` rows now include argument sites, so `siteOperations` needs `arguments`. `ts.location` covers sites, so it needs `arguments` too. Neither needs `parameterBindings` or `functionOwners`, because those add no sites and no located entities.
+* `ts.site` rows now include argument sites, so `siteOperations` needs `arguments`. `ts.location` covers sites, so it needs `arguments` too. Neither needs `parameterBindings`, because it adds no sites and no located entities.
 * `fn` and the other plain function relations do not change. They still skip `walkFacts`.
 * The initializer relations do not use `declarationOperations`. That group sets `calls`, and `needsWalkFacts` is true whenever `calls` is on (`relation_operations.go:189-192`), so it would run `walkFacts`. Their rows exist only for `/variable` declarations, and `collectSemanticExports` creates all of these through `addDeclaration` (`semantic.go:361`). `collectCallDeclaration` never creates one (section 3.7). So `{functions, exports}` gives the same `Declaration` IDs and anchor support as full collection, without `walkFacts`. The separate `declarationInitializers` flag keeps the type test of section 8.2 out of suites that request only `declaration` or `declaration_fn`, for example every rule that uses `resolveExportedDecl`.
 
@@ -918,13 +917,13 @@ Add `TestDeclarationInitializerClassification` to `semantic_exports_test.go`, ne
 ### 13.2 Demand
 
 * `TestRelationOperationsCoversAllBaseRelations` (`internal/tsgo/lintaiapi/relation_catalog_test.go`) passes with the nine new keys.
-* Update `TestUnknownRelationEnablesAllOperations` (`internal/tsgo/lintaiapi/relation_operations_test.go`) to check `ops.arguments && ops.parameterBindings && ops.functionOwners && ops.declarationInitializers`.
-* Add to `internal/tsgo/lintaiapi/relation_operations_test.go`: every `relationOperations` entry with `arguments` also has `calls` and `functions`, and every entry with `parameterBindings` or `functionOwners` also has `functions`. Every entry with `declarationInitializers` also has `functions` and `exports`, has neither `calls` nor `callDeclarations`, and is one of the two initializer relations. The entries `site`, `site_owner`, `site_attribution_unsupported` and `location` have `arguments`. This protects the table in section 10.2 against later edits.
-* Extend `TestDemandSkipsCollectors` (`internal/tsgo/lintaiapi/relation_operations_test.go`) with calls that have identifier arguments, an assignment to a parameter, a nested function, an exported arrow variable and an exported `memo(fn)` variable. Assert that full collection has nonzero `parameterBindings`, `functionOwners` and `declarationInitializers` counters and nonempty new slices and fields. Then check:
+* Update `TestUnknownRelationEnablesAllOperations` (`internal/tsgo/lintaiapi/relation_operations_test.go`) to check `ops.arguments && ops.parameterBindings && ops.declarationInitializers`.
+* Add to `internal/tsgo/lintaiapi/relation_operations_test.go`: every `relationOperations` entry with `arguments` also has `calls` and `functions`, and every entry with `parameterBindings` also has `functions`. Every entry with `declarationInitializers` also has `functions` and `exports`, has neither `calls` nor `callDeclarations`, and is one of the two initializer relations. The entries `site`, `site_owner`, `site_attribution_unsupported` and `location` have `arguments`. This protects the table in section 10.2 against later edits.
+* Extend `TestDemandSkipsCollectors` (`internal/tsgo/lintaiapi/relation_operations_test.go`) with calls that have identifier arguments, an assignment to a parameter, a nested function, an exported arrow variable and an exported `memo(fn)` variable. Assert that full collection has nonzero `parameterBindings` and `declarationInitializers` counters and nonempty new slices and fields. Then check:
   * `"module"` and `"fn"` alone: `walkFacts` is not called.
   * `"call_edge"` alone: no argument sites are registered, so `len(snap.Sites)` is smaller than in full collection.
-  * `"call_arg"` alone: the `parameterBindings` and `functionOwners` counters stay 0.
-  * `"fn_owner"` alone: `walkFacts` is not called, no call sites are collected, and the `parameterBindings` counter stays 0.
+  * `"call_arg"` alone: the `parameterBindings` counter stays 0.
+  * `"fn_owner"` alone: `walkFacts` is not called, no call sites are collected, and all `semanticOperationVisits` counters stay 0.
   * `"param_assigned"` alone: `walkFacts` is not called, `parameterIndex` is nonzero, and no call sites and no argument sites are collected.
   * `"declaration"` and `"declaration_fn"` alone: the `declarationInitializers` counter stays 0.
   * `"declaration_initializer_fn"` alone: `walkFacts` is not called, and the counter is nonzero.
