@@ -88,6 +88,8 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 			return runLock(ctx, args[1:], stdout)
 		case "rules":
 			return runRules(ctx, args[1:], stdout)
+		case "test-rules":
+			return runTestRules(ctx, args[1:], stdout)
 		}
 	}
 	return runOnce(ctx, args, stdout)
@@ -301,6 +303,7 @@ func (s *serveSession) configure(ctx context.Context) (err error) {
 	s.session, err = openSession(engine.Config{
 		WorkspaceRoot: s.root, Rule: config.Rule, FactLimit: s.params.FactLimit, RuleWorkers: s.params.RuleWorkers,
 		RulesLock: engine.RebasePath(s.alias, s.root, s.params.RulesLock), SuppressionsLocation: engine.RebasePath(s.alias, s.root, s.params.SuppressionsLocation),
+		ConfigLocations: config.Locations,
 	}, producers...)
 	if err != nil {
 		return err
@@ -396,6 +399,16 @@ func readProjectSettings(physical, alias, explicitConfig, filesOverride string, 
 	if err != nil {
 		return nil, workspace.WorkspaceConfig{}, err
 	}
+	settings, err := typeScriptSettings(config, physical, alias, filesOverride, filesSet, sourceLinksOverride, sourceLinksSet, invocationExcludes, invocationSources)
+	if err != nil {
+		return nil, workspace.WorkspaceConfig{}, err
+	}
+	return settings, config, nil
+}
+
+// typeScriptSettings binds a loaded configuration to the producer settings of
+// the analysis root physical. Absolute paths under alias are rebased onto it.
+func typeScriptSettings(config workspace.WorkspaceConfig, physical, alias, filesOverride string, filesSet bool, sourceLinksOverride string, sourceLinksSet bool, invocationExcludes, invocationSources []string) ([]typescript.Options, error) {
 	producers := config.Producers
 	if len(producers) == 0 {
 		producers = map[string]workspace.ProducerConfig{"ts": {}}
@@ -406,7 +419,7 @@ func readProjectSettings(physical, alias, explicitConfig, filesOverride string, 
 	}
 	sort.Strings(namespaces)
 	if len(namespaces) > 1 && (filesSet || sourceLinksSet) {
-		return nil, workspace.WorkspaceConfig{}, fmt.Errorf("TypeScript command-line scope flags are ambiguous with multiple TypeScript producers; configure them in lintai.toml")
+		return nil, fmt.Errorf("TypeScript command-line scope flags are ambiguous with multiple TypeScript producers; configure them in lintai.toml")
 	}
 	settings := make([]typescript.Options, 0, len(namespaces))
 	for _, namespace := range namespaces {
@@ -416,7 +429,7 @@ func readProjectSettings(physical, alias, explicitConfig, filesOverride string, 
 			implementation = "lintai.typescript"
 		}
 		if implementation != "lintai.typescript" {
-			return nil, workspace.WorkspaceConfig{}, fmt.Errorf("unknown implementation %q for producer %q", implementation, namespace)
+			return nil, fmt.Errorf("unknown implementation %q for producer %q", implementation, namespace)
 		}
 		fileMode := producerConfig.Files
 		if fileMode == "" {
@@ -427,7 +440,7 @@ func readProjectSettings(physical, alias, explicitConfig, filesOverride string, 
 		}
 		scope, err := typescript.ParseFileScope(fileMode)
 		if err != nil {
-			return nil, workspace.WorkspaceConfig{}, err
+			return nil, err
 		}
 		sourceLinks := producerConfig.SourceLinks
 		if sourceLinksSet {
@@ -443,7 +456,7 @@ func readProjectSettings(physical, alias, explicitConfig, filesOverride string, 
 			Excludes: invocationExcludes, Files: scope, SourceLinks: engine.RebasePath(alias, physical, sourceLinks),
 		})
 	}
-	return settings, config, nil
+	return settings, nil
 }
 
 type producerScope struct {
@@ -580,6 +593,7 @@ func (p *projectFlags) open(options engine.Config) (*engine.Session, engine.Conf
 		}
 	}
 	options.WorkspaceRoot, options.Rule, options.FactLimit = physical, config.Rule, *p.factLimit
+	options.ConfigLocations = config.Locations
 	options.SuppressionsLocation = engine.RebasePath(*p.root, physical, *p.suppressions)
 	options.RulesLock = engine.RebasePath(*p.root, physical, options.RulesLock)
 	producers := make([]backend.Producer, 0, len(settings))
@@ -669,7 +683,7 @@ func runOnce(ctx context.Context, args []string, stdout io.Writer) error {
 			if item.SourceLocation != nil {
 				location = fmt.Sprintf("%s:%d:%d: ", item.SourceLocation.File, item.SourceLocation.StartLine, item.SourceLocation.StartColumn)
 			}
-			fmt.Fprintf(stdout, "%s%s [%s/%s] %s\n", location, item.Severity, item.RuleID, item.AssertionID, item.Message)
+			fmt.Fprintf(stdout, "%s%s [%s/%s] %s%s\n", location, item.Severity, item.RuleID, item.AssertionID, item.Message, server.ConfigEntrySuffix(item))
 		}
 	}
 	if err := diagnosticsOutcome(result.Diagnostics); err != nil {
@@ -678,23 +692,30 @@ func runOnce(ctx context.Context, args []string, stdout io.Writer) error {
 	return suppressionsOutcome(result)
 }
 
-// diagnosticsOutcome returns a rule error when a rule could not run, and a
-// violation error when a rule reported an error-severity violation. Warnings
-// do not change the exit code.
+// diagnosticsOutcome returns a rule error when a rule could not run, a usage
+// error when a rule reported a problem in its configuration, and a violation
+// error when a rule reported an error-severity violation, in that order of
+// priority. Warnings do not change the exit code.
 func diagnosticsOutcome(items []diagnostics.Diagnostic) error {
-	ruleErrors, violations := 0, 0
+	ruleErrors, configErrors, violations := 0, 0, 0
 	for _, item := range items {
 		switch {
 		case item.DiagnosticKind == diagnostics.KindRuleExecutionError:
 			ruleErrors++
+		case item.DiagnosticKind == diagnostics.KindRuleConfigurationError:
+			configErrors++
 		case item.DiagnosticKind == diagnostics.KindUnusedSuppression:
 		case item.Severity == diagnostics.SeverityError:
 			violations++
 		}
 	}
 	switch {
+	case ruleErrors > 0 && configErrors > 0:
+		return &exitError{code: exitRuleError, message: fmt.Sprintf("lintai: %d rule errors, %d configuration errors and %d violations", ruleErrors, configErrors, violations)}
 	case ruleErrors > 0:
 		return &exitError{code: exitRuleError, message: fmt.Sprintf("lintai: %d rule errors and %d violations", ruleErrors, violations)}
+	case configErrors > 0:
+		return &exitError{code: exitUsage, message: fmt.Sprintf("lintai: %d configuration errors and %d violations", configErrors, violations)}
 	case violations > 0:
 		return &exitError{code: exitViolations, message: fmt.Sprintf("lintai: %d violations", violations)}
 	}

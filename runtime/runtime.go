@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,9 @@ import (
 	"math"
 	"reflect"
 	"regexp"
+	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/dop251/goja"
 )
@@ -35,11 +39,30 @@ type SuppressionDeclaration struct {
 
 // RuleMetadata is the declarative part of a rule catalog entry.
 type RuleMetadata struct {
-	ID             string
-	Version        int
-	Report         []string
+	ID      string
+	Version int
+	// Report lists every reported predicate: the report() predicates, then
+	// the reportConfig() predicates.
+	Report []string
+	// ReportConfig lists the configuration predicates. Each one is also in
+	// Report.
+	ReportConfig   []string
 	ExpectNonEmpty []string
 	Suppressions   []SuppressionDeclaration
+}
+
+// ConfigIssuesError is a config.parse failure that lists its issues.
+type ConfigIssuesError struct {
+	Message string        // the thrown message
+	Issues  []ConfigIssue // sorted by pointer, then message; no duplicates; never empty
+}
+
+func (e *ConfigIssuesError) Error() string { return e.Message }
+
+// ConfigIssue is one issue of a ConfigIssuesError.
+type ConfigIssue struct {
+	Pointer string // JSON pointer built from the issue path
+	Message string
 }
 
 // ProgramOutput is what the pure phase of a rule produces before evaluation.
@@ -178,6 +201,13 @@ func decodeRuleMetadata(vm *goja.Runtime, decoded *decodedRule) (err error) {
 	if len(metadata.Report) == 0 {
 		return fmt.Errorf("rule is missing report()")
 	}
+	metadata.ReportConfig, err = stringList(ruleObject.Get("reportConfigPredicates"))
+	if err != nil {
+		return fmt.Errorf("reportConfig(): %w", err)
+	}
+	if err := checkReportConfig(metadata.Report, metadata.ReportConfig); err != nil {
+		return err
+	}
 	metadata.ExpectNonEmpty, err = stringList(ruleObject.Get("expectNonEmptyPredicates"))
 	if err != nil {
 		return fmt.Errorf("expectNonEmpty(): %w", err)
@@ -185,6 +215,35 @@ func decodeRuleMetadata(vm *goja.Runtime, decoded *decodedRule) (err error) {
 	metadata.Suppressions, err = suppressionDeclarations(vm, ruleObject.Get("suppressionDeclarations"))
 	if err != nil {
 		return fmt.Errorf("suppression(): %w", err)
+	}
+	return nil
+}
+
+// checkReportConfig requires every configuration predicate to be reported
+// once. The SDK concatenates the report() and reportConfig() lists, so a
+// predicate passed to both appears twice in report. Duplicates in
+// reportConfig are checked first, because each one also adds to the report
+// count.
+func checkReportConfig(report, reportConfig []string) error {
+	seen := make(map[string]struct{}, len(reportConfig))
+	for _, predicate := range reportConfig {
+		if _, duplicate := seen[predicate]; duplicate {
+			return fmt.Errorf("reportConfig() predicate %q is listed twice", predicate)
+		}
+		seen[predicate] = struct{}{}
+	}
+	reported := make(map[string]int, len(report))
+	for _, predicate := range report {
+		reported[predicate]++
+	}
+	for _, predicate := range reportConfig {
+		switch reported[predicate] {
+		case 0:
+			return fmt.Errorf("reportConfig() predicate %q is not reported", predicate)
+		case 1:
+		default:
+			return fmt.Errorf("predicate %q is passed to both report() and reportConfig()", predicate)
+		}
 	}
 	return nil
 }
@@ -371,7 +430,8 @@ func suppressionDeclarations(vm *goja.Runtime, value goja.Value) ([]SuppressionD
 
 func (r *LoadedRule) Close() { r.stop() }
 
-// Configure validates options in the rule's VM, then detaches and freezes the result.
+// Configure validates options in the rule's VM, then detaches and freezes the
+// result. A parser that throws an issue list gives a *ConfigIssuesError.
 func (r *LoadedRule) Configure(options map[string]any) error {
 	if options == nil {
 		options = map[string]any{}
@@ -384,12 +444,72 @@ func (r *LoadedRule) Configure(options map[string]any) error {
 		if r.parseConfig != nil {
 			input, err = r.parseConfig(r.config, input)
 			if err != nil {
+				if ex, ok := err.(*goja.Exception); ok {
+					if issuesErr := r.configIssuesError(ex); issuesErr != nil {
+						return issuesErr
+					}
+				}
 				return err
 			}
 		}
 		r.env, err = r.detach(goja.Undefined(), input)
 		return err
 	})
+}
+
+// configIssuesError reads the issue list of a thrown value. It runs inside
+// inVM, because reading the issues can run rule getters, and a getter that
+// throws unwinds to inVM. It returns nil when the value is not an issue list
+// with at least one issue.
+func (r *LoadedRule) configIssuesError(ex *goja.Exception) *ConfigIssuesError {
+	thrown, ok := ex.Value().(*goja.Object)
+	if !ok {
+		return nil
+	}
+	list, ok := thrown.Get("issues").(*goja.Object)
+	if !ok || list.ClassName() != "Array" {
+		return nil
+	}
+	length := list.Get("length").ToInteger()
+	if length == 0 {
+		return nil
+	}
+	var issues []ConfigIssue
+	for i := range length {
+		item, ok := list.Get(strconv.FormatInt(i, 10)).(*goja.Object)
+		if !ok {
+			return nil
+		}
+		message, path := item.Get("message"), item.Get("path")
+		pathObject, ok := path.(*goja.Object)
+		if !goja.IsString(message) || !ok || pathObject.ClassName() != "Array" {
+			return nil
+		}
+		var pointer strings.Builder
+		for j := range pathObject.Get("length").ToInteger() {
+			segment := pathObject.Get(strconv.FormatInt(j, 10))
+			pointer.WriteByte('/')
+			switch {
+			case goja.IsString(segment):
+				pointer.WriteString(strings.ReplaceAll(strings.ReplaceAll(segment.String(), "~", "~0"), "/", "~1"))
+			case goja.IsNumber(segment):
+				index := segment.ToFloat()
+				if index < 0 || index > 9007199254740991 || math.Trunc(index) != index {
+					return nil
+				}
+				pointer.WriteString(strconv.FormatInt(int64(index), 10))
+			default:
+				return nil
+			}
+		}
+		issues = append(issues, ConfigIssue{Pointer: pointer.String(), Message: message.String()})
+	}
+	slices.SortFunc(issues, func(a, b ConfigIssue) int {
+		return cmp.Or(cmp.Compare(a.Pointer, b.Pointer), cmp.Compare(a.Message, b.Message))
+	})
+	errorMessage := "rule threw an exception whose message could not be read"
+	r.runtime.Try(func() { errorMessage = ex.Error() })
+	return &ConfigIssuesError{Message: errorMessage, Issues: slices.Compact(issues)}
 }
 
 func fragmentText(vm *goja.Runtime, value goja.Value) (string, bool) {

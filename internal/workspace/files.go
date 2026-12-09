@@ -66,7 +66,7 @@ func PlanSources(root string, options ScopeOptions) (*ScopePlan, error) {
 	if !info.IsDir() {
 		return nil, fmt.Errorf("workspace root %s is not a directory", absoluteRoot)
 	}
-	if err := validatePatterns(options); err != nil {
+	if err := ValidatePatterns(options); err != nil {
 		return nil, err
 	}
 	// Normalize a copy so in-workspace absolute sources also work when the
@@ -186,7 +186,9 @@ func ListSourceFiles(root string, excludes []string) ([]string, error) {
 	return plan.Files, nil
 }
 
-func validatePatterns(options ScopeOptions) error {
+// ValidatePatterns rejects an empty, absolute, parent-relative or malformed
+// scope pattern.
+func ValidatePatterns(options ScopeOptions) error {
 	for _, layer := range []struct {
 		name     string
 		patterns []string

@@ -645,9 +645,9 @@ export function loadUser(input: { db: Db; id: string }): Promise<string> {
 
 The rule reports `loadUser` with `Db` from `src/infra/db.ts`.
 
-`type_contains` does not look into every part of a type. The strict variant also reports a signature that reaches a type with an incomplete marker (`type_incomplete`), or whose signature evidence is incomplete. Class, interface and enum members are not expanded, but the named type receives `/members_omitted`, so the strict rule catches a parameter or return type using it. This marker does not claim that a forbidden member exists or expose that member's type.
+`type_contains` does not look into every part of a type. The strict variant also reports a signature that reaches a type with an incomplete marker (`type_incomplete`), or whose signature evidence is incomplete. A class or interface that has no type parameters or arguments and is declared only in workspace source files has its data properties and accessors listed. It receives `/methods_omitted` when only methods are left out, and `/members_omitted` when a field with a private name such as `#secret` is left out. The members of other classes, interfaces and enums are not expanded, but the named type receives `/members_omitted`, or `/external_members` when every declaration is in the default library or in a package, so the strict rule catches a parameter or return type using it. These markers do not claim that a forbidden member exists or expose that member's type.
 
-Strict completeness also reaches default library interfaces. Ordinary `Promise<T>` and `T[]` use the library interfaces `Promise` and `Array`, which receive `/members_omitted`; a strict rule therefore reports these common wrappers even when `T` is fully represented. The rule below treats every incomplete type as a result, so it is intentionally conservative.
+Strict completeness also reaches default library interfaces. Ordinary `Promise<T>` and `T[]` use the library interfaces `Promise` and `Array`, which receive `/external_members`; a strict rule therefore reports these common wrappers even when `T` is fully represented. The rule below treats every incomplete type as a result, so it is intentionally conservative.
 
 ```ts
 import { dl, rule } from "@lintai/sdk";
@@ -698,7 +698,7 @@ For example, `export function pick<K extends keyof Db>(key: K): Db[K]` is report
 
 The strict rule checks for signature problems after selecting each exported domain function. It reports omitted and unresolved signatures, as well as a missing return row when no marker explains it. It can also report an incomplete type from any parameter or return row that is present. These are different gaps: `type_reaches_incomplete` describes a collected type graph, while the signature markers and missing return check describe missing signature evidence. No `ts.signature_param` rows alone do not mean a signature is missing; a function can have zero parameters.
 
-A rule can make a narrower policy for known opaque leaves. The following helpers accept only the default library `Promise` and `Array` member-omission markers. Every other incompleteness reason remains a seed. Backward propagation still follows `type_child`, including the represented type arguments of those accepted wrappers:
+The prelude predicate `ts.type_reaches_unknown_contents(T)` ignores only `/methods_omitted`, so it still counts the external members of `Promise` and `Array`. A rule can make a narrower policy for known opaque leaves. The following helpers accept only the default library `Promise` and `Array` external-member markers. Every other incompleteness reason remains a seed. Backward propagation still follows `type_child`, including the represented type arguments of those accepted wrappers:
 
 ```mangle
 Decl permitted_opaque_leaf(Type).
@@ -706,23 +706,23 @@ permitted_opaque_leaf(T) :- ts.type_named(T, "lib", "Promise"), ts.type_origin_k
 permitted_opaque_leaf(T) :- ts.type_named(T, "lib", "Array"), ts.type_origin_kind(T, /lib).
 
 Decl disallowed_incomplete(Type).
-disallowed_incomplete(T) :- ts.type_incomplete(T, Reason), Reason != /members_omitted.
-disallowed_incomplete(T) :- ts.type_incomplete(T, /members_omitted), !permitted_opaque_leaf(T).
+disallowed_incomplete(T) :- ts.type_incomplete(T, Reason), Reason != /external_members.
+disallowed_incomplete(T) :- ts.type_incomplete(T, /external_members), !permitted_opaque_leaf(T).
 
 Decl reaches_disallowed_incomplete(Type).
 reaches_disallowed_incomplete(T) :- disallowed_incomplete(T).
 reaches_disallowed_incomplete(T) :- ts.type_child(T, Child), reaches_disallowed_incomplete(Child).
 ```
 
-Use `reaches_disallowed_incomplete(T)` in the type-graph violation rule in place of `ts.type_reaches_incomplete(T)`. Keep the signature issue rules as well. This ignores only `/members_omitted` on the two named library leaves. If `Promise<Hidden>` reaches an unaccepted opaque `Hidden` type, that marker still propagates through the `Promise` type argument to the signature. The policy does not mark `any`, `unknown`, unconstrained parameters, or unknown runtime values as safe; those need separate rule-specific handling when they matter.
+Use `reaches_disallowed_incomplete(T)` in the type-graph violation rule in place of `ts.type_reaches_incomplete(T)`. Keep the signature issue rules as well. This ignores only `/external_members` on the two named library leaves. If `Promise<Hidden>` reaches an unaccepted opaque `Hidden` type, that marker still propagates through the `Promise` type argument to the signature. The policy does not mark `any`, `unknown`, unconstrained parameters, or unknown runtime values as safe; those need separate rule-specific handling when they matter.
 
-This exception trusts all omitted members of those interfaces, including members added by workspace or dependency augmentations. An augmented `Promise<T>` can retain its library identity while gaining a forbidden member that this policy does not inspect. Keep its `/members_omitted` marker as a disallowed seed if that trust is unsuitable; matching the library origin does not prove that its declarations are unmodified.
+This exception trusts all omitted members of those interfaces, including members added by dependency augmentations. A `Promise<T>` that a package augments can retain its library name and origin while gaining a forbidden member that this policy does not inspect. Keep its `/external_members` marker as a disallowed seed if that trust is unsuitable; matching the library origin does not prove that its declarations are unmodified. A workspace augmentation gives the interface `/members_omitted`, which stays a disallowed seed.
 
 Caveats:
 
 - `type_contains` does not look into the call, construct or index signatures of an anonymous object type, so `{ [k: string]: Db }` is not reported by the first rule. The type has `ts.type_incomplete(T, /signatures)`, so the strict variant reports it.
 - `type_contains` does not look into type parameter constraints (`/constraint`), into conditional, mapped, indexed access and template literal types (`/other`, `/unsupported`), into types that are more than 16 levels deep (`/truncated`) or into types that two config groups compile with different structure (`/conflict`). Use `type_reaches_incomplete` to fail closed on these types.
-- `type_contains` does not look inside classes, interfaces or enums. If `User` is an interface with a property of type `Db`, a function that returns `User` is not reported by the first rule; the strict rule reports it through `/members_omitted`, without asserting that `Db` exists or emitting the member. A rule with a narrow opacity policy must keep `User` among its disallowed seeds unless it deliberately accepts that identity.
+- `type_contains` does not look inside enums, at methods, or inside classes and interfaces that have type parameters or a declaration outside workspace source files. If `User<T>` is a generic interface with a property of type `Db`, a function that returns `User<string>` is not reported by the first rule; the strict rule reports it through `/members_omitted`, without asserting that `Db` exists or emitting the member. A rule with a narrow opacity policy must keep `User` among its disallowed seeds unless it deliberately accepts that identity.
 - Default library `Promise` and `Array` interfaces also make the strict rule report ordinary wrappers. Use the rule-specific propagation above to accept selected opaque leaves while checking their represented arguments. An unmarked type such as `any` or `unknown` is not thereby known safe.
 - the checker erases some types before lintai sees them. `type Handle = Db` is `Db`, and `type UserId = string` is `/string`.
 - an `Origin` is a workspace-relative path only for types declared in workspace source files. A type from a package has the package name, so `lintai.glob(Origin, "src/infra/**")` does not match it.
@@ -821,14 +821,14 @@ export type { ValidationContext as CheckContext } from "./context";
 // packages/common/src/index.ts
 export * from "./validation";
 export type EventRef = { eventVersionId: number };
-export interface StationEvent { id: number }
+export interface StationEvent<T> { id: number; payload: T }
 ```
 
-The rule reports two results. `CheckContext` is a violation: the name reaches the entry through `export *` and a renamed re-export, `export_target` leads to the `ValidationContext` declaration in `context.ts`, and its `db` property is `Knex`, whose `type_named` origin is the package `"knex"`. `StationEvent` is indeterminate: it is an interface, so lintai does not expand its members and marks it `/members_omitted`, and the rule does not pretend that it is safe. `EventRef` gives nothing, because its structure is fully represented and contains no banned type. `Knex` is itself an interface with `/members_omitted`, so `CheckContext` is also uncertain, and `!violation(E, Name)` keeps it to one result.
+The rule reports two results. `CheckContext` is a violation: the name reaches the entry through `export *` and a renamed re-export, `export_target` leads to the `ValidationContext` declaration in `context.ts`, and its `db` property is `Knex`, whose `type_named` origin is the package `"knex"`. `StationEvent` is indeterminate: it is a generic interface, so lintai does not expand its members and marks it `/members_omitted`, and the rule does not pretend that it is safe. `EventRef` gives nothing, because its structure is fully represented and contains no banned type. `Knex` is itself a package interface with `/external_members`, which `type_reaches_incomplete` also counts, so `CheckContext` is also uncertain, and `!violation(E, Name)` keeps it to one result.
 
 The rule classifies types by package origin, not by type id. Two installed copies of `knex` have different type ids but both have the origin `"knex"`, so the rule matches both. A workspace type that happens to be called `Knex` is not a package type and does not match.
 
-Expect more indeterminate results than violations at first. `Promise<T>`, `T[]` and other library interfaces are also marked `/members_omitted`, so `export function load(): Promise<EventRef>` is indeterminate. To accept those wrappers while still checking their type arguments, use the narrower helpers from section 15 in place of `type_reaches_incomplete`. In the other direction, `any`, `unknown` and an unconstrained type parameter carry no marker, so `{ db: any }` gives no result even though nothing proves it safe. Handle them in a separate rule if they matter to you.
+Expect more indeterminate results than violations at first. `Promise<T>`, `T[]` and other library interfaces are marked `/external_members`, so `export function load(): Promise<EventRef>` is indeterminate. To accept those wrappers while still checking their type arguments, use the narrower helpers from section 15 in place of `type_reaches_incomplete`. In the other direction, `any`, `unknown` and an unconstrained type parameter carry no marker, so `{ db: any }` gives no result even though nothing proves it safe. Handle them in a separate rule if they matter to you.
 
 `--severity` and linter levels apply to a whole rule, not to one predicate. To keep violations as errors and make uncertainty a warning, move `indeterminate` and `inventory_incomplete` into a second rule file, and share the Datalog through a `dl` fragment in a helper module, that is, a file with no default export.
 
@@ -857,7 +857,7 @@ ${scopedCallSites({ scope: "policy_scope", out: "selected" })}
 ${callDeclarationIssues({ sites: "selected", issue: "signature_issue" })}
 ```
 
-- `resolveExportedDecl` reads the rows of `owner_entry` (file, exported name). For each row it finds the export in the type space and follows it to a declaration of kind `interface` or `class`. It defines `owner(Declaration)` for the declarations that it finds. It defines `selection_issue(Reason)` for every way in which this can fail: `missing export`, `export inventory incomplete`, `export incomplete`, `missing export target`, `missing or unsupported declaration` and `declaration incomplete`. `selection_uncertain()` holds when `selection_issue` has any row. The helper checks each row of `owner_entry` on its own, so a missing entry is reported even when another entry resolves.
+- `resolveExportedDecl` reads the rows of `owner_entry` (entry, file, exported name). For each row it finds the export in the type space and follows it to a declaration of kind `interface` or `class`. It defines `owner(Entry, Declaration)` for the declarations that it finds. It defines `selection_issue(Entry, Reason)` for every way in which this can fail: `missing export`, `export inventory incomplete`, `export incomplete`, `missing export target`, `missing or unsupported declaration` and `declaration incomplete`. `selection_uncertain()` holds when `selection_issue` has any row. The helper checks each row of `owner_entry` on its own, so a missing entry is reported even when another entry resolves. The rule reads a hard-coded row, so its entry is the label `"PublicWriter"`, and it reports a selection issue at the module of `calls.ts`. A rule that reads its entries from options reports them at their place in `lintai.toml`; see [section 57](#57-report-a-configuration-entry-that-cannot-be-resolved).
 - `scopedCallSites` defines `selected(Site, File)` for the call sites in the files of `policy_scope`.
 - `callDeclarationIssues` defines `signature_issue(Site, File, Reason)` for each selected site whose declaration is not fully known. It passes through the producer's reason as a string, such as `unresolved`, `synthetic` or `unsupported`, and reports `missing declaration` when there is no declaration or incomplete evidence.
 
@@ -867,7 +867,7 @@ The policy is the rest of the program. This is the key join:
 
 ```mangle
 forbidden(S) :- selected(S, _), !selection_uncertain(), ts.call_declaration(S, D),
-  ts.declaration_member(D, O, "write"), owner(O).
+  ts.declaration_member(D, O, "write"), owner(_, O).
 ```
 
 The rule selects supported invocation sites in `calls.ts` using `ts.site` and `ts.call_site`. That includes module-level and instance-field calls, even when no owner is attributed. It reports two outcomes:
@@ -1850,3 +1850,490 @@ export default rule("arch.owner-adjustment-strict")
 	.report("violation")
 	.message(() => "This module's owner required a compiler option adaptation");
 ```
+
+## 52. Casts to semantic brand types
+
+Only the modules that define a `semantic-values` brand may cast a value to it. Set the definition modules in `lintai.toml`:
+
+```toml
+[rule."semantic.no-brand-casts"]
+options = { definitionGlobs = ["src/semantic/**"] }
+```
+
+```ts
+import { z } from "zod";
+import { dl, rule } from "@lintai/sdk";
+
+export const config = z.object({ definitionGlobs: z.array(z.string().min(1)).min(1) });
+
+export default rule<z.infer<typeof config>>("semantic.no-brand-casts")
+	.version(1)
+	.facts(({ env }) => ({ definition_glob: env.definitionGlobs.map((pattern) => [pattern]) }))
+	.program(dl`
+		Decl definition_glob(Pattern) descr [extensional()].
+		Decl allowed(File).
+		allowed(File) :- ts.site(_, File), definition_glob(Pattern), lintai.glob(File, Pattern).
+
+		Decl brand(Type).
+		brand(T) :- ts.type_named(T, "semantic-values", "Nominal"), ts.type_origin_kind(T, /package).
+		Decl contains_brand(Type, Brand).
+		contains_brand(T, T) :- brand(T).
+		contains_brand(T, B) :- ts.type_child(T, C), contains_brand(C, B).
+
+		Decl scoped(Site, File).
+		scoped(Site, File) :- ts.type_assertion_cast(Site), ts.site(Site, File), !allowed(File).
+		Decl source_brand(Site, Brand).
+		source_brand(Site, B) :- ts.type_assertion_source(Site, S), contains_brand(S, B).
+
+		Decl violation(Site, File).
+		violation(Site, File) :- scoped(Site, File), ts.type_assertion_target(Site, T),
+			contains_brand(T, B), !source_brand(Site, B).
+		Decl has_target(Site).
+		has_target(Site) :- ts.type_assertion_target(Site, _).
+		Decl indeterminate(Site, File, Reason).
+		indeterminate(Site, File, /unresolved) :- scoped(Site, File),
+			ts.type_assertion_target(Site, T), ts.type_reaches_unresolved(T).
+		indeterminate(Site, File, /unsupported) :- scoped(Site, File), !has_target(Site).
+	`)
+	.report("violation", "indeterminate")
+	.expectNonEmpty("brand")
+	.message((row, ctx) => ctx.assertion_id === "violation"
+		? `${row.File} casts a value to a semantic type outside the definition modules`
+		: `Cannot read the target type of this cast (${row.Reason})`);
+```
+
+The `contains_brand` closure follows `ts.type_child` backward from the brand types, so it does not build the all-pairs closure. `'usr_b2' as unknown as UserId` reports the outer cast. A cast from a type that already contains the same brand, such as `maybeId as UserId` from `UserId | undefined`, does not report. `x!` and `satisfies` are not casts. A target that cannot be resolved, such as a misspelled type name, reports `indeterminate`. `.expectNonEmpty("brand")` fails when no brand type is in the type graph, for example after the package renames `Nominal`.
+
+## 53. No casts to `any`
+
+```ts
+import { dl, rule } from "@lintai/sdk";
+
+// Casts to any switch off type checking for the value.
+export default rule("arch.no-as-any")
+	.version(1)
+	.program(dl`
+		Decl violation(Site).
+		violation(Site) :- ts.type_assertion_cast(Site), ts.type_assertion_target(Site, T),
+			ts.type_kind(T, /any).
+	`)
+	.report("violation")
+	.message(() => "Do not assert a value to any");
+```
+
+An unresolved target such as `x as Missing` has kind `/other` with `ts.type_incomplete(T, /unresolved)` rather than `/any`, so it does not report. A JSDoc cast `/** @type {any} */ (x)` in a JavaScript file reports.
+
+## 54. No casts through `unknown`
+
+```ts
+import { dl, rule } from "@lintai/sdk";
+
+// A cast through unknown or any hides an incompatible conversion.
+export default rule("arch.no-double-cast")
+	.version(1)
+	.program(dl`
+		Decl top(Type).
+		top(T) :- ts.type_kind(T, /unknown).
+		top(T) :- ts.type_kind(T, /any).
+		Decl violation(Site).
+		violation(Outer) :- ts.type_assertion_cast(Outer), ts.type_assertion_operand(Outer, Inner),
+			ts.type_assertion_cast(Inner), ts.type_assertion_target(Inner, T), top(T).
+	`)
+	.report("violation")
+	.message(() => "Do not cast through unknown or any");
+```
+
+The anchor is the outer cast, so the diagnostic covers the whole expression. A cast through a variable (`const u = x as unknown; u as T`) is not reported, because the operand link does not follow data flow.
+
+## 55. Casts to domain types outside the domain
+
+```ts
+import { dl, rule } from "@lintai/sdk";
+
+// Only domain code may assert a value to a domain type.
+export default rule("arch.domain-type-casts")
+	.version(1)
+	.program(dl`
+		Decl domain_type(Type, Name).
+		domain_type(T, Name) :- ts.type_named(T, Origin, Name), ts.type_origin_kind(T, /source_file),
+			lintai.glob(Origin, "src/domain/**").
+		Decl violation(Site, Name).
+		violation(Site, Name) :- ts.type_assertion_cast(Site), ts.site(Site, File),
+			!lintai.glob(File, "src/domain/**"), ts.type_assertion_target(Site, T), domain_type(T, Name).
+	`)
+	.report("violation")
+	.message((row) => `Only domain code may assert a value to ${row.Name}`);
+```
+
+This matches the target type itself. To also match `as Order[]` or `as Order | null`, follow `ts.type_child` backward from the domain types, as in the brand rule.
+
+## 56. Strict purity with callback bindings
+
+The strict purity rule in section 12 reports every caller of a function that calls a parameter, because the parameter call is `call_unresolved`. `owner_reaches_unbound_call` checks each call site instead: a caller that passes a known function, or no function, does not inherit the parameter call. `owner_reaches_ambient_strict` follows the reference to the bound function, so an effect in that function is still reported at the caller.
+
+```ts
+import { dl, rule } from "@lintai/sdk";
+
+export default rule("arch.pure-no-effects-bound")
+	.version(1)
+	.program(dl`
+		Decl pure_fn(Fn, Name).
+		pure_fn(Fn, Name) :- ts.fn(Fn, File, Name), lintai.glob(File, "src/pure/**").
+
+		Decl reaches_effect(Fn, Name).
+		reaches_effect(Fn, Name) :- pure_fn(Fn, Name), ts.owner_reaches_ambient_strict(Fn, _).
+
+		Decl leaves_analysis(Fn, Name).
+		leaves_analysis(Fn, Name) :- pure_fn(Fn, Name), ts.owner_reaches_unbound_call(Fn).
+
+		Decl conditional(Fn, Name).
+		conditional(Fn, Name) :- pure_fn(Fn, Name), ts.fn_exported(Fn), ts.owner_has_param_obligation(Fn).
+	`)
+	.report("reaches_effect", "leaves_analysis", "conditional")
+	.message((row, ctx) =>
+		ctx.assertion_id === "reaches_effect"
+			? `Pure function ${row.Name} depends on an ambient source through calls or function values`
+			: ctx.assertion_id === "leaves_analysis"
+				? `Pure function ${row.Name} calls or passes a function value that lintai cannot establish`
+				: `Pure function ${row.Name} is pure only if its callback arguments are pure`,
+	);
+```
+
+Planted violations:
+
+```ts
+// src/services/clock.ts
+export function now(): number {
+	return Date.now();
+}
+
+// src/pure/apply.ts
+export function apply(read: () => number): number {
+	return read() + 1;
+}
+
+// src/pure/callers.ts
+import { apply } from "./apply";
+import { now } from "../services/clock";
+let current = () => 1;
+export function good(): number {
+	return apply(() => 1);
+}
+export function stamped(): number {
+	return apply(now);
+}
+export function unknown(): number {
+	return apply(current);
+}
+export function retry(read: () => number): number {
+	return apply(read);
+}
+```
+
+The rule reports `stamped` with `reaches_effect`, `unknown` with `leaves_analysis`, and `apply` and `retry` with `conditional`. It reports nothing for `good`. `retry` forwards its own parameter, so the obligation moves to the callers of `retry`. The section 12 rule reports all four callers of `apply` with `leaves_analysis`.
+
+Caveats:
+
+- `owner_reaches_unbound_call` is stricter than `owner_reaches_unresolved` in one respect: it also reports an unknown function value passed to external code, such as `xs.forEach(current)`.
+- A `conditional` finding is a claim about the function alone. Keep it when callers can be outside the selected files, including for internal functions.
+- Only plain identifier parameters without defaults are bound. A callback read from an object (`opts.onDone()`), a rest or destructured parameter, or a function returned from a call stays unbound.
+
+## 57. Report a configuration entry that cannot be resolved
+
+A rule that reads a list of declarations from its options must fail when an entry names nothing. Otherwise a renamed export quietly switches the rule off for that entry. This rule takes the functions, and the members of interfaces or classes, that only operation modules may call. It resolves each `writes` entry with `resolveExportedDecl` and reports an entry that cannot be resolved with `.reportConfig()`, so the finding is shown at the entry in `lintai.toml`.
+
+```ts
+import { dl, optionPointer, rule } from "@lintai/sdk";
+import { resolveExportedDecl } from "@lintai/sdk/ts";
+import { z } from "zod";
+
+export const config = z.object({
+	writes: z
+		.array(
+			z.union([
+				z.object({ file: z.string().min(1), name: z.string().min(1) }).strict(),
+				z
+					.object({ file: z.string().min(1), type: z.string().min(1), member: z.string().min(1) })
+					.strict(),
+			]),
+		)
+		.min(1),
+	operationGlobs: z.array(z.string().min(1)),
+});
+
+type Write = z.infer<typeof config>["writes"][number];
+const entries = (writes: readonly Write[]) =>
+	writes.map((write, index) => ({ entry: optionPointer("writes", index), write }));
+
+// Configured writes may be called only from operation modules. An entry that
+// cannot be resolved is reported at its place in lintai.toml.
+const policy = dl`
+	Decl write_decl(Entry, File, Name) descr [extensional()].
+	Decl write_owner_decl(Entry, File, Type) descr [extensional()].
+	Decl write_member(Entry, Member) descr [extensional()].
+	Decl operation_glob(Pattern) descr [extensional()].
+	Decl allowed(File).
+	allowed(File) :- ts.site(_, File), operation_glob(Pattern), lintai.glob(File, Pattern).
+	${resolveExportedDecl({
+		entries: "write_decl",
+		space: dl.name("value"),
+		kinds: [dl.name("function")],
+		target: "write_function",
+		issue: "write_issue",
+		uncertain: "write_uncertain",
+	})}
+	${resolveExportedDecl({
+		entries: "write_owner_decl",
+		space: dl.name("type"),
+		kinds: [dl.name("interface"), dl.name("class")],
+		target: "write_owner",
+		issue: "write_owner_issue",
+		uncertain: "write_owner_uncertain",
+	})}
+	Decl write_target(Declaration).
+	write_target(D) :- write_function(_, D).
+	write_target(M) :- write_owner(E, Owner), write_member(E, Name), ts.declaration_member(M, Owner, Name).
+	Decl violation(Site, File).
+	violation(Site, File) :-
+		ts.call_declaration(Site, Target), write_target(Target), ts.site(Site, File), !allowed(File).
+	Decl unresolved(Entry, Reason).
+	unresolved(E, Reason) :- write_issue(E, Reason).
+	unresolved(E, Reason) :- write_owner_issue(E, Reason).
+`;
+
+export default rule<z.infer<typeof config>>("arch.writes-through-operations")
+	.version(1)
+	.facts(({ env }) => ({
+		write_decl: entries(env.writes).flatMap(({ entry, write }) =>
+			"name" in write ? [[entry, write.file, write.name]] : [],
+		),
+		write_owner_decl: entries(env.writes).flatMap(({ entry, write }) =>
+			"member" in write ? [[entry, write.file, write.type]] : [],
+		),
+		write_member: entries(env.writes).flatMap(({ entry, write }) =>
+			"member" in write ? [[entry, write.member]] : [],
+		),
+		operation_glob: env.operationGlobs.map((glob) => [glob]),
+	}))
+	.program(policy)
+	.report("violation")
+	.reportConfig("unresolved")
+	.message((row, ctx) =>
+		ctx.assertion_id === "unresolved"
+			? `This configured write cannot be resolved to an exported function, interface or class declaration: ${row.Reason}`
+			: `${row.File} calls a configured write outside the operation modules`,
+	);
+```
+
+The program is bound to a constant because it interpolates the helper calls. `optionPointer("writes", index)` gives each row the JSON pointer of its entry, for example `/writes/1`, and the helper carries that entry through `write_function`, `write_owner` and the issue predicates. The members are joined per entry, so two entries for types with the same name in different files do not share their members.
+
+The fixture configures three entries:
+
+```toml
+[rule."arch.writes-through-operations".options]
+operationGlobs = ["src/payments/**"]
+writes = [
+  { file = "src/db/client.ts", name = "insert" },
+  { file = "src/db/client.ts", type = "Writes", member = "insert" },
+  { file = "src/db/client.ts", name = "remove" },
+]
+```
+
+The first entry resolves, so the call to `insert` in `src/app/violation.ts` is a violation and the call in `src/payments/pay.ts` is allowed. `Writes` is a type alias, not an interface or class, so the second entry is a `rule_configuration_error` at `lintai.toml:5` with the reason `missing or unsupported declaration`. `src/db/client.ts` exports no `remove`, so the third entry is a configuration error at `lintai.toml:6` with the reason `missing export`. The violation is still reported, and the run exits with code 2. Configuration errors are never suppressed: fix or remove the entry.
+
+The rule does not check that a configured member exists. `ts.declaration_member` has rows only for members that an observed call resolves to, so a correct member that no file calls yet would look missing. An entry with a wrong member name matches no call and forbids nothing.
+
+## 58. Confirm each mint parameter
+
+Require a function with a `Mint` parameter to pass that parameter as argument 0 of `confirm` or `covers`. `ts.param_ref` names the function that declares the parameter, so a confirmation in a nested callback counts for the outer function. `ts.site_within_fn` limits the unknown evidence to calls inside the function. The fixture reports a function that confirms only one of two mints and a function that confirms a different value. An alias argument, a reassigned parameter and a spread call are indeterminate.
+
+```ts
+import { dl, rule } from "@lintai/sdk";
+
+// A function with a mint parameter must pass that parameter to confirm or covers.
+export default rule("semantic.mint-confirmed")
+	.version(2)
+	.program(dl`
+		Decl mint_type(Type).
+		mint_type(Type) :- ts.type_named(Type, "semantic-values", "Mint").
+
+		Decl check_member(Member).
+		check_member(Member) :- ts.declaration_member(Member, Owner, "confirm"),
+			ts.declaration_origin(Owner, /package, "semantic-values").
+		check_member(Member) :- ts.declaration_member(Member, Owner, "covers"),
+			ts.declaration_origin(Owner, /package, "semantic-values").
+		Decl check_call(Site).
+		check_call(Site) :- ts.call_declaration(Site, Member), check_member(Member).
+
+		Decl mint_param(Fn, File, Name, Position).
+		mint_param(Fn, File, Name, Position) :- ts.fn(Fn, File, Name), ts.fn_signature(Fn, Signature),
+			ts.signature_param(Signature, Position, Type), mint_type(Type).
+
+		Decl confirmed(Fn, Position).
+		confirmed(Fn, Position) :- check_call(Site), ts.call_arg(Site, 0, Arg), ts.param_ref(Arg, Fn, Position).
+
+		Decl unknown_check(Fn).
+		unknown_check(Fn) :- check_call(Site), ts.site_within_fn(Site, Fn), ts.call_arg(Site, 0, Arg),
+			ts.param_ref_unsupported(Arg, _).
+		unknown_check(Fn) :- check_call(Site), ts.site_within_fn(Site, Fn), ts.call_args_incomplete(Site, _).
+
+		Decl violation(Fn, File, Name, Position).
+		violation(Fn, File, Name, Position) :- mint_param(Fn, File, Name, Position),
+			!confirmed(Fn, Position), !ts.param_assigned(Fn, Position), !unknown_check(Fn).
+		Decl indeterminate(Fn, File, Name, Position).
+		indeterminate(Fn, File, Name, Position) :- mint_param(Fn, File, Name, Position),
+			!confirmed(Fn, Position), unknown_check(Fn).
+		indeterminate(Fn, File, Name, Position) :- mint_param(Fn, File, Name, Position),
+			ts.param_assigned(Fn, Position).
+	`)
+	.report("violation", "indeterminate")
+	.message((row, ctx) =>
+		ctx.assertion_id === "violation"
+			? `${row.Name} in ${row.File} never confirms the mint in parameter ${row.Position}`
+			: `Cannot tell if ${row.Name} in ${row.File} confirms the mint in parameter ${row.Position}`,
+	);
+```
+
+Credit is lexical. A confirmation in a closure counts although the closure may never run. A parameter whose type is an object that contains a mint is not a mint parameter.
+
+## 59. Strict own-actor authorization
+
+Require each `authorize` call inside an exported operation to pass the operation's own `Actor` parameter as argument 0. A module constant, a property of another object and a value from a call are violations. An alias, a reassigned actor and a spread call are indeterminate. A call in a callback of the operation is checked against the operation's parameter.
+
+```ts
+import { dl, rule } from "@lintai/sdk";
+
+// An operation authorizes with the actor that called it, not with another value.
+export default rule("arch.authorize-own-actor-strict")
+	.version(1)
+	.program(dl`
+		Decl operation(Fn).
+		operation(Fn) :- ts.fn(Fn, File, _), ts.fn_exported(Fn), lintai.glob(File, "src/operations/**").
+		Decl actor_type(Type).
+		actor_type(T) :- ts.type_named(T, Origin, "Actor"), ts.type_origin_kind(T, /source_file),
+			lintai.glob(Origin, "src/auth/**").
+		Decl actor_param(Fn, Position).
+		actor_param(Fn, P) :- operation(Fn), ts.fn_signature(Fn, Signature),
+			ts.signature_param(Signature, P, T), actor_type(T).
+
+		Decl authorize_call(Site, Op).
+		authorize_call(Site, Op) :- ts.call_edge(Site, Callee), ts.fn(Callee, "src/auth/authorize.ts", "authorize"),
+			ts.site_within_fn(Site, Op), actor_param(Op, _).
+
+		Decl own_actor(Site).
+		own_actor(Site) :- authorize_call(Site, Op), ts.call_arg(Site, 0, Arg), ts.param_ref(Arg, Op, P),
+			actor_param(Op, P), !ts.param_assigned(Op, P).
+		Decl unknown_actor(Site).
+		unknown_actor(Site) :- authorize_call(Site, _), ts.call_arg(Site, 0, Arg), ts.param_ref_unsupported(Arg, _).
+		unknown_actor(Site) :- authorize_call(Site, _), ts.call_args_incomplete(Site, _).
+		unknown_actor(Site) :- authorize_call(Site, Op), ts.call_arg(Site, 0, Arg), ts.param_ref(Arg, Op, P),
+			actor_param(Op, P), ts.param_assigned(Op, P).
+
+		Decl violation(Site).
+		violation(Site) :- authorize_call(Site, _), !own_actor(Site), !unknown_actor(Site).
+		Decl indeterminate(Site).
+		indeterminate(Site) :- unknown_actor(Site), !own_actor(Site).
+	`)
+	.report("violation", "indeterminate")
+	.expectNonEmpty("actor_type")
+	.message((_row, ctx) =>
+		ctx.assertion_id === "violation"
+			? "Pass the operation's own actor parameter to authorize"
+			: "Cannot tell which actor this authorize call uses",
+	);
+```
+
+`param_ref` is a binding, not a value claim: the rule joins `ts.param_assigned` so that a reassigned parameter is not treated as the original actor. An operation whose actor is destructured from a request object has no `Actor` parameter and is not checked.
+
+## 60. Writes through operations, with arrow exports
+
+Accept a configured write that is an exported `const` variable initialized with an arrow function or function expression. `ts.declaration_initializer_fn` links the variable to its function. Calls are found through `ts.call_declaration` with `ts.declaration_fn`, or through `ts.call_edge` when a type annotation makes `call_declaration` select the signature of the annotation. A variable that can hold a function that is not linked, such as `memo(fn)`, is reported as unresolved.
+
+```ts
+import { dl, rule } from "@lintai/sdk";
+import { resolveExportedDecl } from "@lintai/sdk/ts";
+
+const program = dl`
+	Decl write_decl(Entry, File, Name) descr [extensional()].
+	Decl write_owner_decl(Entry, File, Type) descr [extensional()].
+	Decl write_member(Entry, Member) descr [extensional()].
+	Decl operation_glob(Pattern) descr [extensional()].
+	Decl allowed(File).
+	allowed(File) :- ts.site(_, File), operation_glob(Pattern), lintai.glob(File, Pattern).
+	${resolveExportedDecl({
+		entries: "write_decl",
+		space: dl.name("value"),
+		kinds: [dl.name("function"), dl.name("variable")],
+		target: "write_value",
+		issue: "write_issue",
+		uncertain: "write_uncertain",
+	})}
+	${resolveExportedDecl({
+		entries: "write_owner_decl",
+		space: dl.name("type"),
+		kinds: [dl.name("interface"), dl.name("class")],
+		target: "write_owner",
+		issue: "write_owner_issue",
+		uncertain: "write_owner_uncertain",
+	})}
+	Decl write_target(Declaration).
+	write_target(D) :- write_value(_, D).
+	write_target(Member) :-
+		write_owner(E, Owner), write_member(E, Name), ts.declaration_member(Member, Owner, Name).
+	Decl write_member_found(Entry, Name).
+	write_member_found(E, Name) :-
+		write_owner(E, Owner), write_member(E, Name), ts.declaration_member(_, Owner, Name).
+
+	Decl write_variable(Declaration).
+	write_variable(D) :- write_target(D), ts.declaration(D, _, /variable).
+	Decl write_variable_module(Declaration, Module).
+	write_variable_module(D, M) :- write_decl(_, File, Name), ts.module_path(M, File),
+		ts.module_export(X, M, Name, /value), ts.export_target(X, D), write_variable(D).
+	Decl write_fn(Fn).
+	write_fn(Fn) :- write_variable(D), ts.declaration_initializer_fn(D, Fn).
+	Decl write_variable_classified(Declaration).
+	write_variable_classified(D) :- write_variable(D), ts.declaration_initializer_fn(D, _).
+	write_variable_classified(D) :- write_variable(D), ts.declaration_initializer_fn_incomplete(D, _).
+
+	Decl violation(Site, File).
+	violation(Site, File) :-
+		ts.call_declaration(Site, Target), write_target(Target), ts.site(Site, File), !allowed(File).
+	violation(Site, File) :-
+		ts.call_declaration(Site, Target), ts.declaration_fn(Target, Fn), write_fn(Fn),
+		ts.site(Site, File), !allowed(File).
+	violation(Site, File) :-
+		ts.call_edge(Site, Fn), write_fn(Fn), ts.site(Site, File), !allowed(File).
+	Decl unresolved(Module, Reason).
+	unresolved(M, Reason) :- write_decl(E, File, _), ts.module_path(M, File), write_issue(E, Reason).
+	unresolved(M, Reason) :- write_owner_decl(E, File, _), ts.module_path(M, File), write_owner_issue(E, Reason).
+	unresolved(M, "missing member") :- write_owner_decl(E, File, _), ts.module_path(M, File),
+		write_owner(E, Owner), write_member(E, Name), !write_member_found(E, Name).
+	unresolved(M, "unsupported variable initializer") :- write_variable_module(D, M), ts.declaration_initializer_fn_incomplete(D, _).
+	unresolved(M, "variable is not a function") :- write_variable_module(D, M), !write_variable_classified(D).
+`;
+
+// Configured writes, including const arrow and function-expression exports, are called only from operations.
+export default rule("semantic.writes-through-operations")
+	.version(5)
+	.facts(() => ({
+		write_decl: [
+			["insert", "src/store.ts", "insert"],
+			["insertExpression", "src/store.ts", "insertExpression"],
+			["insertSatisfies", "src/store.ts", "insertSatisfies"],
+			["insertAnnotated", "src/store.ts", "insertAnnotated"],
+			["insertMemo", "src/store.ts", "insertMemo"],
+		],
+		write_owner_decl: [],
+		write_member: [],
+		operation_glob: [["src/operations/**"]],
+	}))
+	.program(program)
+	.report("violation", "unresolved")
+	.message((row) =>
+		"Reason" in row
+			? `A configured write could not be resolved to an exported function, function variable, interface or class declaration: ${row.Reason}`
+			: `${row.File} calls a configured write outside the operation modules`,
+	);
+```
+
+The program is bound to a `const` because it interpolates helper fragments. The `.facts()` callback lists one `write_decl` row for each export of `src/store.ts`. A variable whose checked type is not callable has no initializer row and is reported as "variable is not a function".

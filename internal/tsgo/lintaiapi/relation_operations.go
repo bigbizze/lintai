@@ -5,13 +5,16 @@ func allSemanticOperations() semanticOperations {
 		functions: true, imports: true, calls: true, callDeclarations: true,
 		functionRefs: true, typeRefs: true, accesses: true, ambient: true,
 		suspensions: true, exports: true, signatures: true, declarationTypes: true,
-		typeStructure: true, sourceRecovery: true,
+		typeStructure: true, sourceRecovery: true, arguments: true, parameterBindings: true,
+		declarationInitializers: true, assertions: true,
+		parameterUses: true, argumentBindings: true, argumentFunctions: true,
 	}
 }
 
 // The groups keep the table below explicit while documenting shared roots.
-// Type rows need both signature and exported-declaration roots so that their
-// structure and locations do not depend on which root first exposed a type.
+// Type rows need signature, exported-declaration and assertion roots so that
+// their structure and locations do not depend on which root first exposed a
+// type. Every entry with typeStructure therefore also has assertions.
 var (
 	functionOperations        = semanticOperations{functions: true}
 	signatureOperations       = semanticOperations{functions: true, signatures: true}
@@ -26,20 +29,33 @@ var (
 	exportOperations = semanticOperations{exports: true}
 	typeOperations   = semanticOperations{
 		functions: true, exports: true, signatures: true, declarationTypes: true, typeStructure: true,
+		assertions: true,
 	}
 	declarationTypeOperations = semanticOperations{
 		functions: true, calls: true, callDeclarations: true, exports: true,
 		signatures: true, declarationTypes: true, typeStructure: true,
+		assertions: true,
 	}
 	siteOperations = semanticOperations{
 		functions: true, imports: true, calls: true, functionRefs: true, typeRefs: true,
-		accesses: true, ambient: true, suspensions: true, exports: true,
+		accesses: true, ambient: true, suspensions: true, exports: true, arguments: true,
+		assertions: true,
 	}
 	locationOperations = semanticOperations{
 		functions: true, imports: true, calls: true, callDeclarations: true, functionRefs: true,
 		typeRefs: true, accesses: true, ambient: true, suspensions: true, exports: true,
-		signatures: true, declarationTypes: true, typeStructure: true,
+		signatures: true, declarationTypes: true, typeStructure: true, arguments: true,
+		assertions: true,
 	}
+	argumentOperations               = semanticOperations{functions: true, calls: true, arguments: true}
+	parameterReferenceOperations     = semanticOperations{functions: true, calls: true, arguments: true, parameterBindings: true}
+	declarationInitializerOperations = semanticOperations{functions: true, exports: true, declarationInitializers: true}
+	assertionOperations              = semanticOperations{functions: true, assertions: true}
+	// Each callback binding family has its own flag, so existing relations
+	// never start it. Function arguments are bound when their fn_ref is recorded.
+	parameterUseOperations     = semanticOperations{functions: true, calls: true, parameterUses: true}
+	argumentBindingOperations  = semanticOperations{functions: true, calls: true, argumentBindings: true}
+	argumentFunctionOperations = semanticOperations{functions: true, calls: true, functionRefs: true, argumentFunctions: true}
 	// Maps may start at ordinary call declarations as well as export targets.
 	correspondenceOperations = semanticOperations{
 		functions: true, calls: true, callDeclarations: true, exports: true, sourceRecovery: true,
@@ -58,6 +74,8 @@ var relationOperations = map[string]semanticOperations{
 	"fn_container":                    functionOperations,
 	"fn_exported":                     functionOperations,
 	"fn_async":                        functionOperations,
+	"fn_owner":                        functionOperations,
+	"fn_attribution_unsupported":      functionOperations,
 	"site":                            siteOperations,
 	"site_owner":                      siteOperations,
 	"site_attribution_unsupported":    siteOperations,
@@ -86,17 +104,32 @@ var relationOperations = map[string]semanticOperations{
 	"import_opaque":                   importOperations,
 	"type_ref":                        {functions: true, typeRefs: true},
 	"type_ref_target":                 {functions: true, typeRefs: true},
+	"type_assertion":                  assertionOperations,
+	"type_assertion_const":            assertionOperations,
+	"type_assertion_operand":          assertionOperations,
+	"type_assertion_target":           typeOperations,
+	"type_assertion_source":           typeOperations,
 	"call_site":                       callOperations,
 	"call_edge":                       callOperations,
 	"external_call":                   callOperations,
 	"call_unresolved":                 callOperations,
 	"call_declaration":                callDeclarationOperations,
 	"call_declaration_incomplete":     callDeclarationOperations,
+	"call_arg":                        argumentOperations,
+	"call_args_incomplete":            argumentOperations,
+	"param_ref":                       parameterReferenceOperations,
+	"param_ref_unsupported":           parameterReferenceOperations,
+	"param_assigned":                  {functions: true, parameterBindings: true},
 	"declaration_member":              declarationOperations,
 	"fn_ref":                          {functions: true, functionRefs: true},
 	"fn_value_escape":                 callOperations,
 	"fn_value_escape_target":          callOperations,
 	"fn_value_escape_unknown":         callOperations,
+	"param_call":                      parameterUseOperations,
+	"param_escape":                    parameterUseOperations,
+	"call_arg_fn":                     argumentFunctionOperations,
+	"call_arg_param":                  argumentBindingOperations,
+	"call_arg_none":                   argumentBindingOperations,
 	"fn_signature":                    signatureOperations,
 	"signature_arity":                 signatureOperations,
 	"signature_param":                 typeOperations,
@@ -119,6 +152,7 @@ var relationOperations = map[string]semanticOperations{
 	"type_prop":                       typeOperations,
 	"type_prop_optional":              typeOperations,
 	"type_prop_readonly":              typeOperations,
+	"type_prop_visibility":            typeOperations,
 	"type_sig_param":                  typeOperations,
 	"type_sig_param_optional":         typeOperations,
 	"type_sig_param_rest":             typeOperations,
@@ -156,6 +190,10 @@ var relationOperations = map[string]semanticOperations{
 	"source_binding_source_decl":   correspondenceOperations,
 	"source_binding_incomplete":    correspondenceOperations,
 	"location":                     locationOperations,
+
+	// Initializers classify export-target variables without walkFacts.
+	"declaration_initializer_fn":            declarationInitializerOperations,
+	"declaration_initializer_fn_incomplete": declarationInitializerOperations,
 }
 
 func operationsForRelations(relations []string) semanticOperations {
@@ -182,11 +220,23 @@ func operationsForRelations(relations []string) semanticOperations {
 		operations.declarationTypes = operations.declarationTypes || demand.declarationTypes
 		operations.typeStructure = operations.typeStructure || demand.typeStructure
 		operations.sourceRecovery = operations.sourceRecovery || demand.sourceRecovery
+		operations.arguments = operations.arguments || demand.arguments
+		operations.parameterBindings = operations.parameterBindings || demand.parameterBindings
+		operations.declarationInitializers = operations.declarationInitializers || demand.declarationInitializers
+		operations.assertions = operations.assertions || demand.assertions
+		operations.parameterUses = operations.parameterUses || demand.parameterUses
+		operations.argumentBindings = operations.argumentBindings || demand.argumentBindings
+		operations.argumentFunctions = operations.argumentFunctions || demand.argumentFunctions
 	}
 	return operations
 }
 
+func (operations semanticOperations) needsParameterIndex() bool {
+	return operations.parameterBindings || operations.parameterUses || operations.argumentBindings
+}
+
 func (operations semanticOperations) needsWalkFacts() bool {
 	return operations.imports || operations.calls || operations.functionRefs || operations.typeRefs ||
-		operations.accesses || operations.ambient || operations.suspensions
+		operations.accesses || operations.ambient || operations.suspensions || operations.assertions ||
+		operations.arguments
 }

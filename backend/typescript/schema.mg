@@ -101,10 +101,35 @@ Decl fn_async(Fn)
     arg_report_support(Fn, "required")
   ].
 
+Decl fn_owner(Fn, Owner)
+  descr [
+    extensional(),
+    doc("Unique representable lexical/execution owner of the function's creation: collected function or primary module."),
+    arg(Fn, "Fn"),
+    arg_role(Fn, "entity"),
+    arg_report_support(Fn, "required"),
+    arg(Owner, "Owner"),
+    arg_role(Owner, "entity"),
+    arg_report_support(Owner, "required")
+  ].
+
+Decl fn_attribution_unsupported(Fn, Reason)
+  descr [
+    extensional(),
+    doc("No representable owner for the function's creation; /instance_construction or /unsupported_context."),
+    arg(Fn, "Fn"),
+    arg_role(Fn, "entity"),
+    arg_report_support(Fn, "required"),
+    arg(Reason, "Reason"),
+    arg_representation(Reason, "name"),
+    arg_allowed_name(Reason, "instance_construction"),
+    arg_allowed_name(Reason, "unsupported_context")
+  ].
+
 Decl site(Site, File)
   descr [
     extensional(),
-    doc("Primary syntax-event population defined in section 7.2."),
+    doc("Primary syntax-event population defined in section 7.2, including type assertion expressions and call arguments."),
     arg(Site, "Site"),
     arg_role(Site, "entity"),
     arg_report_support(Site, "required"),
@@ -413,6 +438,68 @@ Decl type_ref_target(Site, TargetFile)
     arg_role(TargetFile, "path")
   ].
 
+Decl type_assertion(Site, Form)
+  descr [
+    extensional(),
+    doc("Assertion expression in a primary file; /as, /angle_bracket, /non_null, /satisfies, /jsdoc_type or /jsdoc_satisfies."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Form, "Form"),
+    arg_representation(Form, "name"),
+    arg_allowed_name(Form, "as"),
+    arg_allowed_name(Form, "angle_bracket"),
+    arg_allowed_name(Form, "non_null"),
+    arg_allowed_name(Form, "satisfies"),
+    arg_allowed_name(Form, "jsdoc_type"),
+    arg_allowed_name(Form, "jsdoc_satisfies")
+  ].
+
+Decl type_assertion_const(Site)
+  descr [
+    extensional(),
+    doc("Const assertion; it has no target or source rows."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required")
+  ].
+
+Decl type_assertion_target(Site, Type)
+  descr [
+    extensional(),
+    doc("Known asserted type: written type, satisfies constraint or non-null result."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Type, "Type"),
+    arg_role(Type, "entity"),
+    arg_report_support(Type, "optional")
+  ].
+
+Decl type_assertion_source(Site, Type)
+  descr [
+    extensional(),
+    doc("Known operand type at the assertion, before the assertion applies."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Type, "Type"),
+    arg_role(Type, "entity"),
+    arg_report_support(Type, "optional")
+  ].
+
+Decl type_assertion_operand(Site, Inner)
+  descr [
+    extensional(),
+    doc("The operand of Site, without parentheses, is the assertion site Inner."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Inner, "Inner"),
+    arg_role(Inner, "entity"),
+    arg_report_support(Inner, "required")
+  ].
+
 Decl call_site(Site)
   descr [
     extensional(),
@@ -487,6 +574,73 @@ Decl call_declaration_incomplete(Site, Reason)
     arg_allowed_name(Reason, "unsupported")
   ].
 
+Decl call_arg(Site, Position, Arg)
+  descr [
+    extensional(),
+    doc("Argument at a known 0-based position of a call site; positions at and after a spread are not published."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Position, "Position"),
+    arg_representation(Position, "integer"),
+    arg(Arg, "Arg"),
+    arg_role(Arg, "entity"),
+    arg_report_support(Arg, "required")
+  ].
+
+Decl call_args_incomplete(Site, Reason)
+  descr [
+    extensional(),
+    doc("Argument list is not fully represented: /spread or /unsupported."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Reason, "Reason"),
+    arg_representation(Reason, "name"),
+    arg_allowed_name(Reason, "spread"),
+    arg_allowed_name(Reason, "unsupported")
+  ].
+
+Decl param_ref(Site, Fn, Position)
+  descr [
+    extensional(),
+    doc("Argument is a plain identifier bound to the parameter at Position of Fn; a binding, not a value claim."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Fn, "Fn"),
+    arg_role(Fn, "entity"),
+    arg_report_support(Fn, "required"),
+    arg(Position, "Position"),
+    arg_representation(Position, "integer")
+  ].
+
+Decl param_ref_unsupported(Site, Reason)
+  descr [
+    extensional(),
+    doc("Argument identifier can hold a parameter value that is not tracked: /alias, /destructured, /unresolved or /unsupported."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Reason, "Reason"),
+    arg_representation(Reason, "name"),
+    arg_allowed_name(Reason, "alias"),
+    arg_allowed_name(Reason, "destructured"),
+    arg_allowed_name(Reason, "unresolved"),
+    arg_allowed_name(Reason, "unsupported")
+  ].
+
+Decl param_assigned(Fn, Position)
+  descr [
+    extensional(),
+    doc("The parameter at Position of Fn is an assignment target or rebound somewhere in its file, or Fn (or a nested function) contains a direct eval call or with statement."),
+    arg(Fn, "Fn"),
+    arg_role(Fn, "entity"),
+    arg_report_support(Fn, "required"),
+    arg(Position, "Position"),
+    arg_representation(Position, "integer")
+  ].
+
 Decl declaration_member(Declaration, OwnerDeclaration, Name)
   descr [
     extensional(),
@@ -543,6 +697,75 @@ Decl fn_value_escape_unknown(Site)
     arg(Site, "Site"),
     arg_role(Site, "entity"),
     arg_report_support(Site, "required")
+  ].
+
+Decl param_call(Site, Fn, Index)
+  descr [
+    extensional(),
+    doc("Unresolved invocation whose callee is eligible parameter Index of Fn. The site also has call_unresolved. Index excludes a this parameter."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Fn, "Fn"),
+    arg_role(Fn, "entity"),
+    arg_report_support(Fn, "required"),
+    arg(Index, "Index"),
+    arg_representation(Index, "integer")
+  ].
+
+Decl param_escape(Site, Fn, Index)
+  descr [
+    extensional(),
+    doc("Function-valued argument transfer (fn_value_escape) whose value is eligible parameter Index of Fn."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Fn, "Fn"),
+    arg_role(Fn, "entity"),
+    arg_report_support(Fn, "required"),
+    arg(Index, "Index"),
+    arg_representation(Index, "integer")
+  ].
+
+Decl call_arg_fn(Site, Index, Ref)
+  descr [
+    extensional(),
+    doc("At call_edge Site, runtime argument Index is a definite collected function. Ref is the fn_ref site of that argument."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Index, "Index"),
+    arg_representation(Index, "integer"),
+    arg(Ref, "Ref"),
+    arg_role(Ref, "entity"),
+    arg_report_support(Ref, "required")
+  ].
+
+Decl call_arg_param(Site, Index, Fn, ParamIndex)
+  descr [
+    extensional(),
+    doc("At call_edge Site, runtime argument Index is eligible parameter ParamIndex of Fn, which encloses the call."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Index, "Index"),
+    arg_representation(Index, "integer"),
+    arg(Fn, "Fn"),
+    arg_role(Fn, "entity"),
+    arg_report_support(Fn, "required"),
+    arg(ParamIndex, "ParamIndex"),
+    arg_representation(ParamIndex, "integer")
+  ].
+
+Decl call_arg_none(Site, Index)
+  descr [
+    extensional(),
+    doc("At call_edge Site, runtime argument Index is absent, null or undefined."),
+    arg(Site, "Site"),
+    arg_role(Site, "entity"),
+    arg_report_support(Site, "required"),
+    arg(Index, "Index"),
+    arg_representation(Index, "integer")
   ].
 
 Decl fn_signature(Fn, Signature)
@@ -796,7 +1019,7 @@ Decl type_param_name(Type, Name)
 Decl type_prop(Type, Name, PropertyType)
   descr [
     extensional(),
-    doc("Represented anonymous-object property; omitted class/interface members are explicitly marked."),
+    doc("Property of an anonymous object type, or of a class or interface with no type parameters or arguments whose declarations are all in workspace source. Methods are listed only for anonymous object types; omitted members are marked in type_incomplete."),
     arg(Type, "Type"),
     arg_role(Type, "entity"),
     arg_report_support(Type, "optional"),
@@ -824,6 +1047,20 @@ Decl type_prop_readonly(Type, Name)
     arg_role(Type, "entity"),
     arg_report_support(Type, "optional"),
     arg(Name, "Name")
+  ].
+
+Decl type_prop_visibility(Type, Name, Visibility)
+  descr [
+    extensional(),
+    doc("Visibility of a non-public class property in represented structure: /private or /protected. Absent for public properties and interface or anonymous object properties."),
+    arg(Type, "Type"),
+    arg_role(Type, "entity"),
+    arg_report_support(Type, "optional"),
+    arg(Name, "Name"),
+    arg(Visibility, "Visibility"),
+    arg_representation(Visibility, "name"),
+    arg_allowed_name(Visibility, "private"),
+    arg_allowed_name(Visibility, "protected")
   ].
 
 Decl type_sig_param(Type, Position, ParameterType)
@@ -877,7 +1114,7 @@ Decl type_sig_returns(Type, ReturnType)
 Decl type_incomplete(Type, Reason)
   descr [
     extensional(),
-    doc("/truncated, /unsupported, /signatures, /constraint, /conflict or /members_omitted."),
+    doc("/truncated, /unsupported, /signatures, /constraint, /conflict, /members_omitted, /methods_omitted, /external_members or /unresolved."),
     arg(Type, "Type"),
     arg_role(Type, "entity"),
     arg_report_support(Type, "optional"),
@@ -888,7 +1125,10 @@ Decl type_incomplete(Type, Reason)
     arg_allowed_name(Reason, "signatures"),
     arg_allowed_name(Reason, "constraint"),
     arg_allowed_name(Reason, "conflict"),
-    arg_allowed_name(Reason, "members_omitted")
+    arg_allowed_name(Reason, "members_omitted"),
+    arg_allowed_name(Reason, "methods_omitted"),
+    arg_allowed_name(Reason, "external_members"),
+    arg_allowed_name(Reason, "unresolved")
   ].
 
 Decl type_display(Type, Text)
@@ -1012,6 +1252,34 @@ Decl declaration_fn(Declaration, Fn)
     arg(Fn, "Fn"),
     arg_role(Fn, "entity"),
     arg_report_support(Fn, "required")
+  ].
+
+Decl declaration_initializer_fn(Declaration, Fn)
+  descr [
+    extensional(),
+    doc("Const-like variable declaration whose direct initializer, without parentheses and satisfies, is the collected function."),
+    arg(Declaration, "Declaration"),
+    arg_role(Declaration, "entity"),
+    arg_report_support(Declaration, "optional"),
+    arg(Fn, "Fn"),
+    arg_role(Fn, "entity"),
+    arg_report_support(Fn, "required")
+  ].
+
+Decl declaration_initializer_fn_incomplete(Declaration, Reason)
+  descr [
+    extensional(),
+    doc("Variable declaration can hold a function value that is not linked: /call, /reference, /assertion, /mutable or /unsupported."),
+    arg(Declaration, "Declaration"),
+    arg_role(Declaration, "entity"),
+    arg_report_support(Declaration, "optional"),
+    arg(Reason, "Reason"),
+    arg_representation(Reason, "name"),
+    arg_allowed_name(Reason, "call"),
+    arg_allowed_name(Reason, "reference"),
+    arg_allowed_name(Reason, "assertion"),
+    arg_allowed_name(Reason, "mutable"),
+    arg_allowed_name(Reason, "unsupported")
   ].
 
 Decl module_export(Export, Module, Name, Space)

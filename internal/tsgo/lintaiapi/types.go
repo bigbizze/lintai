@@ -42,18 +42,27 @@ const (
 
 // Reasons of type_incomplete.
 const (
-	IncompleteTruncated      = "truncated"
-	IncompleteUnsupported    = "unsupported"
-	IncompleteSignatures     = "signatures"
-	IncompleteConstraint     = "constraint"
-	IncompleteConflict       = "conflict"
-	IncompleteMembersOmitted = "members_omitted"
+	IncompleteTruncated       = "truncated"
+	IncompleteUnsupported     = "unsupported"
+	IncompleteSignatures      = "signatures"
+	IncompleteConstraint      = "constraint"
+	IncompleteConflict        = "conflict"
+	IncompleteMembersOmitted  = "members_omitted"
+	IncompleteMethodsOmitted  = "methods_omitted"
+	IncompleteExternalMembers = "external_members"
+	IncompleteUnresolved      = "unresolved"
 )
 
 // Marks of a tuple element or a signature parameter.
 const (
 	MarkOptional = "optional"
 	MarkRest     = "rest"
+)
+
+// Visibilities of non-public class properties.
+const (
+	VisibilityPrivate   = "private"
+	VisibilityProtected = "protected"
 )
 
 const (
@@ -77,10 +86,11 @@ type TypeLiteral struct {
 }
 
 type TypeProp struct {
-	Name     string
-	Type     string
-	Optional bool
-	Readonly bool
+	Name       string
+	Type       string
+	Optional   bool
+	Readonly   bool
+	Visibility string
 }
 
 // TypeFact is one type entity. Its ID is derived from the canonical key of
@@ -150,10 +160,11 @@ type typeShape struct {
 }
 
 type shapeProp struct {
-	name     string
-	t        *checker.Type
-	optional bool
-	readonly bool
+	name       string
+	t          *checker.Type
+	optional   bool
+	readonly   bool
+	visibility string
 }
 
 // emitFunctionType records the facts of a parameter or return type and of
@@ -168,17 +179,13 @@ func (e *extractor) emitFunctionType(root *checker.Type, origin observationOrigi
 	if !e.operations.typeStructure {
 		return e.typeID(root)
 	}
+	activeIDs := make(map[string]struct{})
 	var visit func(t *checker.Type)
 	visit = func(t *checker.Type) {
-		if !e.validateOrigin(origin, "type contribution", nil) {
-			return
-		}
 		// A checker type is one observation, even when several roots reach it.
-		// Mark it before descending so recursive types terminate as well.
 		if _, ok := e.typeFactSeen[t]; ok {
 			return
 		}
-		e.typeFactSeen[t] = struct{}{}
 		e.typeStructureVisits++
 		id := e.typeID(t)
 		display := e.typeDisplay(t, nil)
@@ -190,11 +197,21 @@ func (e *extractor) emitFunctionType(root *checker.Type, origin observationOrigi
 			*existing = mergeTypeFact(*existing, *e.newTypeFact(t, id, display))
 		}
 		if e.isTruncated(t) {
+			e.typeFactSeen[t] = struct{}{}
 			return
 		}
+		// Break instantiation cycles whose steps mint fresh checker types with the
+		// same ID, while still descending into non-ancestor same-ID types so their
+		// nested differences merge regardless of visit order.
+		if _, ok := activeIDs[id]; ok {
+			return
+		}
+		e.typeFactSeen[t] = struct{}{}
+		activeIDs[id] = struct{}{}
 		for _, child := range e.typeShapeOf(t).children() {
 			visit(child)
 		}
+		delete(activeIDs, id)
 	}
 	visit(root)
 	return e.typeID(root)
@@ -233,6 +250,9 @@ func (s *typeShape) children() []*checker.Type {
 
 func (e *extractor) newTypeFact(t *checker.Type, id string, display string) *TypeFact {
 	shape := e.typeShapeOf(t)
+	if slices.Contains(shape.incomplete, IncompleteUnresolved) {
+		display = "unresolved"
+	}
 	fact := &TypeFact{
 		ID:      id,
 		Named:   shape.named,
@@ -250,10 +270,12 @@ func (e *extractor) newTypeFact(t *checker.Type, id string, display string) *Typ
 	if e.isTruncated(t) {
 		fact.Kind = TypeKindOther
 		fact.Incomplete = []string{IncompleteTruncated}
-		if slices.Contains(shape.incomplete, IncompleteMembersOmitted) {
-			fact.Incomplete = append(fact.Incomplete, IncompleteMembersOmitted)
-			slices.Sort(fact.Incomplete)
+		for _, reason := range []string{IncompleteMembersOmitted, IncompleteExternalMembers} {
+			if slices.Contains(shape.incomplete, reason) {
+				fact.Incomplete = append(fact.Incomplete, reason)
+			}
 		}
+		slices.Sort(fact.Incomplete)
 		return fact
 	}
 	fact.Kind = shape.kind
@@ -273,7 +295,7 @@ func (e *extractor) newTypeFact(t *checker.Type, id string, display string) *Typ
 	slices.Sort(fact.Members)
 	fact.Members = slices.Compact(fact.Members)
 	for _, prop := range shape.props {
-		fact.Props = append(fact.Props, TypeProp{Name: prop.name, Type: e.typeID(prop.t), Optional: prop.optional, Readonly: prop.readonly})
+		fact.Props = append(fact.Props, TypeProp{Name: prop.name, Type: e.typeID(prop.t), Optional: prop.optional, Readonly: prop.readonly, Visibility: prop.visibility})
 	}
 	if shape.kind == TypeKindFunction {
 		for _, param := range shape.sigParams {
@@ -318,7 +340,8 @@ func (e *extractor) typeLocation(t *checker.Type) *SourceLocation {
 		return nil
 	}
 	file := ast.GetSourceFileOfNode(shape.nameDecl)
-	if file == nil || file.IsDeclarationFile || !isWithinRoot(e.workspaceRoot, file.FileName().AsString()) || e.relativePath(file.FileName().AsString()) != shape.origin {
+	info := e.fileInfo(file)
+	if shape.originKind != OriginKindSourceFile || info.class != fileWorkspaceSource || info.physical != shape.origin {
 		return nil
 	}
 	nameNode := ast.GetNameOfDeclaration(shape.nameDecl)
@@ -548,6 +571,9 @@ var keywordTypeKinds = []struct {
 // classifyType applies the classification of the structural type facts
 // spec, section 4.2. The first matching case wins.
 func (e *extractor) classifyType(t *checker.Type) *typeShape {
+	if unresolvedType(t) {
+		return &typeShape{kind: TypeKindOther, otherKey: jsonQuote("unresolved"), incomplete: []string{IncompleteUnresolved}}
+	}
 	flags := t.Flags()
 	for _, item := range keywordTypeKinds {
 		if flags&item.flag != 0 {
@@ -577,6 +603,19 @@ func (e *extractor) classifyType(t *checker.Type) *typeShape {
 	return shape
 }
 
+// unresolvedType matches the checker's error and unresolved intrinsic types
+// and its isErrorType alias rule.
+func unresolvedType(t *checker.Type) bool {
+	if t.Flags()&checker.TypeFlagsAny == 0 {
+		return false
+	}
+	if t.Alias() != nil {
+		return true
+	}
+	name := t.AsIntrinsicType().IntrinsicName()
+	return name == "error" || name == "unresolved"
+}
+
 func literalShape(t *checker.Type) *typeShape {
 	switch value := t.AsLiteralType().Value().(type) {
 	case string:
@@ -600,7 +639,18 @@ func literalKey(kind string, value string) string {
 	return jsonList(jsonQuote("lit"), jsonQuote(kind), jsonQuote(value))
 }
 
+// jsonQuote returns the JSON string encoding of value without HTML escaping.
+// Printable ASCII without quotes or backslashes encodes as itself.
 func jsonQuote(value string) string {
+	for i := 0; i < len(value); i++ {
+		if c := value[i]; c < 0x20 || c > 0x7e || c == '"' || c == '\\' {
+			return jsonEncodeString(value)
+		}
+	}
+	return `"` + value + `"`
+}
+
+func jsonEncodeString(value string) string {
 	var buffer bytes.Buffer
 	encoder := json.NewEncoder(&buffer)
 	encoder.SetEscapeHTML(false)
@@ -660,26 +710,24 @@ func (e *extractor) structureShape(shape *typeShape, t *checker.Type) {
 		shape.argMarks = marks
 	case flags&checker.TypeFlagsObject != 0 && isClassOrInterface(t):
 		shape.kind = TypeKindObject
-		if shape.named {
-			shape.incomplete = append(shape.incomplete, IncompleteMembersOmitted)
-			return
-		}
 		target := t
 		if objectFlags&checker.ObjectFlagsReference != 0 && t.Target() != nil {
 			target = t.Target()
 		}
-		if !e.nameShape(shape, target.Symbol()) {
-			e.setOther(shape, t)
-			return
-		}
-		shape.incomplete = append(shape.incomplete, IncompleteMembersOmitted)
-		if objectFlags&checker.ObjectFlagsReference != 0 {
-			args := e.checker.GetTypeArguments(t)
-			if declared := len(target.AsInterfaceType().TypeParameters()); len(args) > declared {
-				args = args[:declared]
+		if !shape.named {
+			if !e.nameShape(shape, target.Symbol()) {
+				e.setOther(shape, t)
+				return
 			}
-			shape.args = args
+			if objectFlags&checker.ObjectFlagsReference != 0 {
+				args := e.checker.GetTypeArguments(t)
+				if declared := len(target.AsInterfaceType().TypeParameters()); len(args) > declared {
+					args = args[:declared]
+				}
+				shape.args = args
+			}
 		}
+		e.classOrInterfaceShape(shape, t, target)
 	case flags&checker.TypeFlagsObject != 0 && objectFlags&checker.ObjectFlagsAnonymous != 0 && objectFlags&(checker.ObjectFlagsMapped|checker.ObjectFlagsReverseMapped) == 0:
 		e.anonymousObjectShape(shape, t)
 	default:
@@ -727,24 +775,234 @@ func (e *extractor) anonymousObjectShape(shape *typeShape, t *checker.Type) {
 	}
 	shape.kind = TypeKindObject
 	for _, property := range properties {
-		name := property.Name()
-		if isInternalSymbolName(name) {
+		if isInternalSymbolName(property.Name()) {
 			continue
 		}
-		optional := property.Flags()&ast.SymbolFlagsOptional != 0
-		propertyType := e.checker.GetTypeOfSymbol(property)
-		if optional {
-			propertyType = e.checker.RemoveMissingOrUndefinedType(propertyType)
-		}
-		shape.props = append(shape.props, shapeProp{name: name, t: propertyType, optional: optional, readonly: e.checker.IsReadonlySymbol(property)})
+		shape.props = append(shape.props, e.propertyShape(property))
 	}
-	slices.SortFunc(shape.props, func(a, b shapeProp) int { return strings.Compare(a.name, b.name) })
+	sortProps(shape.props)
 	shape.callSigs = calls
 	shape.ctorSigs = constructs
 	shape.indexInfos = indexInfos
 	if len(calls) > 0 || len(constructs) > 0 || len(indexInfos) > 0 {
 		shape.incomplete = append(shape.incomplete, IncompleteSignatures)
 	}
+}
+
+// classOrInterfaceShape lists the properties of a class or interface that
+// has no type parameters or type arguments and whose declarations are all in
+// workspace source. Methods are not listed. If any inherited base does not
+// resolve, resolved properties are still listed alongside /members_omitted.
+// Another class or interface gets /external_members when every declaration is
+// in a default library or dependency file, and /members_omitted otherwise.
+// The properties are not part of the key, so they do not change the type ID.
+func (e *extractor) classOrInterfaceShape(shape *typeShape, t *checker.Type, target *checker.Type) {
+	var declarations []*ast.Node
+	if symbol := target.Symbol(); symbol != nil {
+		declarations = symbol.Declarations()
+	}
+	declared := target.AsInterfaceType()
+	expand := len(declarations) > 0 && len(declared.TypeParameters()) == 0 && len(declared.OuterTypeParameters()) == 0
+	if expand && t.ObjectFlags()&checker.ObjectFlagsReference != 0 {
+		expand = len(e.checker.GetTypeArguments(t)) == 0
+	}
+	external := len(declarations) > 0
+	for _, declaration := range declarations {
+		class := e.fileInfo(ast.GetSourceFileOfNode(declaration)).class
+		if class == fileWorkspaceSource {
+			for parent := declaration.Parent; parent != nil; parent = parent.Parent {
+				if ast.IsModuleDeclaration(parent) && (ast.IsStringLiteral(parent.Name()) || ast.IsGlobalScopeAugmentation(parent)) {
+					class = 0
+					break
+				}
+			}
+		}
+		expand = expand && class == fileWorkspaceSource
+		external = external && (class == filePackage || class == fileLib)
+	}
+	if !expand {
+		if external {
+			shape.incomplete = append(shape.incomplete, IncompleteExternalMembers)
+		} else {
+			shape.incomplete = append(shape.incomplete, IncompleteMembersOmitted)
+		}
+		return
+	}
+	methods, data := false, e.hasUnresolvedBase(target)
+	for _, property := range e.checker.GetPropertiesOfType(t) {
+		switch {
+		case property.Flags()&ast.SymbolFlagsMethod != 0:
+			methods = true
+		case isInternalSymbolName(property.Name()):
+			data = true
+		default:
+			prop := e.propertyShape(property)
+			prop.visibility = propertyVisibility(property)
+			shape.props = append(shape.props, prop)
+		}
+	}
+	sortProps(shape.props)
+	switch {
+	case data:
+		shape.incomplete = append(shape.incomplete, IncompleteMembersOmitted)
+	case methods:
+		shape.incomplete = append(shape.incomplete, IncompleteMethodsOmitted)
+	}
+	if len(e.checker.GetSignaturesOfType(t, checker.SignatureKindCall)) > 0 ||
+		len(e.checker.GetSignaturesOfType(t, checker.SignatureKindConstruct)) > 0 ||
+		len(e.checker.GetIndexInfosOfType(t)) > 0 {
+		shape.incomplete = append(shape.incomplete, IncompleteSignatures)
+	}
+}
+
+// hasUnresolvedBase reports whether a class or interface, or a base that it
+// inherits from, has an extends clause with no base type. The checker drops a
+// base type that does not resolve, so the type would otherwise look complete
+// without the members of that base.
+func (e *extractor) hasUnresolvedBase(t *checker.Type) bool {
+	if result, ok := e.unresolvedBases[t]; ok {
+		return result
+	}
+	result, _ := e.checkUnresolvedBase(t, make(map[*checker.Type]bool))
+	if e.unresolvedBases == nil {
+		e.unresolvedBases = make(map[*checker.Type]bool)
+	}
+	e.unresolvedBases[t] = result
+	return result
+}
+
+func (e *extractor) checkUnresolvedBase(t *checker.Type, seen map[*checker.Type]bool) (bool, bool) {
+	if t == nil {
+		return false, false
+	}
+	if unresolvedType(t) {
+		return true, false
+	}
+	if result, ok := e.unresolvedBases[t]; ok {
+		return result, false
+	}
+	if seen[t] {
+		return false, true
+	}
+	seen[t] = true
+	checkAny := func(types []*checker.Type) (bool, bool) {
+		cycled := false
+		for _, item := range types {
+			found, itemCycled := e.checkUnresolvedBase(item, seen)
+			if found {
+				return true, false
+			}
+			cycled = cycled || itemCycled
+		}
+		return false, cycled
+	}
+	memoize := func(result, cycled bool) (bool, bool) {
+		if result || !cycled {
+			if e.unresolvedBases == nil {
+				e.unresolvedBases = make(map[*checker.Type]bool)
+			}
+			e.unresolvedBases[t] = result
+		}
+		return result, cycled
+	}
+	if t.Flags()&checker.TypeFlagsIntersection != 0 {
+		return memoize(checkAny(t.Types()))
+	}
+	if t.ObjectFlags()&checker.ObjectFlagsMapped != 0 {
+		var sources []*checker.Type
+		if alias := t.Alias(); alias != nil {
+			if args := alias.TypeArguments(); len(args) > 0 {
+				sources = append(sources, args...)
+			} else if sym := alias.Symbol(); sym != nil {
+				for _, decl := range sym.Declarations() {
+					if !ast.IsTypeAliasDeclaration(decl) || decl.Type() == nil {
+						continue
+					}
+					rhs := ast.SkipTypeParentheses(decl.Type())
+					sources = append(sources, e.checker.GetTypeFromTypeNode(rhs))
+					if ast.IsTypeReferenceNode(rhs) {
+						for _, argNode := range rhs.TypeArguments() {
+							sources = append(sources, e.checker.GetTypeFromTypeNode(argNode))
+						}
+					}
+				}
+			}
+		}
+		if constraint := t.AsMappedType().ConstraintType(); constraint != nil && constraint.Flags()&checker.TypeFlagsIndex != 0 {
+			sources = append(sources, constraint.AsIndexType().Target())
+		}
+		if symbol := t.Symbol(); symbol != nil {
+			for _, declaration := range symbol.Declarations() {
+				if !ast.IsMappedTypeNode(declaration) {
+					continue
+				}
+				tp := declaration.AsMappedTypeNode().TypeParameter
+				if tp == nil {
+					continue
+				}
+				constraint := tp.AsTypeParameterDeclaration().Constraint
+				if constraint != nil && ast.IsTypeOperatorNode(constraint) && constraint.AsTypeOperatorNode().Operator == ast.KindKeyOfKeyword && constraint.Type() != nil {
+					sources = append(sources, e.checker.GetTypeFromTypeNode(constraint.Type()))
+				}
+			}
+		}
+		return memoize(checkAny(sources))
+	}
+	if t.ObjectFlags()&checker.ObjectFlagsReference != 0 && t.Target() != nil && t.Target() != t {
+		return memoize(e.checkUnresolvedBase(t.Target(), seen))
+	}
+	if t.ObjectFlags()&checker.ObjectFlagsClassOrInterface == 0 {
+		return false, false
+	}
+	clauses := 0
+	if symbol := t.Symbol(); symbol != nil {
+		for _, declaration := range symbol.Declarations() {
+			switch {
+			case ast.IsInterfaceDeclaration(declaration):
+				clauses += len(ast.GetExtendsHeritageClauseElements(declaration))
+			case ast.IsClassLike(declaration):
+				if ext := ast.GetClassExtendsHeritageElement(declaration); ext != nil {
+					expr := ext.Expression()
+					if expr == nil || ast.SkipParentheses(expr).Kind != ast.KindNullKeyword {
+						clauses++
+					}
+				}
+			}
+		}
+	}
+	bases := e.checker.GetBaseTypes(t)
+	if len(bases) < clauses {
+		return memoize(true, false)
+	}
+	return memoize(checkAny(bases))
+}
+
+// propertyShape returns the type and marks of an object type property. An
+// optional property has its type without the undefined that optionality adds.
+func (e *extractor) propertyShape(property *ast.Symbol) shapeProp {
+	optional := property.Flags()&ast.SymbolFlagsOptional != 0
+	propertyType := e.checker.GetTypeOfSymbol(property)
+	if optional {
+		propertyType = e.checker.RemoveMissingOrUndefinedType(propertyType)
+	}
+	return shapeProp{name: property.Name(), t: propertyType, optional: optional, readonly: e.checker.IsReadonlySymbol(property)}
+}
+
+// propertyVisibility returns VisibilityPrivate or VisibilityProtected for a
+// non-public class member, and "" otherwise.
+func propertyVisibility(property *ast.Symbol) string {
+	flags := checker.GetDeclarationModifierFlagsFromSymbol(property)
+	switch {
+	case flags&ast.ModifierFlagsPrivate != 0:
+		return VisibilityPrivate
+	case flags&ast.ModifierFlagsProtected != 0:
+		return VisibilityProtected
+	}
+	return ""
+}
+
+func sortProps(props []shapeProp) {
+	slices.SortFunc(props, func(a, b shapeProp) int { return strings.Compare(a.name, b.name) })
 }
 
 // setOther makes a shape /other. The key has the text of the type and the
@@ -862,7 +1120,7 @@ func (e *extractor) declarationOrigin(decl *ast.Node) (string, string) {
 	if file == nil {
 		return "", ""
 	}
-	return OriginKindSourceFile, e.relativePath(file.FileName().AsString())
+	return OriginKindSourceFile, e.fileInfo(file).physical
 }
 
 func (e *extractor) declarationIDs(declarations []*ast.Node) []string {
@@ -918,61 +1176,6 @@ func (e *extractor) sortedTypeFacts() []TypeFact {
 		result = append(result, *fact)
 	}
 	slices.SortFunc(result, func(a, b TypeFact) int { return strings.Compare(a.ID, b.ID) })
-	return result
-}
-
-// keepReachableTypes removes type facts unreachable from retained function
-// signatures and declaration types.
-func keepReachableTypes(snap *Snapshot) {
-	index := make(map[string]*TypeFact, len(snap.Types))
-	for i := range snap.Types {
-		index[snap.Types[i].ID] = &snap.Types[i]
-	}
-	reached := make(map[string]struct{}, len(snap.Types))
-	var visit func(id string)
-	visit = func(id string) {
-		if id == "" {
-			return
-		}
-		if _, ok := reached[id]; ok {
-			return
-		}
-		reached[id] = struct{}{}
-		fact := index[id]
-		if fact == nil {
-			return
-		}
-		for _, child := range fact.children() {
-			visit(child)
-		}
-	}
-	for _, fn := range snap.Functions {
-		if fn.Signature != nil {
-			visit(fn.Signature.ReturnType)
-			for _, param := range fn.Signature.ParameterTypes {
-				visit(param)
-			}
-		}
-	}
-	for _, declaration := range snap.Declarations {
-		for _, value := range declaration.Types {
-			visit(value.Type)
-		}
-	}
-	snap.Types = slices.DeleteFunc(snap.Types, func(item TypeFact) bool {
-		_, ok := reached[item.ID]
-		return !ok
-	})
-}
-
-func (f *TypeFact) children() []string {
-	result := slices.Concat(f.Args, f.Members, f.SigParams)
-	for _, prop := range f.Props {
-		result = append(result, prop.Type)
-	}
-	if f.SigReturns != "" {
-		result = append(result, f.SigReturns)
-	}
 	return result
 }
 

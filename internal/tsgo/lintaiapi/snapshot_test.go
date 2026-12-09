@@ -565,7 +565,8 @@ export function main() { return shared(); }
 `,
 		"lib/src/index.ts": `export function lib() { return 4; }
 `,
-		"tools/run.ts": `export function run() { return 5; }
+		"tools/run.ts": `import { build } from "../app/scripts/build";
+export function run() { return build(); }
 `,
 	})
 
@@ -583,9 +584,36 @@ export function main() { return shared(); }
 		for _, item := range snapshot.Modules {
 			paths = append(paths, item.Path)
 		}
+		functions := make(map[string]string, len(snapshot.Functions))
 		for _, item := range snapshot.Functions {
 			if !slices.Contains(paths, item.FilePath) {
 				t.Fatalf("function %s is in %s, which is not a module", item.Name, item.FilePath)
+			}
+			functions[item.SemanticKey] = item.Name
+		}
+		hasFunction := func(key string) bool {
+			_, ok := functions[key]
+			return ok
+		}
+		for _, item := range snapshot.CallEdges {
+			if !hasFunction(item.ToSemanticKey) {
+				t.Fatalf("CallEdge %s targets non-collected function %s", item.SemanticKey, item.ToSemanticKey)
+			}
+		}
+		for _, item := range snapshot.Declarations {
+			if item.Function != "" && !hasFunction(item.Function) {
+				t.Fatalf("DeclarationFact %s references non-collected function %s", item.ID, item.Function)
+			}
+		}
+		if tsconfigFiles {
+			foundBuildUnresolved := false
+			for _, item := range snapshot.CallsUnresolved {
+				if item.FromPath == "tools/run.ts" && !item.FromModule && functions[item.FromSemanticKey] == "run" {
+					foundBuildUnresolved = true
+				}
+			}
+			if !foundBuildUnresolved {
+				t.Fatalf("expected build() call in tools/run.ts to be unresolved in tsconfig mode, got %+v", snapshot.CallsUnresolved)
 			}
 		}
 		return paths
@@ -711,51 +739,6 @@ func TestCompilerMembershipInventoryDemand(t *testing.T) {
 	if _, err := BuildSnapshot(context.Background(), req); err == nil {
 		t.Fatal("membership demand accepted malformed reached inventory")
 	}
-}
-
-func moduleKeys(snapshot *Snapshot) []string {
-	keys := make([]string, 0, len(snapshot.Modules))
-	for _, item := range snapshot.Modules {
-		keys = append(keys, item.SemanticKey)
-	}
-	slices.Sort(keys)
-	return keys
-}
-
-func functionKeys(snapshot *Snapshot) []string {
-	keys := make([]string, 0, len(snapshot.Functions))
-	for _, item := range snapshot.Functions {
-		keys = append(keys, item.SemanticKey)
-	}
-	slices.Sort(keys)
-	return keys
-}
-
-func importKeys(snapshot *Snapshot) []string {
-	keys := make([]string, 0, len(snapshot.ImportEdges))
-	for _, item := range snapshot.ImportEdges {
-		keys = append(keys, item.SemanticKey)
-	}
-	slices.Sort(keys)
-	return keys
-}
-
-func callKeys(snapshot *Snapshot) []string {
-	keys := make([]string, 0, len(snapshot.CallEdges))
-	for _, item := range snapshot.CallEdges {
-		keys = append(keys, item.SemanticKey)
-	}
-	slices.Sort(keys)
-	return keys
-}
-
-func typeRefKeys(snapshot *Snapshot) []string {
-	keys := make([]string, 0, len(snapshot.TypeRefs))
-	for _, item := range snapshot.TypeRefs {
-		keys = append(keys, item.SemanticKey)
-	}
-	slices.Sort(keys)
-	return keys
 }
 
 func typeDisplay(snapshot *Snapshot, id string) string {

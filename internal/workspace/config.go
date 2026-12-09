@@ -25,6 +25,9 @@ type WorkspaceConfig struct {
 	Sources      []string
 	Producers    map[string]ProducerConfig
 	Observations observe.Set
+	// Locations indexes the rule tables and [rules].entries of the file.
+	// It is not part of the policy.
+	Locations ConfigLocations
 }
 
 type RulePolicy struct {
@@ -92,6 +95,7 @@ func LoadWorkspaceConfig(path string, optional bool) (WorkspaceConfig, error) {
 	if err := decodeWorkspaceTOML(string(contents), &result); err != nil {
 		return WorkspaceConfig{}, fmt.Errorf("config %s: %w", path, err)
 	}
+	result.Locations = indexConfigLocations(configLocationFile(absolute), contents)
 	return result, nil
 }
 

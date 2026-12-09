@@ -1,6 +1,7 @@
 package lintaiapi
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -70,17 +72,19 @@ type Module struct {
 }
 
 type Function struct {
-	EntityID         string
-	SemanticKey      string
-	Name             string
-	Kind             string
-	FilePath         string
-	ContainerName    string
-	IsExported       bool
-	IsAsync          bool
-	Signature        *FunctionSignatureObservation
-	SignatureOmitted bool
-	Range            SourceLocation
+	EntityID          string
+	SemanticKey       string
+	Name              string
+	Kind              string
+	FilePath          string
+	ContainerName     string
+	IsExported        bool
+	IsAsync           bool
+	Signature         *FunctionSignatureObservation
+	SignatureOmitted  bool
+	Owner             string
+	UnsupportedReason string
+	Range             SourceLocation
 }
 
 type SuspensionSite struct {
@@ -101,6 +105,29 @@ type Access struct {
 type FunctionEscape struct {
 	Site, Target string
 	Unknown      bool
+}
+
+// CallArgument is one argument of a call site at a known position.
+type CallArgument struct {
+	Call     string
+	Position int
+	Site     string
+}
+
+type CallArgumentsIncomplete struct{ Call, Reason string }
+
+// ParameterReference is an argument identifier bound to a parameter.
+type ParameterReference struct {
+	Site     string
+	Function string
+	Position int
+}
+
+type ParameterReferenceUnsupported struct{ Site, Reason string }
+
+type ParameterAssignment struct {
+	Function string
+	Position int
 }
 
 type FunctionSignatureObservation struct {
@@ -124,6 +151,10 @@ type DeclarationFact struct {
 	TypeSubjects     []string
 	TypeIncomplete   []DeclarationTypeUncertainty
 	Location         SourceLocation
+
+	// Initializer is the collected function of a direct variable initializer.
+	Initializer           string
+	InitializerIncomplete string
 }
 
 // SourceEndpointFact is metadata in the separate correspondence domain.
@@ -343,6 +374,18 @@ type TypeRef struct {
 	Range       SourceLocation
 }
 
+// TypeAssertion is one assertion expression in a primary file.
+type TypeAssertion struct {
+	Site  string
+	Form  string
+	Const bool
+	// Target and Source are type IDs, or "" when the type is not known.
+	Target string
+	Source string
+	// Operand is the site ID of the assertion that is the operand, or "".
+	Operand string
+}
+
 type Snapshot struct {
 	// SourceDigests identifies the decoded compiler text from which locations were computed.
 	SourceDigests map[string]string
@@ -366,15 +409,28 @@ type Snapshot struct {
 	SuspensionSites           []SuspensionSite
 	Accesses                  []Access
 	TypeRefs                  []TypeRef
+	TypeAssertions            []TypeAssertion
 	AmbientUses               []AmbientUse
 	GlobalRefs                []GlobalRef
 	FunctionEscapes           []FunctionEscape
+
+	CallArguments                  []CallArgument
+	CallArgumentsIncomplete        []CallArgumentsIncomplete
+	ParameterReferences            []ParameterReference
+	ParameterReferencesUnsupported []ParameterReferenceUnsupported
+	ParameterAssignments           []ParameterAssignment
+
+	ParameterCalls     []ParameterUse
+	ParameterEscapes   []ParameterUse
+	ArgumentFunctions  []ArgumentFunction
+	ArgumentParameters []ArgumentParameter
+	ArgumentNone       []ArgumentNone
 	// Raw per-program evidence, compared before public facts are flattened.
 	callDeclarationObservations []callDeclarationObservation
 	Directives                  []ModuleDirective
 	ParseErrors                 []ParseError
-	// Types are the type entities that function parameter and return types
-	// refer to, sorted by ID.
+	// Types are the type entities that function signatures, exported
+	// declaration types and type assertions refer to, sorted by ID.
 	Types                       []TypeFact
 	Declarations                []DeclarationFact
 	Exports                     []ExportFact
@@ -428,13 +484,15 @@ type extractor struct {
 	trackingKeyBuilds           int
 	trackingConflict            string
 	sourceFileDigests           map[*ast.SourceFile]string
+	sourceFilePaths             map[*ast.SourceFile]*sourceFilePath
 	callDeclarationObservations []callDeclarationObservation
 	workspaceRoot               string
+	realWorkspaceRoot           string
+	unresolvedBases             map[*checker.Type]bool
 	host                        compiler.CompilerHost
 	program                     *compiler.Program
 	resolver                    module.Resolver
 	checker                     *checker.Checker
-	primaryFiles                map[string]struct{}
 	filesByPath                 map[string]*ast.SourceFile
 	functionNodes               map[*ast.Node]*functionDescriptor
 	functionKeys                map[string]*functionDescriptor
@@ -461,9 +519,23 @@ type extractor struct {
 	opaque                      []ImportOpaque
 	refs                        []FnRef
 	functionEscapes             []FunctionEscape
+	callArguments               []CallArgument
+	callArgumentsIncomplete     []CallArgumentsIncomplete
+	parameterReferences         []ParameterReference
+	parameterUnsupported        []ParameterReferenceUnsupported
+	parameterAssignments        []ParameterAssignment
+	parameterCalls              []ParameterUse
+	parameterEscapes            []ParameterUse
+	argumentFunctions           []ArgumentFunction
+	pendingArguments            map[*ast.Node]argumentSlot
+	argumentParameters          []ArgumentParameter
+	argumentNone                []ArgumentNone
+	parameters                  *parameterIndex
 	suspensionSites             []SuspensionSite
 	accesses                    []Access
 	typeRefs                    []TypeRef
+	typeAssertions              []TypeAssertion
+	typeAssertionKeys           map[string]struct{}
 	ambientUses                 []AmbientUse
 	globalRefs                  []GlobalRef
 	ambient                     *ambientIndex
@@ -510,18 +582,32 @@ type semanticOperations struct {
 	declarationTypes bool
 	typeStructure    bool
 	sourceRecovery   bool
+
+	// arguments registers argument sites; parameterBindings resolves
+	// argument identifiers and parameter assignments with the checker.
+	arguments               bool
+	parameterBindings       bool
+	declarationInitializers bool
+
+	assertions       bool
 	trackingCache    map[string]TrackingSupport
 	trackingPrevious map[string]TrackingSupport
-	moduleFiles      map[string]bool
 	plan             *ordinaryPlan
 	owner            *ordinaryProgram
 	visits           *semanticOperationVisits
+
+	// Callback binding families: parameter calls and transfers, absent and
+	// forwarded arguments, and function arguments.
+	parameterUses, argumentBindings, argumentFunctions bool
 }
 
 // Optional, per-extraction instrumentation used to verify that expensive
 // traversal entry points are actually skipped for a given demand.
 type semanticOperationVisits struct {
-	walkFacts, matchFnRef, semanticExports, callDeclarations int
+	walkFacts, matchFnRef, semanticExports, callDeclarations, assertionTypes int
+	parameterIndex, argumentBindings                                         int
+
+	parameterBindings, declarationInitializers int
 }
 
 // snapshotExtraction belongs to one BuildSnapshot call, so concurrent
@@ -557,7 +643,10 @@ func (e *extractor) validateOrigin(origin observationOrigin, family string, dire
 	valid := origin.context != nil && expected == origin.context && e.owner == origin.context && origin.context.prepared.program == e.program
 	if valid && direct != nil {
 		file := ast.GetSourceFileOfNode(direct)
-		valid = file != nil && e.program.PathKeyForFileName(file.FileName()) == e.program.PathKeyForFileName(tspath.RootedFilePathFromAbsolute(origin.rootFile))
+		if valid = file != nil; valid {
+			name, root := file.FileName(), tspath.RootedFilePathFromAbsolute(origin.rootFile)
+			valid = name == root || e.program.PathKeyForFileName(name) == e.program.PathKeyForFileName(root)
+		}
 	}
 	if !valid && e.originError == nil {
 		e.originError = fmt.Errorf("invalid %s origin: root %s, actual context %p, expected context %p", family, origin.rootFile, origin.context, expected)
@@ -584,6 +673,8 @@ type functionDescriptor struct {
 	SemanticKey string
 	Name        string
 	FilePath    string
+	// node is the function-like implementation, not a lookup alias.
+	node *ast.Node
 }
 
 // callSource is the caller of a call: a collected function, or module scope.
@@ -593,6 +684,7 @@ type callSource struct {
 	path   string
 	module bool
 	reason string
+	owner  *functionState
 }
 
 // extractTiming records where extraction spends its time. BuildSnapshot
@@ -724,15 +816,9 @@ func buildSnapshotAttempt(ctx context.Context, req BuildSnapshotRequest, extract
 	operations.trackingCache = req.trackingCache
 	operations.trackingPrevious = req.trackingPrevious
 	merged.trackingCache = req.trackingCache
-	operations.moduleFiles = make(map[string]bool)
-	for _, file := range plan.files {
-		if file.owner != nil {
-			operations.moduleFiles[file.path] = true
-		}
-	}
 	for _, owner := range plan.programs {
 		operations.plan, operations.owner = plan, owner
-		partial, _, err := buildSnapshotForGroup(ctx, host, workspaceRoot, files, owner.group, owner.prepared, req.AmbientMatchers, sourceEntries, configs, auxiliary, entryResolutions, timing, operations)
+		partial, err := buildSnapshotForGroup(ctx, host, workspaceRoot, files, owner.group, owner.prepared, req.AmbientMatchers, sourceEntries, configs, auxiliary, entryResolutions, timing, operations)
 		if err != nil {
 			return nil, err
 		}
@@ -764,16 +850,10 @@ func buildSnapshotAttempt(ctx context.Context, req BuildSnapshotRequest, extract
 	if err := finalizeSemanticObservations(merged); err != nil {
 		return nil, err
 	}
-	if req.TsconfigFiles {
-		keepModuleFiles(merged)
-	}
 	if operations.callDeclarations {
 		finalizeCallDeclarationObservations(merged)
 	}
 	keepRetainedSemantics(merged)
-	if req.TsconfigFiles {
-		keepReachableTypes(merged)
-	}
 	for i := range merged.Exports {
 		merged.Exports[i].typeSubjects = nil
 	}
@@ -796,66 +876,6 @@ func buildSnapshotAttempt(ctx context.Context, req BuildSnapshotRequest, extract
 			len(files), timing.programs, timing.auxiliaryPrograms, timing.config.Milliseconds(), timing.program.Milliseconds(), timing.auxiliaryProgram.Milliseconds(), timing.walk.Milliseconds(), timing.types.Milliseconds(), len(merged.Types), len(merged.Declarations), len(merged.Exports), time.Since(started).Milliseconds())
 	}
 	return merged, nil
-}
-
-// keepModuleFiles removes functions in files that are not modules. A group
-// can collect functions from an imported file that its own group leaves out.
-// Calls to those functions stay unresolved; imports to the file also stay.
-func keepModuleFiles(snap *Snapshot) {
-	modules := make(map[string]struct{}, len(snap.Modules))
-	for _, item := range snap.Modules {
-		modules[item.Path] = struct{}{}
-	}
-	isModule := func(path string) bool {
-		_, ok := modules[path]
-		return ok
-	}
-	snap.Functions = slices.DeleteFunc(snap.Functions, func(item Function) bool { return !isModule(item.FilePath) })
-	functions := make(map[string]struct{}, len(snap.Functions))
-	for _, item := range snap.Functions {
-		functions[item.SemanticKey] = struct{}{}
-	}
-	hasFunction := func(key string) bool {
-		_, ok := functions[key]
-		return ok
-	}
-	keepSource := func(path, key string, module bool) bool {
-		return isModule(path) && (module || key == "" || hasFunction(key))
-	}
-	snap.CallEdges = slices.DeleteFunc(snap.CallEdges, func(item CallEdge) bool {
-		if !keepSource(item.FromPath, item.FromSemanticKey, item.FromModule) {
-			return true
-		}
-		if isModule(item.ToPath) && hasFunction(item.ToSemanticKey) {
-			return false
-		}
-		snap.CallsUnresolved = append(snap.CallsUnresolved, CallUnresolved{
-			EntityID: item.EntityID, SemanticKey: item.SemanticKey,
-			FromSemanticKey: item.FromSemanticKey, FromModule: item.FromModule,
-			FromPath: item.FromPath, Range: item.Range,
-		})
-		return true
-	})
-	snap.ExternalCalls = slices.DeleteFunc(snap.ExternalCalls, func(item ExternalCall) bool {
-		return !keepSource(item.FromPath, item.FromSemanticKey, item.FromModule)
-	})
-	snap.CallsUnresolved = slices.DeleteFunc(snap.CallsUnresolved, func(item CallUnresolved) bool {
-		return !keepSource(item.FromPath, item.FromSemanticKey, item.FromModule)
-	})
-	snap.FnRefs = slices.DeleteFunc(snap.FnRefs, func(item FnRef) bool {
-		return !keepSource(item.FromPath, item.FromSemanticKey, item.FromModule) || !isModule(item.ToPath) || !hasFunction(item.ToSemanticKey)
-	})
-	for index := range snap.FunctionEscapes {
-		if snap.FunctionEscapes[index].Target != "" && !hasFunction(snap.FunctionEscapes[index].Target) {
-			snap.FunctionEscapes[index].Target = ""
-			snap.FunctionEscapes[index].Unknown = true
-		}
-	}
-	for index := range snap.Declarations {
-		if !hasFunction(snap.Declarations[index].Function) {
-			snap.Declarations[index].Function = ""
-		}
-	}
 }
 
 // Retain ordinary declarations independently from correspondence endpoints.
@@ -972,7 +992,7 @@ func prepareGroupProgram(host compiler.CompilerHost, workspaceRoot string, group
 	return groupProgram{program: program, resolver: resolver}, nil
 }
 
-func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, workspaceRoot string, requestedFiles []string, group configGroup, prepared groupProgram, ambientMatchers []AmbientMatcher, sourceEntries []configuredSourceEntry, configs *configCache, auxiliary *auxiliarySourcePrograms, resolutions *sourceEntryResolutions, timing *extractTiming, demand ...semanticOperations) (*validatedContribution, []string, error) {
+func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, workspaceRoot string, requestedFiles []string, group configGroup, prepared groupProgram, ambientMatchers []AmbientMatcher, sourceEntries []configuredSourceEntry, configs *configCache, auxiliary *auxiliarySourcePrograms, resolutions *sourceEntryResolutions, timing *extractTiming, demand ...semanticOperations) (*validatedContribution, error) {
 	program, resolver := prepared.program, prepared.resolver
 	checkerStarted := time.Now()
 	typeChecker, done := program.GetTypeChecker(ctx)
@@ -987,7 +1007,6 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 		program:        program,
 		resolver:       resolver,
 		checker:        typeChecker,
-		primaryFiles:   make(map[string]struct{}, len(group.PrimaryFiles)),
 		filesByPath:    make(map[string]*ast.SourceFile, len(requestedFiles)),
 		functionNodes:  make(map[*ast.Node]*functionDescriptor),
 		functionKeys:   make(map[string]*functionDescriptor),
@@ -1019,18 +1038,13 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 			ex.filesByPath[file] = sourceFile
 		}
 	}
-	for _, file := range group.PrimaryFiles {
-		ex.primaryFiles[file] = struct{}{}
-	}
 
 	modules := make([]Module, 0, len(group.PrimaryFiles))
 	directives := make([]ModuleDirective, 0)
 	parseErrors := make([]ParseError, 0)
-	missingPrimary := make([]string, 0)
 	for _, file := range group.PrimaryFiles {
 		sourceFile := ex.filesByPath[file]
 		if sourceFile == nil {
-			missingPrimary = append(missingPrimary, file)
 			continue
 		}
 		var canceled error
@@ -1055,7 +1069,7 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 			}
 		})
 		if canceled != nil {
-			return nil, nil, canceled
+			return nil, canceled
 		}
 	}
 
@@ -1065,7 +1079,7 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 			if sourceFile == nil {
 				continue
 			}
-			if ex.operations.moduleFiles[file] {
+			if ex.plan != nil && ex.plan.owners[file] != nil {
 				ex.operations.extraction.withFile(file, func() {
 					ex.indexFunctions(sourceFile.AsNode())
 				})
@@ -1073,12 +1087,21 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 		}
 	}
 	if ex.operations.functions || ex.operations.signatures {
+		if ex.operations.needsParameterIndex() {
+			ex.parameters = newParameterIndex()
+		}
 		for _, file := range group.PrimaryFiles {
 			if sourceFile := ex.filesByPath[file]; sourceFile != nil {
 				ex.operations.extraction.withFile(file, func() {
-					ex.walkFunctions(sourceFile.AsNode(), observationOrigin{rootFile: file, context: ex.owner})
+					if ex.parameters != nil && ex.operations.visits != nil {
+						ex.operations.visits.parameterIndex++
+					}
+					ex.walkFunctions(sourceFile.AsNode(), nil, observationOrigin{rootFile: file, context: ex.owner})
 				})
 			}
+		}
+		if ex.operations.parameterBindings {
+			ex.emitParameterAssignments()
 		}
 	}
 	if ex.operations.needsWalkFacts() {
@@ -1095,6 +1118,7 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 					ex.beginAmbientFile(sourceFile)
 				}
 				ex.walkFacts(sourceFile.AsNode(), nil, observationOrigin{rootFile: file, context: ex.owner})
+				clear(ex.pendingArguments)
 			})
 		}
 		ex.operations.functionRefs = functionRefs
@@ -1110,11 +1134,11 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 		}
 	}
 	if ex.originError != nil {
-		return nil, nil, ex.originError
+		return nil, ex.originError
 	}
 	if len(sourceEntries) > 0 && ex.operations.sourceRecovery {
 		if err := ex.applyConfiguredSourceEntries(sourceEntries, auxiliary, resolutions); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 	}
 	if ex.operations.sourceRecovery {
@@ -1138,9 +1162,22 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 		ImportsOpaque:               ex.opaque,
 		FnRefs:                      ex.refs,
 		FunctionEscapes:             ex.functionEscapes,
+
+		CallArguments:                  ex.callArguments,
+		CallArgumentsIncomplete:        ex.callArgumentsIncomplete,
+		ParameterReferences:            ex.parameterReferences,
+		ParameterReferencesUnsupported: ex.parameterUnsupported,
+		ParameterAssignments:           ex.parameterAssignments,
+
+		ParameterCalls:              ex.parameterCalls,
+		ParameterEscapes:            ex.parameterEscapes,
+		ArgumentFunctions:           ex.argumentFunctions,
+		ArgumentParameters:          ex.argumentParameters,
+		ArgumentNone:                ex.argumentNone,
 		SuspensionSites:             ex.suspensionSites,
 		Accesses:                    ex.accesses,
 		TypeRefs:                    ex.typeRefs,
+		TypeAssertions:              ex.typeAssertions,
 		AmbientUses:                 ex.ambientUses,
 		GlobalRefs:                  ex.globalRefs,
 		Directives:                  directives,
@@ -1159,7 +1196,7 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 		SourceTracking:              ex.sourceTracking,
 	}
 	sortSnapshot(partial)
-	return &validatedContribution{Snapshot: partial}, missingPrimary, nil
+	return &validatedContribution{Snapshot: partial}, nil
 }
 
 // parsedConfig is a parsed tsconfig file, the set of its root files and the
@@ -1470,9 +1507,26 @@ func mergeSnapshot(into *Snapshot, contribution *validatedContribution) error {
 	into.FunctionEscapes = mergeByEntityID(into.FunctionEscapes, partial.FunctionEscapes, func(item FunctionEscape) string {
 		return fmt.Sprintf("%s\x00%s\x00%t", item.Site, item.Target, item.Unknown)
 	})
+	into.CallArguments = mergeByEntityID(into.CallArguments, partial.CallArguments, func(item CallArgument) string {
+		return item.Call + "\x00" + strconv.Itoa(item.Position)
+	})
+	into.CallArgumentsIncomplete = mergeByEntityID(into.CallArgumentsIncomplete, partial.CallArgumentsIncomplete, func(item CallArgumentsIncomplete) string {
+		return item.Call + "\x00" + item.Reason
+	})
+	into.ParameterReferences = mergeByEntityID(into.ParameterReferences, partial.ParameterReferences, func(item ParameterReference) string {
+		return item.Site
+	})
+	into.ParameterReferencesUnsupported = mergeByEntityID(into.ParameterReferencesUnsupported, partial.ParameterReferencesUnsupported, func(item ParameterReferenceUnsupported) string {
+		return item.Site
+	})
+	into.ParameterAssignments = mergeByEntityID(into.ParameterAssignments, partial.ParameterAssignments, func(item ParameterAssignment) string {
+		return item.Function + "\x00" + strconv.Itoa(item.Position)
+	})
+	mergeCallbackBindings(into, partial)
 	into.SuspensionSites = mergeByEntityID(into.SuspensionSites, partial.SuspensionSites, func(item SuspensionSite) string { return item.EntityID })
 	into.Accesses = mergeByEntityID(into.Accesses, partial.Accesses, func(item Access) string { return item.EntityID })
 	into.TypeRefs = mergeByEntityID(into.TypeRefs, partial.TypeRefs, func(item TypeRef) string { return item.EntityID })
+	into.TypeAssertions = mergeByEntityID(into.TypeAssertions, partial.TypeAssertions, func(item TypeAssertion) string { return item.Site })
 	into.AmbientUses = mergeByEntityID(into.AmbientUses, partial.AmbientUses, func(item AmbientUse) string {
 		return item.EntityID + "\x00" + item.Source + "\x00" + item.Capability + "\x00" + item.Key
 	})
@@ -1511,9 +1565,21 @@ func sortSnapshot(snapshot *Snapshot) {
 	slices.SortFunc(snapshot.CallsUnresolved, func(a, b CallUnresolved) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
 	slices.SortFunc(snapshot.ImportsOpaque, func(a, b ImportOpaque) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
 	slices.SortFunc(snapshot.FnRefs, func(a, b FnRef) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
+	slices.SortFunc(snapshot.CallArguments, func(a, b CallArgument) int {
+		return cmp.Or(strings.Compare(a.Call, b.Call), cmp.Compare(a.Position, b.Position))
+	})
+	slices.SortFunc(snapshot.CallArgumentsIncomplete, func(a, b CallArgumentsIncomplete) int {
+		return cmp.Or(strings.Compare(a.Call, b.Call), strings.Compare(a.Reason, b.Reason))
+	})
+	slices.SortFunc(snapshot.ParameterReferences, func(a, b ParameterReference) int { return strings.Compare(a.Site, b.Site) })
+	slices.SortFunc(snapshot.ParameterReferencesUnsupported, func(a, b ParameterReferenceUnsupported) int { return strings.Compare(a.Site, b.Site) })
+	slices.SortFunc(snapshot.ParameterAssignments, func(a, b ParameterAssignment) int {
+		return cmp.Or(strings.Compare(a.Function, b.Function), cmp.Compare(a.Position, b.Position))
+	})
 	slices.SortFunc(snapshot.SuspensionSites, func(a, b SuspensionSite) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
 	slices.SortFunc(snapshot.Accesses, func(a, b Access) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
 	slices.SortFunc(snapshot.TypeRefs, func(a, b TypeRef) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
+	slices.SortFunc(snapshot.TypeAssertions, func(a, b TypeAssertion) int { return strings.Compare(a.Site, b.Site) })
 	slices.SortFunc(snapshot.AmbientUses, func(a, b AmbientUse) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
 	slices.SortFunc(snapshot.GlobalRefs, func(a, b GlobalRef) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
 	slices.SortFunc(snapshot.Directives, func(a, b ModuleDirective) int { return strings.Compare(a.SemanticKey, b.SemanticKey) })
@@ -1524,6 +1590,7 @@ func sortSnapshot(snapshot *Snapshot) {
 	slices.SortFunc(snapshot.ModuleExportsIncomplete, func(a, b ModuleExportsIncompleteFact) int {
 		return strings.Compare(a.File+"\x00"+a.Reason, b.File+"\x00"+b.Reason)
 	})
+	sortCallbackBindings(snapshot)
 }
 
 func sortedAmbientOrigins(origins []AmbientImportOrigin) []AmbientImportOrigin {
@@ -1570,20 +1637,40 @@ func mergeByEntityID[T any](existing []T, incoming []T, entityID func(T) string)
 	return existing
 }
 
-func (e *extractor) walkFunctions(node *ast.Node, origin observationOrigin) {
+func newFunctionState(node *ast.Node, record *functionDescriptor, currentFunction *functionState) *functionState {
+	state := &functionState{record: record, decoratorOwner: currentFunction}
+	if record == nil || node.Body() == nil {
+		state.reason = "unsupported_context"
+	}
+	return state
+}
+
+func (e *extractor) walkFunctions(node *ast.Node, currentFunction *functionState, origin observationOrigin) {
 	if node == nil {
 		return
 	}
 	if !e.validateOrigin(origin, "function traversal", node) {
 		return
 	}
+	var functionOwner *functionState
+	indexedFunction := false
 	if ast.IsFunctionLike(node) {
-		e.collectFunction(node, origin)
+		e.collectFunction(node, currentFunction, origin)
+		functionOwner = newFunctionState(node, e.functionNodes[node], currentFunction)
+		if e.parameters != nil && node.Body() != nil {
+			e.parameters.enterFunction(node)
+			indexedFunction = true
+		}
+	} else if e.parameters != nil {
+		e.indexParameterNode(node)
 	}
 	node.ForEachChild(func(child *ast.Node) bool {
-		e.walkFunctions(child, origin)
+		e.walkFunctions(child, e.childFunctionOwner(node, child, currentFunction, functionOwner), origin)
 		return false
 	})
+	if indexedFunction {
+		e.parameters.stack = e.parameters.stack[:len(e.parameters.stack)-1]
+	}
 }
 
 func (e *extractor) indexFunctions(node *ast.Node) {
@@ -1592,9 +1679,9 @@ func (e *extractor) indexFunctions(node *ast.Node) {
 	}
 	if ast.IsFunctionLike(node) && node.Body() != nil {
 		file := ast.GetSourceFileOfNode(node)
-		if file != nil && e.operations.moduleFiles[normalizeSlash(file.FileName().AsString())] {
+		if file != nil {
 			meta, _, _, _, displayName := functionSyntax(node, file)
-			descriptor := &functionDescriptor{SemanticKey: e.sourceNodeID("fn", "function-v1", node), Name: displayName, FilePath: e.relativePath(file.FileName().AsString())}
+			descriptor := &functionDescriptor{SemanticKey: e.sourceNodeID("fn", "function-v1", node), Name: displayName, FilePath: e.sourceFilePath(file).relative, node: node}
 			for _, lookupNode := range meta.lookupNodes {
 				if lookupNode == nil {
 					continue
@@ -1670,6 +1757,9 @@ func (e *extractor) walkFacts(node *ast.Node, currentFunction *functionState, or
 	case e.operations.calls && (ast.IsCallExpression(node) || ast.IsNewExpression(node) || ast.IsTaggedTemplateExpression(node)) && !ast.IsImportCall(node) && !ast.IsRequireCall(node, false):
 		e.collectCall(e.callSourceFor(node, currentFunction), node, origin)
 	}
+	if e.operations.assertions && isTypeAssertionNode(node) {
+		e.collectTypeAssertion(node, currentFunction, origin)
+	}
 	if e.ambientFile != nil {
 		switch node.Kind {
 		case ast.KindIdentifier:
@@ -1686,25 +1776,32 @@ func (e *extractor) walkFacts(node *ast.Node, currentFunction *functionState, or
 	var functionOwner *functionState
 	if ast.IsFunctionLike(node) {
 		record := e.functionNodes[node]
-		functionOwner = &functionState{record: record, decoratorOwner: currentFunction}
-		if record == nil || node.Body() == nil {
-			functionOwner.reason = "unsupported_context"
-		} else if e.operations.functionRefs && createsFunctionValue(node) {
-			e.recordFnRef(e.callSourceFor(node, currentFunction), record, node)
+		functionOwner = newFunctionState(node, record, currentFunction)
+		if record != nil && node.Body() != nil && e.operations.functionRefs && createsFunctionValue(node) {
+			ref := e.recordFnRef(e.callSourceFor(node, currentFunction), record, node)
+			if slot, ok := e.pendingArguments[node]; ok {
+				e.argumentFunctions = append(e.argumentFunctions, ArgumentFunction{Site: slot.site, Index: slot.index, Ref: ref})
+			}
 		}
 	}
 	node.ForEachChild(func(child *ast.Node) bool {
-		owner := currentFunction
-		if functionOwner != nil && (child == node.Body() || ast.IsParameterDeclaration(child)) {
-			owner = functionOwner
-		} else if ast.IsParameterDeclaration(node) && ast.IsDecorator(child) && currentFunction != nil {
-			owner = currentFunction.decoratorOwner
-		} else if ast.IsPropertyDeclaration(node) && !ast.IsStatic(node) && child == node.Initializer() {
-			owner = e.instanceInitializerOwner(node)
-		}
-		e.walkFacts(child, owner, origin)
+		e.walkFacts(child, e.childFunctionOwner(node, child, currentFunction, functionOwner), origin)
 		return false
 	})
+}
+
+// childFunctionOwner returns the execution-context owner of child of node.
+// functionOwner is the owner that node creates when node is function-like.
+func (e *extractor) childFunctionOwner(node, child *ast.Node, currentFunction, functionOwner *functionState) *functionState {
+	switch {
+	case functionOwner != nil && (child == node.Body() || ast.IsParameterDeclaration(child)):
+		return functionOwner
+	case ast.IsParameterDeclaration(node) && ast.IsDecorator(child) && currentFunction != nil:
+		return currentFunction.decoratorOwner
+	case ast.IsPropertyDeclaration(node) && !ast.IsStatic(node) && child == node.Initializer():
+		return e.instanceInitializerOwner(node)
+	}
+	return currentFunction
 }
 
 func (e *extractor) instanceInitializerOwner(node *ast.Node) *functionState {
@@ -1747,7 +1844,7 @@ func (e *extractor) collectSuspension(node *ast.Node, kind string, owner *functi
 	if file == nil {
 		return
 	}
-	path := e.relativePath(normalizeSlash(file.FileName().AsString()))
+	path := e.sourceFilePath(file).relative
 	source := e.callSourceFor(node, owner)
 	key := e.registerSite(node, source)
 	site := SuspensionSite{EntityID: key, SemanticKey: key, FilePath: path, Kind: kind, AtModule: source.module, UnsupportedReason: source.reason, Range: e.nodeLocation(file, node)}
@@ -1828,7 +1925,7 @@ func functionSyntax(node *ast.Node, file *ast.SourceFile) (meta, binding *functi
 	return meta, binding, omitted, containerName, displayName
 }
 
-func (e *extractor) collectFunction(node *ast.Node, origin observationOrigin) *functionDescriptor {
+func (e *extractor) collectFunction(node *ast.Node, currentFunction *functionState, origin observationOrigin) *functionDescriptor {
 	if !e.validateOrigin(origin, "function", node) {
 		return nil
 	}
@@ -1837,9 +1934,6 @@ func (e *extractor) collectFunction(node *ast.Node, origin observationOrigin) *f
 	}
 	file := ast.GetSourceFileOfNode(node)
 	if file == nil {
-		return nil
-	}
-	if _, ok := e.primaryFiles[normalizeSlash(file.FileName().AsString())]; !ok {
 		return nil
 	}
 	stored := e.functionNodes[node]
@@ -1856,19 +1950,26 @@ func (e *extractor) collectFunction(node *ast.Node, origin observationOrigin) *f
 		value := e.functionSignatureObservation(node, parameterTypes, returnType)
 		observation = &value
 	}
+	source := e.callSourceFor(node, currentFunction)
+	owner := source.key
+	if source.module {
+		owner = moduleID(source.path)
+	}
 	semanticKey := stored.SemanticKey
 	record := Function{
-		EntityID:         semanticKey,
-		SemanticKey:      semanticKey,
-		Name:             displayName,
-		Kind:             meta.kind,
-		FilePath:         nameRange.File,
-		ContainerName:    containerName,
-		IsExported:       meta.exported || e.isExportedFunction(node, meta) || binding != nil && (binding.exported || e.isExportedFunction(node, binding)),
-		IsAsync:          ast.HasSyntacticModifier(node, ast.ModifierFlagsAsync),
-		Signature:        observation,
-		SignatureOmitted: omitted,
-		Range:            e.nodeLocation(file, node),
+		EntityID:          semanticKey,
+		SemanticKey:       semanticKey,
+		Name:              displayName,
+		Kind:              meta.kind,
+		FilePath:          nameRange.File,
+		ContainerName:     containerName,
+		IsExported:        meta.exported || e.isExportedFunction(node, meta) || binding != nil && (binding.exported || e.isExportedFunction(node, binding)),
+		IsAsync:           ast.HasSyntacticModifier(node, ast.ModifierFlagsAsync),
+		Owner:             owner,
+		UnsupportedReason: source.reason,
+		Signature:         observation,
+		SignatureOmitted:  omitted,
+		Range:             e.nodeLocation(file, node),
 	}
 	e.trackNull(semanticKey, "function", node)
 	e.trackNamed(semanticKey, "function", node)
@@ -1884,15 +1985,11 @@ func (e *extractor) collectImport(node *ast.Node, moduleSpecifier *ast.Node, for
 	if file == nil {
 		return
 	}
-	fileName := normalizeSlash(file.FileName().AsString())
-	if _, ok := e.primaryFiles[fileName]; !ok {
-		return
-	}
 	if moduleSpecifier == nil || !ast.IsStringLiteralLike(moduleSpecifier) {
 		return
 	}
 	specifier := moduleSpecifier.Text()
-	fromPath := e.relativePath(fileName)
+	fromPath := e.sourceFilePath(file).relative
 	toPath := specifier
 	internal := false
 	unresolved := false
@@ -1900,12 +1997,40 @@ func (e *extractor) collectImport(node *ast.Node, moduleSpecifier *ast.Node, for
 	var ambientModule string
 	var ambientOrigins []AmbientImportOrigin
 	if resolved := e.resolveModuleSpecifier(file, moduleSpecifier); resolved.IsResolved() {
+		cs := e.host.FS().CaseSensitivity()
 		resolvedPath := normalizeSlash(resolved.ResolvedFileName.AsString())
-		if isWithinRoot(e.workspaceRoot, resolvedPath) && !strings.Contains(resolvedPath, "/node_modules/") {
-			internal = true
-			toPath = e.relativePath(resolvedPath)
+		var info fileInfo
+		if sf := e.program.GetSourceFile(resolved.ResolvedFileName); sf != nil {
+			info = e.fileInfo(sf)
+		} else {
+			path := resolvedPath
+			if e.plan != nil {
+				if planned, ok := e.plan.ownedByKey[cs.PathKey(tspath.RootedPath(resolved.ResolvedFileName))]; ok {
+					path = planned
+				}
+			}
+			info = e.classifyPath(path, tspath.IsDeclarationFileName(path), false)
 		}
-		packageName = packageNameForResolvedImport(resolved, specifier, internal)
+		if info.class == fileWorkspaceSource || info.class == fileWorkspaceDeclaration {
+			internal = true
+			toPath = info.physical
+		}
+		packageName = packageNameForResolvedImport(
+			resolved,
+			e.trimWorkspaceRoot(resolvedPath),
+			e.trimWorkspaceRoot(resolved.OriginalPath.AsString()),
+			specifier,
+			internal,
+			cs,
+		)
+		if packageName == "" && info.class == filePackage {
+			packageName = info.packageName
+			if strings.HasPrefix(specifier, "@types/") {
+				if pkg, ok := packageNameFromNodeModulesPath(e.trimWorkspaceRoot(e.realPath(resolvedPath)), true, cs); ok {
+					packageName = pkg
+				}
+			}
+		}
 	} else {
 		// The checker derives import attributes from the actual specifier. Its
 		// location lookup does not recognize every require() expression.
@@ -1961,13 +2086,7 @@ func (e *extractor) ambientImport(symbol *ast.Symbol) (string, []AmbientImportOr
 		if decl == nil {
 			continue
 		}
-		kind, origin := e.externalModule(decl)
-		if kind == "" && origin == "" {
-			if file := ast.GetSourceFileOfNode(decl); file != nil {
-				kind = OriginKindSourceFile
-				origin = e.relativePath(normalizeSlash(file.FileName().AsString()))
-			}
-		}
+		kind, origin := e.declarationOrigin(decl)
 		if kind != "" && origin != "" && kind != OriginKindAmbientModule {
 			origins = append(origins, AmbientImportOrigin{OriginKind: kind, Origin: origin})
 		}
@@ -2031,27 +2150,42 @@ func normalizeTypesPackageName(packageName string, keepTypesPrefix bool) string 
 	return typed
 }
 
-// packageNameFromNodeModulesPath extracts the npm package name from the last
-// "/node_modules/" segment of fileName, normalizing @types/scope__name -> @scope/name
-// and @types/name -> name unless keepTypesPrefix is true.
-func packageNameFromNodeModulesPath(fileName string, keepTypesPrefix bool) (string, bool) {
-	index := strings.LastIndex(fileName, "/node_modules/")
+func hasNodeModulesSegment(path string, cs tspath.CaseSensitivity) bool {
+	key := cs.PathKey(tspath.RootedPath(path)).AsString()
+	return strings.Contains(key+"/", "/node_modules/")
+}
+
+func afterLastNodeModules(fileName string, cs tspath.CaseSensitivity) (string, bool) {
+	const marker = "/node_modules/"
+	key := cs.Canonicalize(fileName)
+	index := strings.LastIndex(key, marker)
 	if index < 0 {
 		return "", false
 	}
-	packageName := packageNameFromSpecifier(fileName[index+len("/node_modules/"):])
+	return cs.TrimPrefix(fileName, key[:index+len(marker)])
+}
+
+// packageNameFromNodeModulesPath extracts the npm package name from the last
+// "/node_modules/" segment of fileName, normalizing @types/scope__name -> @scope/name
+// and @types/name -> name unless keepTypesPrefix is true.
+func packageNameFromNodeModulesPath(fileName string, keepTypesPrefix bool, cs tspath.CaseSensitivity) (string, bool) {
+	after, ok := afterLastNodeModules(fileName, cs)
+	if !ok {
+		return "", false
+	}
+	packageName := packageNameFromSpecifier(after)
 	if packageName == "" || strings.HasSuffix(packageName, "/") || strings.HasPrefix(packageName, "@") && !strings.Contains(packageName, "/") {
 		return "", false
 	}
 	return normalizeTypesPackageName(packageName, keepTypesPrefix), true
 }
 
-func packageNameForResolvedImport(resolved *module.ResolvedModule, specifier string, internal bool) string {
+func packageNameForResolvedImport(resolved *module.ResolvedModule, resolvedPath, originalPath, specifier string, internal bool, cs tspath.CaseSensitivity) string {
 	keepTypesPrefix := strings.HasPrefix(specifier, "@types/")
-	if pkg, ok := packageNameFromNodeModulesPath(normalizeSlash(resolved.ResolvedFileName.AsString()), keepTypesPrefix); ok {
+	if pkg, ok := packageNameFromNodeModulesPath(resolvedPath, keepTypesPrefix, cs); ok {
 		return pkg
 	}
-	if pkg, ok := packageNameFromNodeModulesPath(normalizeSlash(resolved.OriginalPath.AsString()), keepTypesPrefix); ok {
+	if pkg, ok := packageNameFromNodeModulesPath(originalPath, keepTypesPrefix, cs); ok {
 		return pkg
 	}
 	if (internal || resolved.IsExternalLibraryImport) && resolved.PackageId.Name != "" {
@@ -2066,7 +2200,7 @@ func packageNameForResolvedImport(resolved *module.ResolvedModule, specifier str
 func (e *extractor) callSourceFor(node *ast.Node, currentFunction *functionState) callSource {
 	if currentFunction != nil {
 		if currentFunction.record == nil {
-			path := e.relativePath(normalizeSlash(ast.GetSourceFileOfNode(node).FileName().AsString()))
+			path := e.sourceFilePath(ast.GetSourceFileOfNode(node)).relative
 			reason := currentFunction.reason
 			if reason == "" {
 				reason = "unsupported_context"
@@ -2074,9 +2208,9 @@ func (e *extractor) callSourceFor(node *ast.Node, currentFunction *functionState
 			return callSource{path: path, reason: reason}
 		}
 		record := currentFunction.record
-		return callSource{key: record.SemanticKey, name: record.Name, path: record.FilePath}
+		return callSource{key: record.SemanticKey, name: record.Name, path: record.FilePath, owner: currentFunction}
 	}
-	relative := e.relativePath(normalizeSlash(ast.GetSourceFileOfNode(node).FileName().AsString()))
+	relative := e.sourceFilePath(ast.GetSourceFileOfNode(node)).relative
 	return callSource{key: relative, name: relative, path: relative, module: true}
 }
 
@@ -2097,11 +2231,7 @@ func (e *extractor) collectOpaqueImport(node *ast.Node, owner *functionState, or
 	if file == nil {
 		return
 	}
-	fileName := normalizeSlash(file.FileName().AsString())
-	if _, ok := e.primaryFiles[fileName]; !ok {
-		return
-	}
-	fromPath := e.relativePath(fileName)
+	fromPath := e.sourceFilePath(file).relative
 	semanticKey := e.registerSite(node, e.callSourceFor(node, owner))
 	e.opaque = append(e.opaque, ImportOpaque{
 		EntityID:    semanticKey,
@@ -2118,6 +2248,9 @@ func (e *extractor) collectCall(source callSource, node *ast.Node, origin observ
 		return
 	}
 	site := e.recordRuntimeCall(source, node)
+	if e.operations.arguments && site != "" {
+		e.collectCallArguments(source, site, node)
+	}
 	if e.operations.callDeclarations && site != "" {
 		e.collectCallDeclaration(node, site, origin)
 	}
@@ -2128,15 +2261,9 @@ func (e *extractor) recordRuntimeCall(source callSource, node *ast.Node) string 
 	if file == nil {
 		return ""
 	}
-	if _, ok := e.primaryFiles[normalizeSlash(file.FileName().AsString())]; !ok {
-		return ""
-	}
 	semanticKey := e.registerSite(node, source)
 	target, declaration := e.resolveCallTarget(node)
 	location := e.nodeLocation(file, node)
-	if target != nil && e.operations.moduleFiles != nil && !e.operations.moduleFiles[normalizeSlash(filepath.Join(e.workspaceRoot, filepath.FromSlash(target.FilePath)))] {
-		return e.recordUnresolvedCall(source, node)
-	}
 	workspaceClass := e.constructedWorkspaceClass(node)
 	if workspaceClass != nil && hasInstanceInitializer(workspaceClass) {
 		return e.recordUnresolvedCall(source, node)
@@ -2175,6 +2302,9 @@ func (e *extractor) recordRuntimeCall(source callSource, node *ast.Node) string 
 		ToPath:          target.FilePath,
 		Range:           location,
 	})
+	if e.operations.argumentBindings || e.operations.argumentFunctions {
+		e.recordArgumentBindings(source, node, semanticKey, target)
+	}
 	return semanticKey
 }
 
@@ -2235,6 +2365,9 @@ func (e *extractor) collectEscapingCallbacks(source callSource, file *ast.Source
 			evidence.Target = target.SemanticKey
 		}
 		e.functionEscapes = append(e.functionEscapes, evidence)
+		if evidence.Unknown && e.operations.parameterUses {
+			e.recordParameterEscape(source, value, site)
+		}
 	}
 }
 
@@ -2270,7 +2403,7 @@ func createsFunctionValue(node *ast.Node) bool {
 }
 
 // recordFnRef records a reference from source to a collected function.
-func (e *extractor) recordFnRef(source callSource, target *functionDescriptor, node *ast.Node) {
+func (e *extractor) recordFnRef(source callSource, target *functionDescriptor, node *ast.Node) string {
 	semanticKey := e.registerSite(node, source)
 	location := e.nodeLocation(ast.GetSourceFileOfNode(node), node)
 	e.refs = append(e.refs, FnRef{
@@ -2283,6 +2416,7 @@ func (e *extractor) recordFnRef(source callSource, target *functionDescriptor, n
 		ToPath:          target.FilePath,
 		Range:           location,
 	})
+	return semanticKey
 }
 
 // recordUnresolvedCall records a call whose target is not known: a call
@@ -2294,6 +2428,9 @@ func (e *extractor) recordUnresolvedCall(source callSource, node *ast.Node) stri
 		EntityID: semanticKey, SemanticKey: semanticKey, FromSemanticKey: source.key,
 		FromModule: source.module, FromPath: source.path, Range: e.nodeLocation(file, node),
 	})
+	if e.operations.parameterUses {
+		e.recordParameterCall(source, node, semanticKey)
+	}
 	e.collectEscapingCallbacks(source, file, node)
 	return semanticKey
 }
@@ -2326,8 +2463,7 @@ func (e *extractor) isExternalDeclaration(declaration *ast.Node) bool {
 	if file == nil {
 		return false
 	}
-	fileName := normalizeSlash(file.FileName().AsString())
-	return file.IsDeclarationFile || !isWithinRoot(e.workspaceRoot, fileName) || strings.Contains(fileName, "/node_modules/")
+	return e.fileInfo(file).class != fileWorkspaceSource
 }
 
 // isExternalSymbol reports a symbol whose declarations are all external.
@@ -2468,7 +2604,10 @@ func (e *extractor) matchFnRef(node *ast.Node, currentFunction *functionState, o
 	if target == nil {
 		return
 	}
-	e.recordFnRef(e.callSourceFor(reference, currentFunction), target, reference)
+	ref := e.recordFnRef(e.callSourceFor(reference, currentFunction), target, reference)
+	if slot, ok := e.pendingArguments[reference]; ok && e.certainBindingTarget(symbol) == target {
+		e.argumentFunctions = append(e.argumentFunctions, ArgumentFunction{Site: slot.site, Index: slot.index, Ref: ref})
+	}
 }
 
 // isCallee reports the callee of a call, new or tagged template expression,
@@ -2624,17 +2763,20 @@ func (e *extractor) externalModule(decl *ast.Node) (string, string) {
 	if file == nil {
 		return "", ""
 	}
-	if e.program.IsSourceFileDefaultLibrary(file.PathKey()) {
+	info := e.fileInfo(file)
+	switch info.class {
+	case fileLib:
 		return OriginKindLib, "lib"
-	}
-	fileName := normalizeSlash(file.FileName().AsString())
-	if packageName, ok := packageNameFromNodeModulesPath(fileName, false); ok {
-		return OriginKindPackage, packageName
-	}
-	if !file.IsDeclarationFile && isWithinRoot(e.workspaceRoot, fileName) {
+	case filePackage:
+		if info.packageName != "" {
+			return OriginKindPackage, info.packageName
+		}
+		return OriginKindDeclarationFile, info.physical
+	case fileWorkspaceSource:
 		return "", ""
+	default:
+		return OriginKindDeclarationFile, info.physical
 	}
-	return OriginKindDeclarationFile, e.relativePath(fileName)
 }
 
 // qualifiedSymbolName returns the name of a symbol with the names of its
@@ -2790,10 +2932,6 @@ func (e *extractor) collectTypeRef(nameNode *ast.Node, rangeNode *ast.Node, owne
 	}
 	file := ast.GetSourceFileOfNode(nameNode)
 	if file == nil {
-		return
-	}
-	fileName := normalizeSlash(file.FileName().AsString())
-	if _, ok := e.primaryFiles[fileName]; !ok {
 		return
 	}
 	name := qualifiedName(nameNode)
@@ -3056,15 +3194,11 @@ func (e *extractor) nodeTargetPath(node *ast.Node) string {
 	if node == nil {
 		return ""
 	}
-	file := ast.GetSourceFileOfNode(node)
-	if file == nil {
-		return ""
+	info := e.fileInfo(ast.GetSourceFileOfNode(node))
+	if info.class == fileWorkspaceSource || info.class == fileWorkspaceDeclaration {
+		return info.physical
 	}
-	fileName := normalizeSlash(file.FileName().AsString())
-	if !isWithinRoot(e.workspaceRoot, fileName) {
-		return ""
-	}
-	return e.relativePath(fileName)
+	return ""
 }
 
 func (e *extractor) moduleRange(file *ast.SourceFile) SourceLocation {
@@ -3078,7 +3212,7 @@ func (e *extractor) nodeLocation(file *ast.SourceFile, node *ast.Node) SourceLoc
 }
 
 func (e *extractor) location(file *ast.SourceFile, start int, end int) SourceLocation {
-	relative := e.relativePath(file.FileName().AsString())
+	relative := e.sourceFilePath(file).relative
 	e.sourceDigest(file)
 	if start < 0 || end < 0 {
 		return SourceLocation{
@@ -3102,6 +3236,132 @@ func (e *extractor) location(file *ast.SourceFile, start int, end int) SourceLoc
 		EndLine:     endLine + 1,
 		EndColumn:   utf16Column(file.Text(), lineStarts, endLine, endOffset),
 	}
+}
+
+type fileClass uint8
+
+const (
+	fileWorkspaceSource      fileClass = iota + 1 // inside the real root, not .d.ts, no node_modules below the root
+	fileWorkspaceDeclaration                      // .d.ts inside the real root, no node_modules below the root
+	filePackage                                   // node_modules segment (below the root when inside it)
+	fileLib                                       // default library
+	fileOutside                                   // outside the root, not under node_modules
+)
+
+type fileInfo struct {
+	class       fileClass
+	physical    string // workspace-relative real path (../... when outside the root, or normalized absolute when no relative path exists)
+	packageName string // for filePackage: from the raw path, root-relative when inside the root
+}
+
+// sourceFilePath holds the path forms and cached ownership classification of a
+// source file.
+type sourceFilePath struct {
+	relative       string
+	quotedIdentity string
+	info           fileInfo
+}
+
+func (e *extractor) sourceFilePath(file *ast.SourceFile) *sourceFilePath {
+	entry, ok := e.sourceFilePaths[file]
+	if !ok {
+		name := file.FileName().AsString()
+		entry = &sourceFilePath{}
+		if planned, ok := e.plan.ownedPath(file); ok {
+			name = planned
+			entry.relative = e.relativePath(name)
+		} else {
+			entry.info = e.classifyPath(name, file.IsDeclarationFile, e.program.IsSourceFileDefaultLibrary(file.PathKey()))
+			entry.relative = entry.info.physical
+		}
+		entry.quotedIdentity = jsonQuote(e.canonicalFileIdentity(name))
+		if e.sourceFilePaths == nil {
+			e.sourceFilePaths = make(map[*ast.SourceFile]*sourceFilePath)
+		}
+		e.sourceFilePaths[file] = entry
+	}
+	return entry
+}
+
+func (e *extractor) fileInfo(file *ast.SourceFile) fileInfo {
+	if file == nil {
+		return fileInfo{}
+	}
+	entry := e.sourceFilePath(file)
+	if entry.info.class == 0 {
+		name := file.FileName().AsString()
+		if planned, ok := e.plan.ownedPath(file); ok {
+			name = planned
+		}
+		entry.info = e.classifyPath(name, file.IsDeclarationFile, e.program.IsSourceFileDefaultLibrary(file.PathKey()))
+	}
+	return entry.info
+}
+
+func (e *extractor) classifyPath(rawPath string, isDeclaration bool, isDefaultLib bool) fileInfo {
+	rawPath = normalizeSlash(rawPath)
+	if isDefaultLib {
+		return fileInfo{class: fileLib, physical: e.relativePath(rawPath)}
+	}
+	cs := e.host.FS().CaseSensitivity()
+	realRoot := e.realRoot()
+	realPath := e.realPath(rawPath)
+	realRest, inside := trimRoot(realRoot, realPath, cs)
+	if !inside {
+		realRest = realPath
+	}
+	physical := tspath.GetRelativePathFromDirectory(realRoot, realPath, cs)
+	if physical == "" {
+		physical = "."
+	}
+	if hasNodeModulesSegment(realRest, cs) {
+		pkg, ok := packageNameFromNodeModulesPath(e.trimWorkspaceRoot(rawPath), false, cs)
+		if !ok {
+			pkg, _ = packageNameFromNodeModulesPath(realRest, false, cs)
+		}
+		return fileInfo{class: filePackage, physical: physical, packageName: pkg}
+	}
+	if !inside {
+		return fileInfo{class: fileOutside, physical: physical}
+	}
+	if isDeclaration {
+		return fileInfo{class: fileWorkspaceDeclaration, physical: physical}
+	}
+	return fileInfo{class: fileWorkspaceSource, physical: physical}
+}
+
+func (e *extractor) realRoot() string {
+	if e.realWorkspaceRoot == "" {
+		e.realWorkspaceRoot = e.realPath(e.workspaceRoot)
+	}
+	return e.realWorkspaceRoot
+}
+
+func (e *extractor) realPath(path string) string {
+	return normalizeSlash(e.host.FS().Realpath(tspath.RootedPathFromAbsolute(path)).AsString())
+}
+
+func (e *extractor) trimWorkspaceRoot(path string) string {
+	cs := e.host.FS().CaseSensitivity()
+	if rest, ok := trimRoot(e.workspaceRoot, path, cs); ok {
+		return rest
+	}
+	if rest, ok := trimRoot(e.realRoot(), path, cs); ok {
+		return rest
+	}
+	return normalizeSlash(path)
+}
+
+func trimRoot(root, path string, cs tspath.CaseSensitivity) (string, bool) {
+	if root == "" || path == "" {
+		return "", false
+	}
+	root = strings.TrimSuffix(normalizeSlash(root), "/")
+	path = normalizeSlash(path)
+	if rest, ok := cs.TrimPrefix(path, root); ok && (rest == "" || strings.HasPrefix(rest, "/")) {
+		return rest, true
+	}
+	return "", false
 }
 
 func (e *extractor) relativePath(fileName string) string {

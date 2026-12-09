@@ -41,6 +41,8 @@ var (
 		"testdata/fixtures/relation-examples/a3-invocations/rules/domain-clock.ts",
 		"testdata/fixtures/relation-examples/a3-invocations/rules/query-writes-strict.ts",
 		"testdata/fixtures/relation-examples/a3-invocations/rules/security-callbacks-strict.ts",
+		"testdata/fixtures/relation-examples/a3-argument-bindings/rules/mint-confirmed.ts",
+		"testdata/fixtures/relation-examples/a3-argument-bindings/rules/authorize-own-actor-strict.ts",
 		"testdata/fixtures/relation-examples/a4-signatures/rules/handler-signatures.ts",
 		"testdata/fixtures/relation-examples/a4-signatures/rules/signature-evidence-strict.ts",
 		"testdata/fixtures/relation-examples/a4-signatures/rules/id-lookup-return.ts",
@@ -59,6 +61,10 @@ var (
 		"testdata/fixtures/relation-examples/a8-source-correspondence/rules/source-evidence-strict.ts",
 		"testdata/fixtures/relation-examples/a8-source-correspondence/rules/mapped-boundary-strict.ts",
 		"testdata/fixtures/relation-examples/a8-source-correspondence/rules/unused-links-strict.ts",
+		"testdata/fixtures/relation-examples/a10-type-assertions/rules/no-brand-casts.ts",
+		"testdata/fixtures/relation-examples/a10-type-assertions/rules/no-as-any.ts",
+		"testdata/fixtures/relation-examples/a10-type-assertions/rules/no-double-cast.ts",
+		"testdata/fixtures/relation-examples/a10-type-assertions/rules/domain-type-casts.ts",
 	}
 )
 

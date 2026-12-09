@@ -31,7 +31,9 @@ type RuleStatus struct {
 }
 
 // FilesResult contains document groups and workspace problems from one
-// completed publication. PhysicalRoot is the session's workspace directory.
+// completed publication. Workspace problems are the diagnostics without a
+// location, rule errors and configuration findings; no document group holds
+// them. PhysicalRoot is the session's workspace directory.
 // Rules lists, sorted by ID, every pack entry that has a valid ID that no other
 // entry uses, whatever its severity and whether or not its evaluation
 // succeeded. It is empty when the pack was not analyzed, for example when a
@@ -57,9 +59,11 @@ type publishedResult struct {
 // fileIndex groups the diagnostics of one completed result by document. It
 // is built once and read by every lookup of that result.
 type fileIndex struct {
-	root      string
-	byFile    map[string][]int
-	unlocated []int
+	root   string
+	byFile map[string][]int
+	// workspace holds the diagnostics without a location, the rule errors
+	// and the configuration findings.
+	workspace []int
 }
 
 // normalizeConfig detaches the session policy and resolves its paths once.
@@ -121,8 +125,8 @@ func newPublishedResult(result Result, root string, sourceDigests map[string]str
 		if item.DiagnosticKind == diagnostics.KindRuleExecutionError {
 			reusable = false
 		}
-		if item.SourceLocation == nil {
-			index.unlocated = append(index.unlocated, i)
+		if item.SourceLocation == nil || item.DiagnosticKind == diagnostics.KindRuleExecutionError || item.DiagnosticKind == diagnostics.KindRuleConfigurationError {
+			index.workspace = append(index.workspace, i)
 		} else {
 			file := documentName(root, item.SourceLocation.File)
 			index.byFile[file] = append(index.byFile[file], i)
@@ -211,7 +215,7 @@ func (p *publishedResult) project(files []string, all bool) FilesResult {
 	for _, file := range files {
 		result.Files = append(result.Files, p.group(file))
 	}
-	for _, i := range index.unlocated {
+	for _, i := range index.workspace {
 		result.WorkspaceProblems = append(result.WorkspaceProblems, p.result.Diagnostics[i])
 	}
 	result.WorkspaceProblems = cloneDiagnostics(result.WorkspaceProblems)

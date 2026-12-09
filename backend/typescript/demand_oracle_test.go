@@ -43,10 +43,35 @@ export async function run<T extends string>(value: Shape<T>, tuple: Tuple, callb
   require(key);
   return value;
 }
-export class Container { field = missing(); method() { return helper; } }
+export class Container { private secret = 1; protected guarded = 2; field = missing(); handler = () => helper(); method() { return helper; } }
+export function inspectContainer(value: Container) { return value; }
 export const anonymous = [1].map(value => value + 1);
+export function bindings(input: string, { part }: { part: string }, ...items: string[]) {
+  const alias = input;
+  accept(alias);
+  accept(part);
+  accept(absentName);
+  accept(...items);
+  accept`+"`tag ${input}`"+`;
+  accept(import("./other"));
+  accept(require("./other"));
+  input = "changed";
+}
+export const arrowExport = (value: number) => value;
+export const wrappedExport = makeHandler();
+function makeHandler() { return (value: number) => value; }
 export function unknown(value: MissingType): MissingType { return value; }
 export function literal(value: true | "ready"): true | "ready" { return value; }
+type LocalOnly = { local: boolean };
+const localCast = {} as LocalOnly;
+const doubleCast = "a" as unknown as Widget;
+const constCast = [1] as const;
+const nonNull = (localCast as LocalOnly | undefined)!;
+const satisfied = { id: "x" } satisfies Widget;
+const missingCast = localCast as MissingType;
+export function apply(f: () => number, g?: () => number) { return f() + (g ? g() : 0); }
+export function forward(f: () => number) { return apply(f, helper); }
+export const bound = apply(helper);
 `)
 	writeWorkspaceFile(t, root, "src/other.ts", `export interface Widget { id: string }; export function helper(): number { return 1; }`)
 	writeWorkspaceFile(t, root, "src/globals.d.ts", `declare var process: { env: Record<string, string> }; declare function require(value: string): any; declare module "node:fs" { export function readFileSync(path: string): string; }`)
@@ -80,6 +105,7 @@ export function literal(value: true | "ready"): true | "ready" { return value; }
 		"ts.signature_incomplete": "no known source-level witness for a missing checker signature or type slot",
 	}
 	coverage := map[string]int{}
+	reasons := map[facts.Value]bool{}
 	fixturesRun := 0
 	var description facts.ProducerDescription
 	for _, fixture := range fixtures {
@@ -126,6 +152,11 @@ export function literal(value: true | "ready"): true | "ready" { return value; }
 				}
 				coverage[predicate.Name]++
 				populated++
+				if predicate.Name == "ts.type_incomplete" {
+					for _, row := range want {
+						reasons[row[1]] = true
+					}
+				}
 				// A preceding selection must not supply tracking keys to this one.
 				producer.current = nil
 				selected, err := inspectEmission(context.Background(), producer, backend.CollectionRequest{WorkspaceRoot: fixture.root, Predicates: []facts.Predicate{predicate}})
@@ -166,6 +197,11 @@ export function literal(value: true | "ready"): true | "ready" { return value; }
 			} else {
 				t.Errorf("no fixture populated %s", name)
 			}
+		}
+	}
+	for _, reason := range []string{"methods_omitted", "external_members", "unresolved"} {
+		if !reasons[facts.Name(reason)] {
+			t.Errorf("no fixture populated ts.type_incomplete with /%s", reason)
 		}
 	}
 	for name := range exemptions {

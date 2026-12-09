@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -31,8 +32,8 @@ func TestFixtureRulesReportPlantedViolations(t *testing.T) {
 		"--json", "--explain",
 		"--workspace-root", testpack.Build(t, repoRoot, filepath.Join(repoRoot, "testdata/fixtures/workspace"), filepath.Join(repoRoot, "testdata/fixtures/rules/*.ts")),
 	}
-	first := runJSON(t, args)
-	second := runJSON(t, args)
+	first := runJSON(t, args, exitViolations)
+	second := runJSON(t, args, exitViolations)
 	if !bytes.Equal(first, second) {
 		t.Fatalf("two runs produced different output:\n%s\n---\n%s", first, second)
 	}
@@ -91,6 +92,7 @@ func TestRelationExamples(t *testing.T) {
 	families := []struct {
 		name        string
 		sourceLinks string
+		exit        int
 		want        []string
 	}{
 		{
@@ -131,6 +133,27 @@ func TestRelationExamples(t *testing.T) {
 				"arch.query-no-writes-strict indeterminate src/queries/indeterminate.ts:2",
 				"arch.security-callbacks-strict forbidden src/handlers/violation.ts:3",
 				"arch.security-callbacks-strict indeterminate src/handlers/indeterminate.ts:2",
+			},
+		},
+		{
+			name: "a3-argument-bindings",
+			want: []string{
+				"arch.authorize-own-actor-strict indeterminate src/operations/indeterminate.ts:6",
+				"arch.authorize-own-actor-strict indeterminate src/operations/indeterminate.ts:10",
+				"arch.authorize-own-actor-strict indeterminate src/operations/indeterminate.ts:13",
+				"arch.authorize-own-actor-strict violation src/operations/violation.ts:7",
+				"arch.authorize-own-actor-strict violation src/operations/violation.ts:10",
+				"arch.authorize-own-actor-strict violation src/operations/violation.ts:13",
+				"semantic.mint-confirmed indeterminate src/mints/indeterminate.ts:6",
+				"semantic.mint-confirmed indeterminate src/mints/indeterminate.ts:10",
+				"semantic.mint-confirmed indeterminate src/mints/indeterminate.ts:14",
+				"semantic.mint-confirmed violation src/mints/violation.ts:6",
+				"semantic.mint-confirmed violation src/mints/violation.ts:9",
+				"semantic.writes-through-operations unresolved src/store.ts:1",
+				"semantic.writes-through-operations violation src/routes/save.ts:4",
+				"semantic.writes-through-operations violation src/routes/save.ts:5",
+				"semantic.writes-through-operations violation src/routes/save.ts:6",
+				"semantic.writes-through-operations violation src/routes/save.ts:7",
 			},
 		},
 		{
@@ -195,6 +218,27 @@ func TestRelationExamples(t *testing.T) {
 				"arch.selected-source-links-applied-strict unused packages/contracts/src/public.ts:1",
 			},
 		},
+		{
+			name: "a10-type-assertions",
+			want: []string{
+				"semantic.no-brand-casts violation src/app/violation.ts:4",
+				"semantic.no-brand-casts violation src/app/violation.ts:5",
+				"semantic.no-brand-casts indeterminate src/app/incomplete.ts:2",
+				"arch.no-double-cast violation src/app/violation.ts:5",
+				"arch.no-as-any violation src/app/violation.ts:6",
+				"arch.no-as-any violation src/legacy/cast.js:2",
+				"arch.domain-type-casts violation src/app/violation.ts:7",
+			},
+		},
+		{
+			name: "config-findings",
+			exit: exitUsage,
+			want: []string{
+				"arch.writes-through-operations unresolved lintai.toml:5",
+				"arch.writes-through-operations unresolved lintai.toml:6",
+				"arch.writes-through-operations violation src/app/violation.ts:2",
+			},
+		},
 	}
 	for _, family := range families {
 		t.Run(family.name, func(t *testing.T) {
@@ -230,8 +274,8 @@ func TestRelationExamples(t *testing.T) {
 			if family.sourceLinks != "" {
 				args = append(args, "--source-links", family.sourceLinks)
 			}
-			first := runJSON(t, args)
-			second := runJSON(t, args)
+			first := runJSON(t, args, cmp.Or(family.exit, exitViolations))
+			second := runJSON(t, args, cmp.Or(family.exit, exitViolations))
 			if !bytes.Equal(first, second) {
 				t.Fatalf("two runs produced different output:\n%s\n---\n%s", first, second)
 			}
@@ -241,7 +285,7 @@ func TestRelationExamples(t *testing.T) {
 			}
 			got := make([]string, 0, len(items))
 			for _, item := range items {
-				if item.DiagnosticKind != diagnostics.KindArchitectureViolation {
+				if item.DiagnosticKind != diagnostics.KindArchitectureViolation && item.DiagnosticKind != diagnostics.KindRuleConfigurationError {
 					t.Fatalf("unexpected rule error: %+v", item)
 				}
 				got = append(got, fmt.Sprintf("%s %s %s:%d", item.RuleID, item.AssertionID, item.SourceLocation.File, item.SourceLocation.StartLine))
@@ -303,12 +347,12 @@ func TestServeSessionReplacesChangedProducerConfiguration(t *testing.T) {
 	}
 }
 
-func runJSON(t *testing.T, args []string) []byte {
+func runJSON(t *testing.T, args []string, want int) []byte {
 	t.Helper()
 	var stdout bytes.Buffer
 	err := run(context.Background(), args, &stdout)
-	if code := exitCode(err, io.Discard); code != exitViolations {
-		t.Fatalf("exit code %d, want %d: %v", code, exitViolations, err)
+	if code := exitCode(err, io.Discard); code != want {
+		t.Fatalf("exit code %d, want %d: %v", code, want, err)
 	}
 	return stdout.Bytes()
 }
@@ -345,6 +389,47 @@ func TestExitCodes(t *testing.T) {
 			}
 		})
 	}
+
+	// A configuration finding is invalid configuration, unless a rule could not run.
+	family := filepath.Join(repoRoot, "testdata/fixtures/relation-examples/config-findings")
+	familyRule := filepath.Join(family, "rules/writes-through-operations.ts")
+	configured := filepath.Join(family, "workspace")
+	ruleFile := func(name, source string) string {
+		path := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(path, []byte(source), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	broken := ruleFile("broken.ts", `throw "initialization failed"; export default {};`+"\n")
+	t.Run("configuration finding and rule error", func(t *testing.T) {
+		err := run(context.Background(), []string{"--workspace-root", testpack.Build(t, repoRoot, configured, familyRule, broken)}, io.Discard)
+		if code := exitCode(err, io.Discard); code != exitRuleError {
+			t.Fatalf("exit code %d, want %d: %v", code, exitRuleError, err)
+		}
+	})
+
+	t.Run("configuration finding text", func(t *testing.T) {
+		options := ruleFile("options.ts", `import { dl, rule } from "@lintai/sdk";
+export default rule("arch.options").version(1)
+	.program(dl`+"`"+`Decl v(M). v(M) :- ts.module_path(M, "none.ts"). Decl problem(Entry). problem("") :- ts.module_path(_, _).`+"`"+`)
+	.report("v").reportConfig("problem").message(() => "options problem");
+`)
+		var stdout bytes.Buffer
+		err := run(context.Background(), []string{"--workspace-root", testpack.Build(t, repoRoot, configured, familyRule, options)}, &stdout)
+		if code := exitCode(err, io.Discard); code != exitUsage {
+			t.Fatalf("exit code %d, want %d: %v", code, exitUsage, err)
+		}
+		lines := strings.Split(stdout.String(), "\n")
+		for _, want := range []string{
+			"lintai.toml:5:3: error [arch.writes-through-operations/unresolved] This configured write cannot be resolved to an exported function, interface or class declaration: missing or unsupported declaration (option /writes/1)",
+			"error [arch.options/problem] options problem (options)",
+		} {
+			if !slices.Contains(lines, want) {
+				t.Errorf("text output has no line %q:\n%s", want, stdout.String())
+			}
+		}
+	})
 }
 
 func TestFactsCommandPropagatesSourceLinksConfigurationErrors(t *testing.T) {
@@ -360,6 +445,123 @@ func TestFactsCommandPropagatesSourceLinksConfigurationErrors(t *testing.T) {
 	}
 	if err == nil || !strings.Contains(err.Error(), "invalid --source-links: unsupported version 2") {
 		t.Fatalf("source-links config error was lost by the CLI: %v", err)
+	}
+}
+
+func TestFactsCrossConfigCaseMismatchedImport(t *testing.T) {
+	workspace := t.TempDir()
+	files := map[string]string{
+		"a/tsconfig.json": `{"compilerOptions":{"module":"preserve","moduleResolution":"bundler","noEmit":true},"files":["main.ts"]}`,
+		"a/main.ts":       `import { foo, type Box } from "./FOO"; export function main(box: Box) { return foo() + box.value; }`,
+		"a/foo.ts":        `export interface Box { value: number; } export function foo() { return 1; } export const arrow = () => foo();`,
+		"b/tsconfig.json": `{"compilerOptions":{"module":"preserve","moduleResolution":"bundler","noEmit":true},"files":["caller.ts"]}`,
+		"b/caller.ts":     `import { foo, arrow, type Box } from "../a/foo"; function take(fn: () => number) { return fn(); } export function caller(box: Box) { setTimeout(foo, 0); return take(foo) + arrow() + box.value; } export { foo, arrow };`,
+	}
+	for rel, content := range files {
+		full := filepath.Join(workspace, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(workspace, "a", "FOO.ts")); err != nil {
+		t.Skip("case-sensitive filesystem")
+	}
+
+	for _, mode := range []string{"tsconfig", "walk"} {
+		t.Run(mode, func(t *testing.T) {
+			var stdout bytes.Buffer
+			err := run(context.Background(), []string{
+				"facts", "--workspace-root", workspace, "--files", mode,
+			}, &stdout)
+			if code := exitCode(err, io.Discard); code != exitClean {
+				t.Fatalf("exit code %d, want %d: %v", code, exitClean, err)
+			}
+			lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+			var hasModulePath, hasOwner, hasFoo, hasArrow, hasSite bool
+			var hasImportEdge, hasTypeRefTarget, hasDeclOrigin, hasTypeProp bool
+			var boxTypeID string
+			for _, line := range lines {
+				if line == `ts.module_path("ts:module:a/foo.ts","a/foo.ts").` {
+					hasModulePath = true
+				}
+				if line == `ts.module_owner_config("ts:module:a/foo.ts","a/tsconfig.json").` {
+					hasOwner = true
+				}
+				if strings.HasPrefix(line, "ts.fn(") {
+					if strings.Contains(line, `"a/FOO.ts"`) {
+						t.Fatalf("function used non-planned casing: %s", line)
+					}
+					if strings.HasSuffix(line, `,"a/foo.ts","foo").`) {
+						hasFoo = true
+					}
+					if strings.HasSuffix(line, `,"a/foo.ts","arrow").`) {
+						hasArrow = true
+					}
+				}
+				if strings.HasPrefix(line, "ts.site(") {
+					if strings.Contains(line, `"a/FOO.ts"`) {
+						t.Fatalf("site used non-planned casing: %s", line)
+					}
+					if strings.HasSuffix(line, `,"a/foo.ts").`) {
+						hasSite = true
+					}
+				}
+				if strings.HasPrefix(line, "ts.import_edge(") {
+					if strings.Contains(line, `"a/FOO.ts"`) {
+						t.Fatalf("import edge used non-planned casing: %s", line)
+					}
+					if strings.HasSuffix(line, `,"a/main.ts","a/foo.ts","./FOO").`) {
+						hasImportEdge = true
+					}
+				}
+				if strings.HasPrefix(line, "ts.type_ref_target(") {
+					if strings.Contains(line, `"a/FOO.ts"`) {
+						t.Fatalf("type ref target used non-planned casing: %s", line)
+					}
+					if strings.HasSuffix(line, `,"a/foo.ts").`) {
+						hasTypeRefTarget = true
+					}
+				}
+				if strings.HasPrefix(line, "ts.declaration_origin(") {
+					if strings.Contains(line, `"a/FOO.ts"`) {
+						t.Fatalf("declaration origin used non-planned casing: %s", line)
+					}
+					if strings.HasSuffix(line, `,/source_file,"a/foo.ts").`) {
+						hasDeclOrigin = true
+					}
+				}
+				if strings.HasPrefix(line, "ts.type_named(") {
+					if strings.Contains(line, `"a/FOO.ts"`) {
+						t.Fatalf("named type used non-planned casing: %s", line)
+					}
+					if rest, ok := strings.CutPrefix(line, `ts.type_named("`); ok && strings.HasSuffix(rest, `","a/foo.ts","Box").`) {
+						boxTypeID = strings.TrimSuffix(rest, `","a/foo.ts","Box").`)
+					}
+				}
+				if strings.HasPrefix(line, "ts.declaration_metadata_incomplete(") && strings.Contains(line, ",/conflict)") {
+					t.Fatalf("unexpected declaration metadata conflict: %s", line)
+				}
+				if strings.HasPrefix(line, "ts.type_incomplete(") && strings.Contains(line, ",/conflict)") {
+					t.Fatalf("unexpected type conflict: %s", line)
+				}
+			}
+			if boxTypeID != "" {
+				propPrefix := `ts.type_prop("` + boxTypeID + `","value",`
+				for _, line := range lines {
+					if strings.HasPrefix(line, propPrefix) {
+						hasTypeProp = true
+						break
+					}
+				}
+			}
+			if !hasModulePath || !hasOwner || !hasFoo || !hasArrow || !hasSite || !hasImportEdge || !hasTypeRefTarget || !hasDeclOrigin || boxTypeID == "" || !hasTypeProp {
+				t.Fatalf("missing expected facts (modulePath=%v owner=%v foo=%v arrow=%v site=%v importEdge=%v typeRefTarget=%v declOrigin=%v boxTypeID=%q typeProp=%v):\n%s",
+					hasModulePath, hasOwner, hasFoo, hasArrow, hasSite, hasImportEdge, hasTypeRefTarget, hasDeclOrigin, boxTypeID, hasTypeProp, stdout.String())
+			}
+		})
 	}
 }
 
@@ -649,6 +851,7 @@ export default rule(` + strconvQuote(id) + `).version(1).program(dl` + "`Decl v(
 export default rule("arch.metadata").version(7)
 	.facts(() => { throw new Error("facts callback ran"); })
 	.program(() => { throw new Error("program callback ran"); })
+	.reportConfig("config_b", "config_a")
 	.report("reported_b", "reported_a")
 	.expectNonEmpty("expected_b", "expected_a")
 	.message(() => { throw new Error("message callback ran"); });
@@ -685,6 +888,7 @@ export default rule("arch.dup-config").version(1).program(dl` + "`Decl v(M). v(M
 			Path           string   `json:"path"`
 			Version        int      `json:"version"`
 			Report         []string `json:"report"`
+			ReportConfig   []string `json:"reportConfig"`
 			ExpectNonEmpty []string `json:"expectNonEmpty"`
 		} `json:"rules"`
 		Errors []struct{ Path, ID, Message string } `json:"errors"`
@@ -695,14 +899,15 @@ export default rule("arch.dup-config").version(1).program(dl` + "`Decl v(M). v(M
 	gotRules := make([]string, 0, len(list.Rules))
 	for _, item := range list.Rules {
 		gotRules = append(gotRules, item.ID+" "+item.Path)
-		if item.ExpectNonEmpty == nil {
-			t.Errorf("%s metadata arrays must be JSON arrays, got report=%v expectNonEmpty=%v", item.ID, item.Report, item.ExpectNonEmpty)
+		if item.ExpectNonEmpty == nil || item.ReportConfig == nil {
+			t.Errorf("%s metadata arrays must be JSON arrays, got report=%v reportConfig=%v expectNonEmpty=%v", item.ID, item.Report, item.ReportConfig, item.ExpectNonEmpty)
 		}
 		if item.ID == "arch.metadata" {
-			if item.Version != 7 || !slices.Equal(item.Report, []string{"reported_b", "reported_a"}) || !slices.Equal(item.ExpectNonEmpty, []string{"expected_b", "expected_a"}) {
-				t.Errorf("loaded metadata differs: got version=%d report=%q expectNonEmpty=%q", item.Version, item.Report, item.ExpectNonEmpty)
+			if item.Version != 7 || !slices.Equal(item.Report, []string{"reported_b", "reported_a", "config_b", "config_a"}) ||
+				!slices.Equal(item.ReportConfig, []string{"config_b", "config_a"}) || !slices.Equal(item.ExpectNonEmpty, []string{"expected_b", "expected_a"}) {
+				t.Errorf("loaded metadata differs: got version=%d report=%q reportConfig=%q expectNonEmpty=%q", item.Version, item.Report, item.ReportConfig, item.ExpectNonEmpty)
 			}
-		} else if item.Version != 1 || !slices.Equal(item.Report, []string{"v"}) || len(item.ExpectNonEmpty) != 0 {
+		} else if item.Version != 1 || !slices.Equal(item.Report, []string{"v"}) || len(item.ReportConfig) != 0 || len(item.ExpectNonEmpty) != 0 {
 			t.Errorf("default metadata differs for %s: got version=%d report=%q expectNonEmpty=%q", item.ID, item.Version, item.Report, item.ExpectNonEmpty)
 		}
 	}

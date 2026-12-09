@@ -38,7 +38,7 @@ Everything else is unchanged:
 
 ## 3. Read first
 
-- `internal/tsgo/lintaiapi/snapshot.go`: function indexing, call and reference extraction, `keepModuleFiles`, `mergeSnapshot` and `sortSnapshot`. For `registerSite` and `sourceNodeID`, see `internal/tsgo/lintaiapi/source_sites.go`.
+- `internal/tsgo/lintaiapi/snapshot.go`: function indexing, call and reference extraction, `mergeSnapshot` and `sortSnapshot`. For `registerSite` and `sourceNodeID`, see `internal/tsgo/lintaiapi/source_sites.go`.
 - `internal/tsgo/lintaiapi/relation_operations.go`: `relationOperations` and the operation groups.
 - `backend/typescript/schema.mg`: `call_unresolved`, `fn_ref`, `fn_value_escape*`, `signature_param` (integer argument style).
 - `backend/typescript/prelude.mg`: `calls`, `references`, `owner_has_unresolved_call`, `owner_reaches_unresolved`, `owner_reaches_ambient_strict`.
@@ -54,13 +54,13 @@ Everything else is unchanged:
 
 A parameter `p` of a collected function `F` (that is, `e.functionNodes[F] != nil`) is eligible when all of these hold:
 
-1. Its name is an identifier, not a binding pattern. Require exactly one declaration on the symbol without following aliases. Apply this test to calls, transfers and forwarding.
+1. Its name is an identifier, not a binding pattern. The symbol's value declaration is the parameter, without following aliases. Apply this test to calls, transfers and forwarding.
 2. It has no initializer and no `...`.
 3. It is not a TypeScript `this` parameter.
 4. Reject writes to the parameter in `F` and its nested functions. Use `ast.IsAssignmentTarget` and resolve shorthand property names with `GetShorthandAssignmentValueSymbol`. Check type-only wrappers around assignment targets too. Include compound assignments, updates, shorthand and rest destructuring, and `for…in/of` targets.
 5. Reject `with`, any identifier `arguments`, and calls whose callee is named `eval` after stripping outer expressions. These conservative exclusions also apply in nested functions.
 
-Do not use the checker's private `isSymbolAssigned`. Compute eligibility with one walk of `F`'s subtree that collects the assigned parameter symbols and the dynamic-scope exclusions. Cache it per `F`, and run it only when a requested fact needs a parameter of `F`.
+Do not use the checker's private `isSymbolAssigned`. Eligibility reads the parameter index that `walkFunctions` builds for `param_assigned` (argument-binding-facts section 6.3): a parameter is ineligible when the index marks it assigned or rebound, or marks its function dynamic. Build the index only when a parameter relation is requested.
 
 The runtime index of a parameter is its position among `F`'s parameters, not counting a `this` parameter.
 
@@ -71,7 +71,7 @@ The runtime index of a parameter is its position among `F`'s parameters, not cou
 In `recordRuntimeCall`, when the call is recorded as unresolved, also emit `param_call(Site, F, Index)` when:
 
 - the node is a `CallExpression`, including an optional call `f?.()`, and not a `new` or tagged template;
-- the callee, after `ast.SkipOuterExpressions(…, ast.OEKAll)`, is an identifier whose symbol, without alias resolution, has exactly one declaration, and that declaration is an eligible parameter of `F` (section 4.1);
+- the callee, after `ast.SkipOuterExpressions(…, ast.OEKAll)`, is an identifier whose symbol, without alias resolution, has an eligible parameter of `F` as its value declaration (section 4.1);
 - the site's owner is `F` or a collected function nested in `F`. If the owner is unsupported, a module, or not nested in `F`, emit nothing.
 
 The site keeps its `call_unresolved` row.
@@ -91,40 +91,26 @@ Let `args` be the call's arguments. Iterate over fixed runtime parameters, stopp
 - Otherwise let `v = ast.SkipOuterExpressions(args[i], ast.OEKAll)`, then:
   - **Null or undefined:** if `v` is `null`, `void <expression>`, or an identifier resolving to the global `undefined`, emit `call_arg_none(Site, i)`.
   - **Forwarded parameter:** if `v` is an identifier whose symbol is an eligible parameter `j` of a collected function `P`, and the call's owner is `P` or nested in `P`, emit `call_arg_param(Site, i, P, j)`.
-  - **Known function:** if `v` is an inline function expression or arrow function with a collected record, or an identifier or property access whose `certainBindingTarget` is non-nil, record a candidate `(Site, i, RefSiteID, Target)`. `RefSiteID` is `e.sourceNodeID("site", "site-v1", refNode)`, where `refNode` is the node `matchFnRef` or `createsFunctionValue` would pass to `recordFnRef` for this argument.
+  - **Known function:** if `v` is an inline function expression or arrow function, or an identifier or property access, register the unwrapped argument node as pending for `(Site, i)`. When `walkFacts` records the `fn_ref` of that node, emit `call_arg_fn(Site, i, RefSite)` if the target is certain (`certainBindingTarget`, or an inline function). The argument and its call share the same owner, so the reference has the call's attribution.
   - **Anything else:** emit nothing for `i`.
 
 Keep the actual function-like implementation node on the descriptor in `indexFunctions`, not a lookup alias. The parameter list must also be available for functions owned by another config group. For global `undefined`, use `e.checker.IsUndefinedSymbol`; a shadowing variable is not evidence of absence.
 
-After `walkFacts` has finished a file, keep a candidate only if its `FnRef` matches both the reference site ID and target, and both sites have the same attribution (owner or unsupported reason). Drop other candidates. Thus a binding on an owned call also has a reference from that owner.
+### 4.5 Function containment
 
-### 4.5 `fn_encloses`
+Function containment uses `ts.fn_owner` and `ts.fn_attribution_unsupported` (argument-binding-facts section 7). Parameter calls, escapes and forwarding use the same owner chain. There is no separate enclosure relation.
 
-Emit `fn_encloses(Outer, Inner)` for the immediate enclosing function execution context when both functions are collected. Match `walkFacts` ownership for bodies and parameters: decorators and computed member names execute in the surrounding context, not in the method body. Do not skip an uncollected execution context. Use this same chain for parameter calls, escapes and forwarding.
-
-Lexical enclosure does not prove two closures share an invocation: `other.run()` inside `make(f, other)` can invoke a method from an earlier `make`. For captured parameters, emit parameter evidence only if every intervening closure is a fresh inline function literal invoked directly or passed directly as a callback at its creation site. Otherwise retain ordinary unresolved-call or unknown-transfer evidence and omit forwarding bindings. In particular, a returned method capturing `f` stays unbound. This restriction does not change enclosure rows.
+Lexical enclosure does not prove two closures share an invocation: `other.run()` inside `make(f, other)` can invoke a method from an earlier `make`. For captured parameters, emit parameter evidence only if every intervening closure is a fresh inline function literal invoked directly or passed directly as a callback at its creation site. Otherwise retain ordinary unresolved-call or unknown-transfer evidence and omit forwarding bindings. In particular, a returned method capturing `f` stays unbound. This restriction does not change `fn_owner` rows.
 
 ### 4.6 Snapshot, merge and order
 
-Add the new facts to `Snapshot`, sort by all fields and deduplicate full tuples as for `FunctionEscapes` and `FnRefs`. Do not deduplicate argument rows by site alone. In `keepModuleFiles`, retain enclosure rows only for retained functions; parameter rows only for retained functions and matching unresolved-call or unknown-escape evidence; and argument rows only for surviving call edges and their surviving referenced entities. A demoted edge must lose all bindings. Register no new sites, tracking rows or locations.
+Add the new facts to `Snapshot`, sort by all fields and deduplicate full tuples as for `FunctionEscapes` and `FnRefs`. Do not deduplicate argument rows by site alone. Owner planning is the retention boundary. `indexFunctions` indexes only files that have an owner, and the owner collects every indexed function, so every function that a binding row names is a `ts.fn`. No post-merge filter runs. Register no new sites, tracking rows or locations.
 
 ## 5. Schema (`backend/typescript/schema.mg`)
 
 Add after `fn_value_escape_unknown`:
 
 ```
-Decl fn_encloses(Outer, Inner)
-  descr [
-    extensional(),
-    doc("Inner is a collected function whose nearest enclosing function-like node is the collected function Outer."),
-    arg(Outer, "Outer"),
-    arg_role(Outer, "entity"),
-    arg_report_support(Outer, "required"),
-    arg(Inner, "Inner"),
-    arg_role(Inner, "entity"),
-    arg_report_support(Inner, "required")
-  ].
-
 Decl param_call(Site, Fn, Index)
   descr [
     extensional(),
@@ -201,13 +187,19 @@ In `backend/typescript/backend.go`, bump the implementation stamp to `typescript
 
 ## 6. Prelude (`backend/typescript/prelude.mg`)
 
-Add after `module_has_unresolved_call`:
+After `site_attribution_unknown` (see also section 4.3 of `specs/argument-binding-facts.md`):
 
 ```
 Decl fn_within(Inner, Outer).
 fn_within(F, F) :- fn(F, _, _).
-fn_within(I, O) :- fn_encloses(M, I), fn_within(M, O).
+fn_within(Inner, Outer) :- fn_owner(Inner, Mid), fn(Mid, _, _), fn_within(Mid, Outer).
+Decl site_within_fn(Site, Fn).
+site_within_fn(Site, Fn) :- site_owner(Site, Inner), fn_within(Inner, Fn).
+```
 
+Add after `module_has_unresolved_call`:
+
+```
 Decl call_arg_bound(Site, Index).
 call_arg_bound(S, I) :- call_arg_fn(S, I, _).
 call_arg_bound(S, I) :- call_arg_param(S, I, _, _).
@@ -283,20 +275,19 @@ Add the new relations to `relationOperations`:
 
 | Relation | Operations |
 |---|---|
-| `fn_encloses` | `functionOperations` |
 | `param_call` | `callOperations` |
 | `param_escape` | `callOperations` |
 | `call_arg_param` | `callOperations` |
 | `call_arg_none` | `callOperations` |
-| `call_arg_fn` | `callOperations` plus `functionRefs: true` (the post-pass in section 4.4 needs `fn_ref` collection) |
+| `call_arg_fn` | `callOperations` plus `functionRefs: true` (the `fn_ref` hook in section 4.4 needs `fn_ref` collection) |
 
-The table lists prerequisites. Add explicit demand flags for the new work, including operation union and full collection. Existing relation requests must not start eligibility scans or allocate binding candidates. Gate both candidate collection and validation on demand for `call_arg_fn`. `fn_encloses` alone must not start `walkFacts`.
+The table lists prerequisites. Add explicit demand flags for the new work, including operation union and full collection. Existing relation requests other than parameter relations must not build the parameter index or register pending argument bindings. Gate pending-argument registration on demand for `call_arg_fn`. `fn_owner` alone must not start `walkFacts`.
 
 ## 8. Documentation
 
 ### `docs/api.md`
 
-- Add the six base relations and the prelude predicates of section 6, with the meanings from sections 6.1 and 6.3.
+- Add the five base relations and the prelude predicates of section 6, with the meanings from sections 6.1 and 6.3.
 - In the invocation and prelude sections, add this distinction:
 
   > If `good()` calls `apply(pure)` and `bad()` calls `apply(Date.now)`, the unknown argument affects `bad`, not `good`. A forwarded parameter transfers the obligation to its caller. `apply` itself remains conditional.
@@ -326,7 +317,7 @@ Add `TestCallbackParameterBindings`, with one fixture per case and exact rows as
    - default value, destructured, or rest;
    - the function uses `arguments` or `eval`.
 6. A `this` parameter shifts the index: `function g(this: X, f) { f(); }` gives index 0.
-7. Nested closure `xs.map(x => f(x))`: `param_call(S, F, 0)` with the arrow as site owner, and `fn_encloses(F, arrow)`.
+7. Nested closure `xs.map(x => f(x))`: `param_call(S, F, 0)` with the arrow as site owner, and `fn_owner(arrow, F)`.
 8. Escapes `xs.forEach(f)`, `p.then(f)`, `setTimeout(f)`: `param_escape`.
 9. Not parameter calls: `new f()`, a tagged template `` f`x` ``, `f.call(null)`, `opts.cb()`.
 10. Tagged template calls to a workspace function: no bindings.
@@ -350,12 +341,12 @@ For each case, assert `owner_reaches_unbound_call`, `owner_has_param_obligation`
 9. A function with two parameter calls, one bound and one absent: clean. One bound and one unknown: unbound.
 10. An unknown function value passed to external code (`xs.forEach(letBound)`): unbound by the new predicate, unchanged for `owner_reaches_unresolved`.
 
-Check that every `call_arg_fn(S, I, Ref)` has a matching `fn_ref(Ref, T)` with the same owner or unsupported attribution reason as `S`. Include an unsupported instance field initializer and a cross-file `TsconfigFiles` case with a demoted call edge.
+Check that every `call_arg_fn(S, I, Ref)` has a matching `fn_ref(Ref, T)` with the same owner or unsupported attribution reason as `S`. Include an unsupported instance field initializer and a cross-file `TsconfigFiles` case calling an unowned file.
 
 ### Demand and parity
 
-- `TestRelationOperationsCoversAllBaseRelations` passes with the six new relations.
-- Extend `backend/typescript/demand_oracle_test.go` so `TestRequestedRelationsMatchFullCollection` has at least one row per new relation, with identical single-relation rows and anchors. In `TestDemandSkipsCollectors`, check that old relation requests skip the new work and enclosure alone skips `walkFacts`.
+- `TestRelationOperationsCoversAllBaseRelations` passes with the five new relations.
+- Extend `backend/typescript/demand_oracle_test.go` so `TestRequestedRelationsMatchFullCollection` has at least one row per new relation, with identical single-relation rows and anchors. In `TestDemandSkipsCollectors`, check that old relation requests skip the new work and `fn_owner` alone skips `walkFacts`.
 - `cmd/lintai` golden files: existing relations are byte-identical to the baseline. Regenerate with `LINTAI_UPDATE_GOLDEN=1` and review the diff to confirm it only adds rows of the new relations.
 
 ### Whole-repository gates
