@@ -45,7 +45,6 @@ type ArgumentNone struct {
 type parameterIndex struct {
 	assigned map[*ast.Node]bool
 	dynamic  map[*ast.Node]bool
-	names    map[string]int
 	stack    []*ast.Node
 }
 
@@ -53,7 +52,6 @@ func newParameterIndex() *parameterIndex {
 	return &parameterIndex{
 		assigned: make(map[*ast.Node]bool),
 		dynamic:  make(map[*ast.Node]bool),
-		names:    make(map[string]int),
 	}
 }
 
@@ -100,7 +98,7 @@ func (e *extractor) boundParameter(identifier *ast.Node, owner *functionState) (
 		return nil, 0, false
 	}
 	parameter := symbol.ValueDeclaration()
-	if parameter == nil || !ast.IsParameterDeclaration(parameter) || !ast.IsIdentifier(parameter.Name()) || parameter.Parent == nil {
+	if parameter == nil || !ast.IsParameterDeclaration(parameter) || !ast.IsIdentifier(parameter.Name()) {
 		return nil, 0, false
 	}
 	fn := parameter.Parent
@@ -112,19 +110,18 @@ func (e *extractor) boundParameter(identifier *ast.Node, owner *functionState) (
 	if declaration.Initializer != nil || declaration.DotDotDotToken != nil {
 		return nil, 0, false
 	}
-	if e.parameters == nil || e.parameters.dynamic[fn] || e.parameters.assigned[parameter] {
+	if e.parameters.dynamic[fn] || e.parameters.assigned[parameter] {
 		return nil, 0, false
 	}
 	return record, index, true
 }
 
-func (p *parameterIndex) enterFunction(fn *ast.Node) []string {
+func (p *parameterIndex) enterFunction(fn *ast.Node) {
 	p.stack = append(p.stack, fn)
 	parameters := fn.Parameters()
 	if len(parameters) == 0 {
-		return nil
+		return
 	}
-	var pushed []string
 	// A duplicate parameter name or a function declaration directly in the
 	// body leaves one symbol for several bindings, so mark every identifier
 	// parameter with that name assigned.
@@ -145,46 +142,37 @@ func (p *parameterIndex) enterFunction(fn *ast.Node) []string {
 		if ast.IsThisParameter(parameter) {
 			continue
 		}
-		name := parameter.Name()
-		bind(name)
-		if name != nil && ast.IsIdentifier(name) {
-			text := name.Text()
-			p.names[text]++
-			pushed = append(pushed, text)
-		}
+		bind(parameter.Name())
 	}
-	if len(pushed) > 0 {
-		if body := fn.Body(); body != nil && ast.IsBlock(body) {
-			for _, statement := range body.Statements() {
-				if !ast.IsFunctionDeclaration(statement) || statement.Body() == nil {
-					continue
-				}
-				if name := statement.Name(); name != nil && ast.IsIdentifier(name) && bindings[name.Text()] > 0 {
-					bindings[name.Text()]++
-				}
-			}
-		}
-		for _, parameter := range parameters {
-			if ast.IsThisParameter(parameter) {
+	if body := fn.Body(); body != nil && ast.IsBlock(body) {
+		for _, statement := range body.Statements() {
+			if !ast.IsFunctionDeclaration(statement) || statement.Body() == nil {
 				continue
 			}
-			if name := parameter.Name(); name != nil && ast.IsIdentifier(name) && bindings[name.Text()] > 1 {
-				p.assigned[parameter] = true
+			if name := statement.Name(); name != nil && ast.IsIdentifier(name) && bindings[name.Text()] > 0 {
+				bindings[name.Text()]++
 			}
 		}
 	}
-	return pushed
-}
-
-func (p *parameterIndex) leaveFunction(pushed []string) {
-	p.stack = p.stack[:len(p.stack)-1]
-	for _, name := range pushed {
-		if p.names[name] <= 1 {
-			delete(p.names, name)
-		} else {
-			p.names[name]--
+	for _, parameter := range parameters {
+		if ast.IsThisParameter(parameter) {
+			continue
+		}
+		if name := parameter.Name(); name != nil && ast.IsIdentifier(name) && bindings[name.Text()] > 1 {
+			p.assigned[parameter] = true
 		}
 	}
+}
+
+func (p *parameterIndex) hasParameter(name string) bool {
+	for _, fn := range p.stack {
+		for _, parameter := range fn.Parameters() {
+			if !ast.IsThisParameter(parameter) && parameter.Name() != nil && ast.IsIdentifier(parameter.Name()) && parameter.Name().Text() == name {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (p *parameterIndex) markDynamic() {
@@ -202,7 +190,7 @@ func (e *extractor) indexParameterNode(node *ast.Node) {
 		if name == "arguments" {
 			e.parameters.markDynamic()
 		}
-		if e.parameters.names[name] > 0 && (isAssignedName(node) || isInitializedVarBinding(node)) {
+		if len(e.parameters.stack) > 0 && (isAssignedName(node) || isInitializedVarBinding(node)) && e.parameters.hasParameter(name) {
 			if symbol := e.assignedSymbol(node); symbol != nil {
 				declaration := symbol.ValueDeclaration()
 				if declaration != nil && ast.IsParameterDeclaration(declaration) && ast.IsIdentifier(declaration.Name()) {
@@ -243,9 +231,6 @@ func isInitializedVarBinding(node *ast.Node) bool {
 }
 
 func (e *extractor) emitParameterAssignments() {
-	if e.parameters == nil {
-		return
-	}
 	for declaration := range e.parameters.assigned {
 		if function, position, ok := e.parameterOf(declaration); ok {
 			e.parameterAssignments = append(e.parameterAssignments, ParameterAssignment{

@@ -1670,13 +1670,12 @@ func (e *extractor) walkFunctions(node *ast.Node, currentFunction *functionState
 		return
 	}
 	var functionOwner *functionState
-	var pushed []string
 	indexedFunction := false
 	if ast.IsFunctionLike(node) {
 		e.collectFunction(node, currentFunction, origin)
 		functionOwner = newFunctionState(node, e.functionNodes[node], currentFunction)
 		if e.parameters != nil && node.Body() != nil {
-			pushed = e.parameters.enterFunction(node)
+			e.parameters.enterFunction(node)
 			indexedFunction = true
 		}
 	} else if e.parameters != nil {
@@ -1687,7 +1686,7 @@ func (e *extractor) walkFunctions(node *ast.Node, currentFunction *functionState
 		return false
 	})
 	if indexedFunction {
-		e.parameters.leaveFunction(pushed)
+		e.parameters.stack = e.parameters.stack[:len(e.parameters.stack)-1]
 	}
 }
 
