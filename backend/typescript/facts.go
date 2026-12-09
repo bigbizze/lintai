@@ -612,7 +612,7 @@ func (b *projection) typeFacts(item lintaiapi.TypeFact) error {
 		}
 		b.output.Add(b.relations["type_literal"], id, facts.Name(item.Literal.Kind), value)
 	}
-	if item.Kind == "type_param" && item.ParamName != "" {
+	if item.ParamName != "" {
 		b.output.Add(b.relations["type_param_name"], id, str(item.ParamName))
 	}
 	for _, prop := range item.Props {
@@ -624,16 +624,14 @@ func (b *projection) typeFacts(item lintaiapi.TypeFact) error {
 			b.output.Add(b.relations["type_prop_readonly"], id, str(prop.Name))
 		}
 	}
-	if item.Kind == "function" {
-		for index, param := range item.SigParams {
-			b.output.Add(b.relations["type_sig_param"], id, facts.Number(int64(index)), str(param))
-		}
-		if err := b.marks(id, item.SigMarks, b.relations["type_sig_param_optional"], b.relations["type_sig_param_rest"]); err != nil {
-			return err
-		}
-		if item.SigReturns != "" {
-			b.output.Add(b.relations["type_sig_returns"], id, str(item.SigReturns))
-		}
+	for index, param := range item.SigParams {
+		b.output.Add(b.relations["type_sig_param"], id, facts.Number(int64(index)), str(param))
+	}
+	if err := b.marks(id, item.SigMarks, b.relations["type_sig_param_optional"], b.relations["type_sig_param_rest"]); err != nil {
+		return err
+	}
+	if item.SigReturns != "" {
+		b.output.Add(b.relations["type_sig_returns"], id, str(item.SigReturns))
 	}
 	for _, reason := range item.Incomplete {
 		value, err := name(reason)

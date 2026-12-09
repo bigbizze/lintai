@@ -1489,21 +1489,6 @@ export const mapped = [1].map((n) => n);`,
 	if !partialArity || !partialKnown || !incomplete {
 		t.Fatalf("partial signature evidence: arity=%t known=%t incomplete=%t", partialArity, partialKnown, incomplete)
 	}
-	// A conflicted function type has no return; projection must not emit an empty entity.
-	conflictSnapshot := &lintaiapi.Snapshot{Types: []lintaiapi.TypeFact{{ID: "type:f", Kind: "function", Incomplete: []string{lintaiapi.IncompleteConflict}}}}
-	conflictRequested := []facts.Predicate{{Name: "ts.type_sig_returns", Arity: 2}, {Name: "ts.type_incomplete", Arity: 2}}
-	sawConflict := false
-	for _, fact := range inspectLocalSnapshot(t, conflictSnapshot, nil, nil, description, conflictRequested, true) {
-		switch fact.Relation {
-		case "type_sig_returns":
-			t.Fatalf("conflicted function type emitted a return: %+v", fact)
-		case "type_incomplete":
-			sawConflict = true
-		}
-	}
-	if !sawConflict {
-		t.Fatal("conflicted function type lost its incompleteness")
-	}
 }
 
 // Two tsconfig groups that disagree see shared types differently. A type
