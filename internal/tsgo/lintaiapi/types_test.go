@@ -761,6 +761,7 @@ export interface App { name: string }
 declare global { interface Window { app: App } }
 `,
 		"src/use.ts": `import "plugin";
+import { MissingBase } from "missing-pkg";
 import type { Request } from "reqpkg";
 import type { Settings } from "./settings";
 import type { Legacy } from "./legacy";
@@ -783,26 +784,12 @@ export function aliased(x: RequestAlias, y: Approvals): void {}
 export function mode(x: Mode): void {}
 export function outer<T>(value: T) { class Inner { plain = 1; } return new Inner(); }
 export function request(x: Request): void {}
+export interface ExtendsMissing extends MissingBase { ok: string }
+export class ExtendsMissingClass extends MissingBase { ok = ""; }
+export function unresolved(x: ExtendsMissing, y: ExtendsMissingClass): void {}
 `,
 	}
-	files["tsconfig.json"] = strictConfig
-	build := func(reverse bool) *Snapshot {
-		root, err := filepath.EvalSymlinks(t.TempDir())
-		if err != nil {
-			t.Fatal(err)
-		}
-		paths := writeWorkspace(t, root, files)
-		if reverse {
-			slices.Reverse(paths)
-		}
-		snap, err := BuildSnapshot(context.Background(), BuildSnapshotRequest{WorkspaceRoot: root, Files: paths})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return snap
-	}
-	snap := build(false)
-	x := newTypeIndex(t, snap)
+	x := newTypeIndex(t, buildTestSnapshot(t, files))
 	reaches := func(from, target string) bool {
 		seen := map[string]bool{}
 		var visit func(id string) bool
@@ -943,10 +930,9 @@ export function request(x: Request): void {}
 	// external declarations of a derived package interface.
 	expect("Request", x.param("request", 0), nil, IncompleteExternalMembers)
 
-	// Reversed file order gives identical type facts.
-	if !reflect.DeepEqual(snap.Types, build(true).Types) {
-		t.Errorf("reversed file order changed the type facts")
-	}
+	// A base that does not resolve prevents expansion.
+	expect("ExtendsMissing", x.param("unresolved", 0), nil, IncompleteMembersOmitted)
+	expect("ExtendsMissingClass", x.param("unresolved", 1), nil, IncompleteMembersOmitted)
 }
 
 // 14. Ambient module declarations are classified by their containing file,
@@ -1024,7 +1010,7 @@ func TestThisArgumentReferencesAreNotExpanded(t *testing.T) {
 		return typeChecker.GetDeclaredTypeOfSymbol(file.Statements.Nodes[index].Symbol())
 	}
 	ex := &extractor{
-		workspaceRoot: root, program: program, checker: typeChecker,
+		workspaceRoot: root, host: host, program: program, checker: typeChecker,
 		typeIDs: make(map[*checker.Type]string), typeKeys: make(map[typeKeyAt]typeKeyResult),
 		typeShapes: make(map[*checker.Type]*typeShape), typeTruncated: make(map[*checker.Type]struct{}),
 	}

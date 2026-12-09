@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"maps"
 	"math"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
@@ -16,7 +15,7 @@ import (
 	"github.com/bigbizze/lintai/internal/tsgo/internal/ast"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/checker"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/jsnum"
-	"github.com/bigbizze/lintai/internal/tsgo/internal/nativepath"
+	"github.com/bigbizze/lintai/internal/tsgo/internal/tspath"
 )
 
 const (
@@ -746,8 +745,8 @@ func (e *extractor) anonymousObjectShape(shape *typeShape, t *checker.Type) {
 }
 
 // classOrInterfaceShape lists the properties of a class or interface that
-// has no type parameters or type arguments and whose declarations are all
-// in workspace source. Methods are not listed. Another class or interface
+// has no type parameters or type arguments, whose declarations are all in
+// workspace source, and whose base types all resolve. Methods are not listed. Another class or interface
 // gets /external_members when every declaration is in a default library or
 // dependency file, and /members_omitted otherwise. The properties are not
 // part of the key, so they do not change the type ID.
@@ -767,6 +766,7 @@ func (e *extractor) classOrInterfaceShape(shape *typeShape, t *checker.Type, tar
 		expand = expand && owner == ownerWorkspace
 		external = external && owner == ownerExternal
 	}
+	expand = expand && !e.hasUnresolvedBase(target, declarations)
 	if !expand {
 		if external {
 			shape.incomplete = append(shape.incomplete, IncompleteExternalMembers)
@@ -800,6 +800,22 @@ func (e *extractor) classOrInterfaceShape(shape *typeShape, t *checker.Type, tar
 	}
 }
 
+// hasUnresolvedBase reports whether an extends clause of a declaration has
+// no base type. The checker drops a base type that does not resolve, so the
+// type would otherwise look complete without the members of that base.
+func (e *extractor) hasUnresolvedBase(target *checker.Type, declarations []*ast.Node) bool {
+	bases := 0
+	for _, declaration := range declarations {
+		switch {
+		case ast.IsInterfaceDeclaration(declaration):
+			bases += len(ast.GetExtendsHeritageClauseElements(declaration))
+		case ast.IsClassLike(declaration) && ast.GetClassExtendsHeritageElement(declaration) != nil:
+			bases++
+		}
+	}
+	return bases > 0 && len(e.checker.GetBaseTypes(target)) < bases
+}
+
 // propertyShape returns the type and marks of an object type property. An
 // optional property has its type without the undefined that optionality adds.
 func (e *extractor) propertyShape(property *ast.Symbol) shapeProp {
@@ -817,16 +833,16 @@ func sortProps(props []shapeProp) {
 
 // Owners of a declaration, for property expansion.
 const (
-	ownerUnknown = iota
+	// ownerOther is any other file, such as a workspace declaration file, a
+	// workspace declaration in an ambient block, or a file whose path does
+	// not resolve.
+	ownerOther = iota
 	// ownerWorkspace is a workspace source file, outside ambient module and
 	// declare global blocks.
 	ownerWorkspace
 	// ownerExternal is a default library file or a file of an installed
 	// dependency.
 	ownerExternal
-	// ownerOther is any other known file, such as a workspace declaration
-	// file, or a workspace declaration in an ambient block.
-	ownerOther
 )
 
 func (e *extractor) declarationOwner(decl *ast.Node) int {
@@ -847,7 +863,7 @@ func (e *extractor) declarationOwner(decl *ast.Node) int {
 // dependency inside the workspace is not.
 func (e *extractor) fileOwner(file *ast.SourceFile) int {
 	if file == nil {
-		return ownerUnknown
+		return ownerOther
 	}
 	if owner, ok := e.fileOwners[file]; ok {
 		return owner
@@ -864,16 +880,9 @@ func (e *extractor) resolveFileOwner(file *ast.SourceFile) int {
 	if e.program.IsSourceFileDefaultLibrary(file.PathKey()) {
 		return ownerExternal
 	}
-	path, err := realAbsolutePath(file.FileName().AsString())
-	if err != nil {
-		return ownerUnknown
-	}
+	path := e.realPath(file.FileName().AsPath())
 	if e.realWorkspaceRoot == "" {
-		root, err := realAbsolutePath(e.workspaceRoot)
-		if err != nil {
-			return ownerUnknown
-		}
-		e.realWorkspaceRoot = root
+		e.realWorkspaceRoot = e.realPath(tspath.RootedPathFromAbsolute(e.workspaceRoot))
 	}
 	inside := isWithinRoot(e.realWorkspaceRoot, path)
 	rest := path
@@ -890,16 +899,10 @@ func (e *extractor) resolveFileOwner(file *ast.SourceFile) int {
 	}
 }
 
-func realAbsolutePath(path string) (string, error) {
-	real, err := nativepath.Realpath(filepath.FromSlash(path))
-	if err != nil {
-		return "", err
-	}
-	real, err = filepath.Abs(real)
-	if err != nil {
-		return "", err
-	}
-	return normalizeSlash(real), nil
+// realPath resolves a path through the compiler's file system, so
+// ownership uses the link target that the snapshot observed.
+func (e *extractor) realPath(path tspath.RootedPath) string {
+	return normalizeSlash(e.host.FS().Realpath(path).AsString())
 }
 
 // setOther makes a shape /other. The key has the text of the type and the

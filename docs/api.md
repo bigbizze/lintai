@@ -455,7 +455,7 @@ A class or interface type has at most one of these `ts.type_incomplete` reasons:
 
 | Reason | Meaning |
 |---|---|
-| `/methods_omitted` | The type has property rows and omitted methods, but no data properties or accessors. A type with only methods has no property rows. |
+| `/methods_omitted` | An expanded type omitted methods, but no data properties or accessors. A type with only methods has no property rows. |
 | `/members_omitted` | The type omitted a data property or accessor, or its members are not listed and not every declaration is in the default library or a dependency. This covers generic workspace types, workspace declaration files, augmented types and private-name fields. |
 | `/external_members` | Members are not listed, and every declaration is in the default library or a dependency file. This describes origin, not completeness: a dependency interface can inherit a workspace property through a workspace augmentation of its base. |
 
