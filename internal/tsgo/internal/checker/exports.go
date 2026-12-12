@@ -455,3 +455,7 @@ func (c *Checker) CompareSymbols(s1, s2 *ast.Symbol) int {
 func IsDistributedTypeParameter(t *Type) bool {
 	return t.flags&TypeFlagsTypeParameter != 0 && t.AsTypeParameter().isDistributed
 }
+
+func (c *Checker) GetModifiersTypeFromMappedType(t *Type) *Type {
+	return c.getModifiersTypeFromMappedType(t)
+}

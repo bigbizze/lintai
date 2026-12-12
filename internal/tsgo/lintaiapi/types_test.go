@@ -1680,7 +1680,11 @@ func TestMappedProperties(t *testing.T) {
 	for i := range keys {
 		keys[i] = fmt.Sprint(i)
 	}
-	snap := buildTestSnapshot(t, map[string]string{"src/a.ts": `
+	snap := buildTestSnapshot(t, map[string]string{
+		"node_modules/dep/index.d.ts": `export type Opt<T> = { [K in keyof T]?: T[K] }`,
+		"src/a.ts": `
+import type { Opt } from "dep"
+interface Bad extends Missing { save: string }
 type A = { readonly save: () => void }
 type Maybe<T> = { [K in keyof T]?: T[K] }
 export function f<T>(
@@ -1688,7 +1692,8 @@ export function f<T>(
   required: Required<Maybe<A>>, plain: Pick<A, "save">,
   deferred: Maybe<T>, open: Record<string, string>, missing: Partial<Missing>,
   renamed: { [K in keyof A as "x"]: number }, generic: Record<"x", T>,
-  large: Record<` + strings.Join(keys, " | ") + `, boolean>
+  large: Partial<Record<` + strings.Join(keys, " | ") + `, boolean>>,
+  indirect: Record<keyof Bad, number>, broken: Partial<Bad>, dependency: Opt<A>
 ) {}
 `})
 	x := newTypeIndex(t, snap)
@@ -1698,9 +1703,12 @@ export function f<T>(
 			t.Errorf("%d %+v", i, a)
 		}
 	}
-	for i, reason := range []string{IncompleteUnsupported, IncompleteUnsupported, IncompleteUnresolved, IncompleteUnsupported, IncompleteUnsupported, IncompleteTruncated} {
+	for i, reason := range []string{
+		IncompleteUnsupported, IncompleteUnsupported, IncompleteUnresolved, IncompleteUnsupported, IncompleteUnsupported, IncompleteTruncated,
+		IncompleteUnsupported, IncompleteUnsupported, IncompleteUnsupported,
+	} {
 		a := x.param("f", i+5)
-		if len(a.Props) != 0 || !slices.Equal(a.Incomplete, []string{reason}) {
+		if a.Kind != TypeKindOther || len(a.Props) != 0 || !slices.Equal(a.Incomplete, []string{reason}) {
 			t.Errorf("%d %+v", i+5, a)
 		}
 	}

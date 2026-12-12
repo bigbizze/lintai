@@ -775,8 +775,22 @@ func (e *extractor) mappedShape(shape *typeShape, t *checker.Type) {
 			return
 		}
 	}
+	if sym := t.Symbol(); sym != nil {
+		for _, d := range sym.Declarations() {
+			if c := e.fileInfo(ast.GetSourceFileOfNode(d)).class; c != fileWorkspaceSource && c != fileLib {
+				e.setOther(shape, t)
+				return
+			}
+		}
+	}
 	mapped := t.AsMappedType()
 	mapped.ResolveComponents(e.checker, t)
+	// A resolved key union alone can hide keys lost to an unresolved base.
+	modifiers := e.checker.GetModifiersTypeFromMappedType(t)
+	if modifiers == nil || modifiers.Flags()&(checker.TypeFlagsObject|checker.TypeFlagsIntersection) == 0 || e.hasUnresolvedBase(modifiers) {
+		e.setOther(shape, t)
+		return
+	}
 	constraint := mapped.ConstraintType()
 	if constraint == nil || mapped.NameType() != nil || e.hasUnresolvedBase(t) {
 		e.setOther(shape, t)

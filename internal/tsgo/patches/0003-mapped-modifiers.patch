@@ -1,0 +1,8 @@
+--- a/checker/exports.go
++++ b/checker/exports.go
+@@ -455,1 +455,5 @@
+ }
++
++func (c *Checker) GetModifiersTypeFromMappedType(t *Type) *Type {
++	return c.getModifiersTypeFromMappedType(t)
++}
