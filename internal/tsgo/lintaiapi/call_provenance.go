@@ -144,7 +144,18 @@ func (e *extractor) callDeclarationMember(origin observationOrigin, declaration 
 		return nil, nil, false
 	}
 	owner := member.Parent
-	if owner == nil || !(ast.IsInterfaceDeclaration(owner) || ast.IsClassLike(owner)) || member.Name() == nil {
+	if owner != nil && ast.IsTypeLiteralNode(owner) {
+		for owner.Parent != nil && ast.IsParenthesizedTypeNode(owner.Parent) {
+			owner = owner.Parent
+		}
+		if owner.Parent == nil || !ast.IsTypeAliasDeclaration(owner.Parent) || owner.Parent.Type() != owner {
+			return nil, member, true
+		}
+		owner = owner.Parent
+	} else if owner == nil || !(ast.IsInterfaceDeclaration(owner) || ast.IsClassLike(owner)) {
+		return nil, member, true
+	}
+	if member.Name() == nil {
 		return nil, member, true
 	}
 	name, ok := ast.TryGetTextOfPropertyName(member.Name())
