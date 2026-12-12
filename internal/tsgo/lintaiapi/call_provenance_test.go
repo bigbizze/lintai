@@ -18,7 +18,9 @@ import (
 )
 
 func TestCallDeclarationObservationsBeforeMerge(t *testing.T) {
-	const source = `interface Reader { read(): void }
+	const source = `type Actions = ({ run(): void; save: () => void; nested: { skip(): void } });
+declare const actions: Actions;
+interface Reader { read(): void }
 interface Writer { write(): void }
 interface Other { write(): void }
 interface Derived extends Writer {}
@@ -56,6 +58,9 @@ function exercise(cap: Capabilities, other: Other, inline: Inline, getter: Gette
   unknown: any, free: Shared, overloaded: Overloaded, k: "shared" | "sharedOther", reused: Reused,
   parameter: ParameterWriter, getterWriter: GetterWriter, intersected: StringCall & NumberCall,
   nestedGetter: NestedGetter) {
+  actions.run();
+  actions.save();
+  actions.nested.skip();
   cap.store.read();
   cap.store.write();
   const store = cap.store;
@@ -142,6 +147,9 @@ function exercise(cap: Capabilities, other: Other, inline: Inline, getter: Gette
 		selectedSource              string
 		runtimeFlexible             bool
 	}{
+		{call: "actions.run()", owner: "Actions", member: "run"},
+		{call: "actions.save()", owner: "Actions", member: "save"},
+		{call: "actions.nested.skip()", reason: "unsupported"},
 		{call: "cap.store.read()", owner: "Reader", member: "read"},
 		{call: "cap.store.write()", owner: "Writer", member: "write"},
 		{call: "store.write()", owner: "Writer", member: "write"},

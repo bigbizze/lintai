@@ -1674,3 +1674,42 @@ type Node<F> = { w: Wrap<F>; next?: typeof nb };
 		}
 	}
 }
+
+func TestMappedProperties(t *testing.T) {
+	keys := make([]string, 129)
+	for i := range keys {
+		keys[i] = fmt.Sprint(i)
+	}
+	snap := buildTestSnapshot(t, map[string]string{
+		"node_modules/dep/index.d.ts": `export type Opt<T> = { [K in keyof T]?: T[K] }`,
+		"src/a.ts": `
+import type { Opt } from "dep"
+interface Bad extends Missing { save: string }
+type A = { readonly save: () => void }
+type Maybe<T> = { [K in keyof T]?: T[K] }
+export function f<T>(
+  partial: Partial<A>, custom: Maybe<A>, picked: Pick<Partial<A>, "save">,
+  required: Required<Maybe<A>>, plain: Pick<A, "save">,
+  deferred: Maybe<T>, open: Record<string, string>, missing: Partial<Missing>,
+  renamed: { [K in keyof A as "x"]: number }, generic: Record<"x", T>,
+  large: Partial<Record<` + strings.Join(keys, " | ") + `, boolean>>,
+  indirect: Record<keyof Bad, number>, broken: Partial<Bad>, dependency: Opt<A>
+) {}
+`})
+	x := newTypeIndex(t, snap)
+	for i, optional := range []bool{true, true, true, false, false} {
+		a := x.param("f", i)
+		if len(a.Incomplete) > 0 || len(a.Props) != 1 || a.Props[0].Name != "save" || a.Props[0].Optional != optional || !a.Props[0].Readonly || x.types[a.Props[0].Type].Kind != TypeKindFunction {
+			t.Errorf("%d %+v", i, a)
+		}
+	}
+	for i, reason := range []string{
+		IncompleteUnsupported, IncompleteUnsupported, IncompleteUnresolved, IncompleteUnsupported, IncompleteUnsupported, IncompleteTruncated,
+		IncompleteUnsupported, IncompleteUnsupported, IncompleteUnsupported,
+	} {
+		a := x.param("f", i+5)
+		if a.Kind != TypeKindOther || len(a.Props) != 0 || !slices.Equal(a.Incomplete, []string{reason}) {
+			t.Errorf("%d %+v", i+5, a)
+		}
+	}
+}
