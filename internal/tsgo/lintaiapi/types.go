@@ -728,6 +728,8 @@ func (e *extractor) structureShape(shape *typeShape, t *checker.Type) {
 			}
 		}
 		e.classOrInterfaceShape(shape, t, target)
+	case flags&checker.TypeFlagsObject != 0 && objectFlags&checker.ObjectFlagsMapped != 0 && objectFlags&checker.ObjectFlagsReverseMapped == 0:
+		e.mappedShape(shape, t)
 	case flags&checker.TypeFlagsObject != 0 && objectFlags&checker.ObjectFlagsAnonymous != 0 && objectFlags&(checker.ObjectFlagsMapped|checker.ObjectFlagsReverseMapped) == 0:
 		e.anonymousObjectShape(shape, t)
 	default:
@@ -761,6 +763,52 @@ func (e *extractor) typeParamShape(shape *typeShape, t *checker.Type) {
 	if e.checker.GetConstraintOfTypeParameter(t) != nil {
 		shape.incomplete = []string{IncompleteConstraint}
 	}
+}
+
+// Only enumerate a finite key domain. In particular, an empty property
+// list from a deferred mapping is not evidence of an empty object.
+func (e *extractor) mappedShape(shape *typeShape, t *checker.Type) {
+	const maxMappedKeys = 128
+	for _, arg := range shape.args {
+		if arg.Flags()&checker.TypeFlagsInstantiableNonPrimitive != 0 {
+			e.setOther(shape, t)
+			return
+		}
+	}
+	mapped := t.AsMappedType()
+	mapped.ResolveComponents(e.checker, t)
+	constraint := mapped.ConstraintType()
+	if constraint == nil || mapped.NameType() != nil || e.hasUnresolvedBase(t) {
+		e.setOther(shape, t)
+		return
+	}
+	keys := []*checker.Type{constraint}
+	if constraint.Flags()&checker.TypeFlagsUnion != 0 {
+		keys = constraint.Types()
+	}
+	if len(keys) > maxMappedKeys {
+		e.setOther(shape, t)
+		shape.incomplete = []string{IncompleteTruncated}
+		return
+	}
+	for _, k := range keys {
+		if k.Flags()&checker.TypeFlagsStringOrNumberLiteral == 0 {
+			e.setOther(shape, t)
+			return
+		}
+	}
+	props := e.checker.GetPropertiesOfType(t)
+	if len(props) != len(keys) || len(e.checker.GetIndexInfosOfType(t)) != 0 {
+		e.setOther(shape, t)
+		return
+	}
+	for _, p := range props {
+		if isInternalSymbolName(p.Name()) || e.checker.GetTypeOfSymbol(p).Flags()&checker.TypeFlagsInstantiableNonPrimitive != 0 {
+			e.setOther(shape, t)
+			return
+		}
+	}
+	e.anonymousObjectShape(shape, t)
 }
 
 func (e *extractor) anonymousObjectShape(shape *typeShape, t *checker.Type) {
