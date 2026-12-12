@@ -15,9 +15,9 @@ jobs:
     strategy:
       matrix:
         include:
-          - os: ubicloud-standard-2-ubuntu-2404
+          - os: ubuntu-24.04
           - os: macos-latest
-          - os: ubicloud-standard-2-ubuntu-2404
+          - os: ubuntu-24.04
             node: "22"
             eslint: "9"
     runs-on: ${{ matrix.os }}
@@ -69,11 +69,11 @@ jobs:
         run: go test ./...
 
       - name: Go race tests
-        if: matrix.os == 'ubicloud-standard-2-ubuntu-2404' && !matrix.node
+        if: matrix.os == 'ubuntu-24.04' && !matrix.node
         run: go test -race -count=1 ./engine/... ./backend/... ./server/...
 
       - name: TypeScript compiler copy matches sync script
-        if: matrix.os == 'ubicloud-standard-2-ubuntu-2404' && !matrix.node
+        if: matrix.os == 'ubuntu-24.04' && !matrix.node
         run: |
           scripts/sync-tsgo.sh "$(sed -n 's/^commit: //p' internal/tsgo/VERSION)"
           git status --porcelain
