@@ -189,6 +189,7 @@ After fixing violations, use `--prune-suppressions` to remove stale entries. Rev
 
 - [Installation](docs/install.md): package setup, platform support and building from source.
 - [Rule examples](docs/examples.md): practical policies and their limits.
+- [Rule design](docs/rule-design.md): regimes and anti-patterns for permanent rules, quarantines and syntax checks.
 - [API reference](docs/api.md): facts, rule configuration, CLI options and linter integrations.
 - [Go API](docs/go-api.md): embedding lintai and adding backends.
 - [Trust model](docs/trust.md): rule execution and enforcement boundaries.
