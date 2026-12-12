@@ -20,7 +20,7 @@ Test a permanent rule with three kinds of [fixture cases](api.md#rule-fixture-te
 Anti-patterns:
 
 - A rule that names internal helpers, feature files or call sites. Each new feature then needs a rule edit, and a renamed helper silently leaves the rule.
-- A permanent list of the current correct files ("operations inventory"). A layer glob with an explicit fallback for unclassified files does the same work without the list.
+- A permanent list of the current correct files. A layer glob with an explicit fallback for unclassified files does the same work without the list.
 - A permanent exception for one file. If the file is correct, the rule is wrong; if the file is wrong, the exception is a quarantine (see below).
 - A rule that claims a property that the facts cannot show. For example, "this entrypoint never writes" when calls through function values are unresolved. State the limit in the rule header and let review own the rest.
 
