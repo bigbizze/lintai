@@ -124,11 +124,14 @@ type Session struct {
 
 // testHooks are in-package synchronization points for tests.
 type testHooks struct {
-	beforeCollect      func()
-	beforeEvaluation   func()
-	afterDispatch      func()
-	beforeWrite        func()
-	disableJoinReorder bool
+	beforeCollect          func()
+	beforeEvaluation       func()
+	beforeSharedEvaluation func(id string) error
+	onSharedRelease        func(released int)
+	afterDispatch          func()
+	beforeWrite            func()
+	disableJoinReorder     bool
+	disableSharedPrelude   bool
 }
 
 // Open binds each producer's validated description once. On success, the
@@ -549,12 +552,10 @@ func (e *Session) analyzeWithEvidence(ctx context.Context, mode observe.Mode, st
 	run.factRevision = assembled.snapshotID
 	run.known = knownRules
 	var dispatchStart time.Time
-	var jobTimings []RuleTiming
 	if recorder != nil {
 		dispatchStart = time.Now()
-		jobTimings = recorder.report.Rules
 	}
-	outcomes, dispatchErr := dispatchRuleJobs(ctx, jobs, assembled, config, e.hooks, jobTimings)
+	outcomes, dispatchErr := dispatchRuleJobs(ctx, jobs, producerCatalog, assembled, config, e.hooks, recorder)
 	if recorder != nil {
 		recorder.report.DispatchUS = durationUSPtr(time.Since(dispatchStart))
 	}
@@ -666,10 +667,41 @@ func (rule *ruleRecord) release() {
 	rule.plan = nil
 }
 
-func dispatchRuleJobs(ctx context.Context, jobs []*ruleRecord, assembled composedFacts, options Config, hooks testHooks, jobTimings []RuleTiming) ([]ruleOutcome, error) {
+type poolWorkItem struct {
+	sharedIndex int
+	ruleIndex   int
+}
+
+func dispatchRuleJobs(ctx context.Context, jobs []*ruleRecord, producers producerCatalog, assembled composedFacts, options Config, hooks testHooks, recorder *timingRecorder) ([]ruleOutcome, error) {
 	if len(jobs) == 0 {
 		return nil, ctx.Err()
 	}
+
+	shared := planSharedEvaluations(jobs, producers, assembled.snapshotID, options, hooks)
+	var jobTimings []RuleTiming
+	var sharedTimings []SharedTiming
+	if recorder != nil {
+		jobTimings = recorder.report.Rules
+		if len(shared.jobs) > 0 {
+			recorder.initShared(shared.jobs)
+			sharedTimings = recorder.report.Shared
+		}
+	}
+
+	// Enqueue in strict order to prevent worker-pool deadlock (including with
+	// RuleWorkers == 1): shared jobs in topological order, then independent
+	// rule jobs, then consumer rule jobs.
+	workQueue := make([]poolWorkItem, 0, len(shared.jobs)+len(jobs))
+	for i := range shared.jobs {
+		workQueue = append(workQueue, poolWorkItem{sharedIndex: i, ruleIndex: -1})
+	}
+	for _, idx := range shared.independentRules {
+		workQueue = append(workQueue, poolWorkItem{sharedIndex: -1, ruleIndex: idx})
+	}
+	for _, idx := range shared.consumerRules {
+		workQueue = append(workQueue, poolWorkItem{sharedIndex: -1, ruleIndex: idx})
+	}
+
 	workers := options.RuleWorkers
 	if workers == 0 {
 		workers = goruntime.GOMAXPROCS(0)
@@ -677,39 +709,62 @@ func dispatchRuleJobs(ctx context.Context, jobs []*ruleRecord, assembled compose
 			workers = 1
 		}
 	}
-	if workers > len(jobs) {
-		workers = len(jobs)
+	if workers > len(workQueue) {
+		workers = len(workQueue)
 	}
+
 	outcomes := make([]ruleOutcome, len(jobs))
-	jobIndexes := make(chan int)
+	workChan := make(chan poolWorkItem)
 	var group sync.WaitGroup
+	defer func() {
+		group.Wait()
+		shared.release(hooks)
+	}()
+
 	for worker := 0; worker < workers; worker++ {
 		group.Add(1)
 		go func() {
 			defer group.Done()
-			for index := range jobIndexes {
+			for item := range workChan {
+				if item.sharedIndex >= 0 {
+					var timing *SharedTiming
+					if sharedTimings != nil {
+						timing = &sharedTimings[item.sharedIndex]
+					}
+					runSharedJob(ctx, shared.jobs[item.sharedIndex], assembled, options, hooks, timing)
+					continue
+				}
+				index := item.ruleIndex
 				rule := jobs[index]
 				var jobTiming *RuleTiming
 				if jobTimings != nil {
 					jobTiming = &jobTimings[index]
 				}
-				outcomes[index] = runPreparedRule(rule, assembled, options, hooks, jobTiming)
+				var sharedInputs []consumerSharedInput
+				if deps := shared.consumerDeps[index]; len(deps) > 0 {
+					inputs, cancelled := awaitSharedInputs(ctx, deps)
+					if cancelled {
+						continue
+					}
+					sharedInputs = inputs
+				}
+				outcomes[index] = runPreparedRule(rule, assembled, options, hooks, jobTiming, sharedInputs)
 				rule.release()
 			}
 		}()
 	}
 dispatch:
-	for index := range jobs {
+	for _, item := range workQueue {
 		if err := ctx.Err(); err != nil {
 			break
 		}
 		select {
 		case <-ctx.Done():
 			break dispatch
-		case jobIndexes <- index:
+		case workChan <- item:
 		}
 	}
-	close(jobIndexes)
+	close(workChan)
 	if hooks.afterDispatch != nil {
 		hooks.afterDispatch()
 	}
@@ -723,7 +778,37 @@ dispatch:
 	return outcomes, nil
 }
 
-func runPreparedRule(rule *ruleRecord, assembled composedFacts, options Config, hooks testHooks, jobTiming *RuleTiming) (outcome ruleOutcome) {
+func awaitSharedInputs(ctx context.Context, deps []*sharedJob) ([]consumerSharedInput, bool) {
+	failed := false
+	for _, sj := range deps {
+		select {
+		case <-sj.done:
+		case <-ctx.Done():
+			return nil, true
+		}
+		if ctx.Err() != nil {
+			return nil, true
+		}
+		if sj.err != nil || sj.result == nil {
+			failed = true
+		}
+	}
+	if failed {
+		return nil, false
+	}
+	inputs := make([]consumerSharedInput, 0, len(deps))
+	for _, sj := range deps {
+		inputs = append(inputs, consumerSharedInput{
+			id:         sj.id,
+			store:      sj.result.store,
+			predicates: sj.idbPredicates,
+			counts:     sj.result.counts,
+		})
+	}
+	return inputs, false
+}
+
+func runPreparedRule(rule *ruleRecord, assembled composedFacts, options Config, hooks testHooks, jobTiming *RuleTiming, sharedInputs []consumerSharedInput) (outcome ruleOutcome) {
 	if jobTiming != nil {
 		jobStart := time.Now()
 		defer func() {
@@ -738,7 +823,7 @@ func runPreparedRule(rule *ruleRecord, assembled composedFacts, options Config, 
 	outcome = ruleOutcome{ruleID: rule.metadata.ID}
 	violations, perr := rule.plan.evaluate(assembled.base, assembled.factCounts, assembled.anchors, assembled.reportable, evalOptions{
 		factLimit: options.FactLimit, explain: options.Explain, beforeEvaluation: hooks.beforeEvaluation,
-		timing: jobTiming, disableJoinReorder: hooks.disableJoinReorder,
+		timing: jobTiming, disableJoinReorder: hooks.disableJoinReorder, shared: sharedInputs,
 	})
 	if perr != nil {
 		outcome.diagnostics = []diagnostics.Diagnostic{errorDiagnostic(rule.metadata.ID, perr.phase, rule.metadata.Version, "", nil, perr.Error())}

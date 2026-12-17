@@ -125,12 +125,41 @@ func (r *timingRecorder) initJobs(jobs []*ruleRecord) {
 	}
 }
 
+func (r *timingRecorder) initShared(jobs []*sharedJob) {
+	r.report.Shared = make([]SharedTiming, len(jobs))
+	for i, job := range jobs {
+		preds := make([]PredicateTiming, 0, len(job.idbPredicates))
+		for sym := range job.idbPredicates {
+			if sym.IsInternalPredicate() {
+				continue
+			}
+			preds = append(preds, PredicateTiming{
+				Name:  sym.Symbol,
+				Arity: sym.Arity,
+			})
+		}
+		sortPredicateTimings(preds)
+		consumers := slices.Clone(job.consumerIDs)
+		if consumers == nil {
+			consumers = []string{}
+		}
+		r.report.Shared[i] = SharedTiming{
+			ID:         job.id,
+			Predicates: preds,
+			Consumers:  consumers,
+		}
+	}
+}
+
 func (r *timingRecorder) emit() {
 	slices.SortFunc(r.report.Rules, func(a, b RuleTiming) int {
 		if c := cmp.Compare(a.ID, b.ID); c != 0 {
 			return c
 		}
 		return cmp.Compare(a.Path, b.Path)
+	})
+	slices.SortFunc(r.report.Shared, func(a, b SharedTiming) int {
+		return cmp.Compare(a.ID, b.ID)
 	})
 	r.report.TotalUS = max(time.Since(r.start).Microseconds(), 0)
 	r.sink(r.report)
@@ -148,6 +177,30 @@ func sortPredicateTimings(items []PredicateTiming) {
 		}
 		return cmp.Compare(a.Arity, b.Arity)
 	})
+}
+
+func buildMergedStrataTimings(meta []mergedStratumMeta, stats mangleengine.Stats, counts map[ast.PredicateSym]int, reorderedStrata map[int]bool) []StratumTiming {
+	localStrata := buildStrataTimings(stats, counts, reorderedStrata)
+	strata := make([]StratumTiming, 0, len(meta))
+	for _, entry := range meta {
+		if entry.shared {
+			preds := slices.Clone(entry.predicates)
+			if preds == nil {
+				preds = []PredicateTiming{}
+			}
+			strata = append(strata, StratumTiming{
+				Predicates: preds,
+				ElapsedUS:  nil,
+				Strategy:   TimingStrategyShared,
+				SharedID:   entry.sharedID,
+			})
+			continue
+		}
+		if entry.physIdx >= 0 && entry.physIdx < len(localStrata) {
+			strata = append(strata, localStrata[entry.physIdx])
+		}
+	}
+	return strata
 }
 
 func buildStrataTimings(stats mangleengine.Stats, counts map[ast.PredicateSym]int, reorderedStrata map[int]bool) []StratumTiming {

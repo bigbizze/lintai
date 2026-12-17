@@ -6,6 +6,7 @@ import (
 	mangleanalysis "codeberg.org/TauCeti/mangle-go/analysis"
 	"codeberg.org/TauCeti/mangle-go/ast"
 	"codeberg.org/TauCeti/mangle-go/builtin"
+	"codeberg.org/TauCeti/mangle-go/factstore"
 )
 
 type joinPlan struct {
@@ -54,9 +55,13 @@ func planJoinOrder(info *mangleanalysis.ProgramInfo, predToStratum map[ast.Predi
 // predicates visible to this rule evaluation, using precomputed base counts
 // without mutating any retained plan state.
 func collectKnownEDBCounts(plan *rulePlan, baseCounts map[ast.PredicateSym]int) map[ast.PredicateSym]int {
-	counts := make(map[ast.PredicateSym]int, len(plan.info.EdbPredicates))
-	for pred := range plan.info.EdbPredicates {
-		if decl := plan.info.Decls[pred]; decl != nil && decl.IsExternal() {
+	return collectKnownEDBCountsFromInfo(plan.info, plan.ruleFacts, baseCounts)
+}
+
+func collectKnownEDBCountsFromInfo(info *mangleanalysis.ProgramInfo, ruleFacts factstore.ReadOnlyFactStore, baseCounts map[ast.PredicateSym]int) map[ast.PredicateSym]int {
+	counts := make(map[ast.PredicateSym]int, len(info.EdbPredicates))
+	for pred := range info.EdbPredicates {
+		if isExternalPredicate(info, pred) {
 			continue
 		}
 		counts[pred] = 0
@@ -66,25 +71,30 @@ func collectKnownEDBCounts(plan *rulePlan, baseCounts map[ast.PredicateSym]int) 
 			counts[pred] = count
 		}
 	}
-	if plan.ruleFacts != nil {
-		for _, pred := range plan.ruleFacts.ListPredicates() {
+	if ruleFacts != nil {
+		for _, pred := range ruleFacts.ListPredicates() {
 			if _, ok := counts[pred]; !ok {
 				continue
 			}
 			n := 0
-			_ = plan.ruleFacts.GetFacts(ast.NewQuery(pred), func(ast.Atom) error {
+			_ = ruleFacts.GetFacts(ast.NewQuery(pred), func(ast.Atom) error {
 				n++
 				return nil
 			})
 			counts[pred] += n
 		}
 	}
-	for _, fact := range plan.info.InitialFacts {
+	for _, fact := range info.InitialFacts {
 		if _, ok := counts[fact.Predicate]; ok {
 			counts[fact.Predicate]++
 		}
 	}
 	return counts
+}
+
+func isExternalPredicate(info *mangleanalysis.ProgramInfo, pred ast.PredicateSym) bool {
+	decl := info.Decls[pred]
+	return decl != nil && decl.IsExternal()
 }
 
 type premiseKind int
