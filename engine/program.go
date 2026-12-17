@@ -71,8 +71,9 @@ type evalOptions struct {
 	explain   bool
 	// beforeEvaluation is an in-package synchronization point for tests. It is
 	// called from the production evaluator immediately before Mangle runs.
-	beforeEvaluation func()
-	timing           *RuleTiming
+	beforeEvaluation   func()
+	timing             *RuleTiming
+	disableJoinReorder bool
 }
 
 type suppressionPolicy struct {
@@ -103,19 +104,24 @@ type restrictedFactStore struct {
 	count int
 }
 
-func newRestrictedFactStore(base factstore.ReadOnlyFactStore, allowed map[ast.PredicateSym]struct{}, counts map[ast.PredicateSym]int) restrictedFactStore {
+func newRestrictedFactStore(base factstore.ReadOnlyFactStore, allowed map[ast.PredicateSym]struct{}, counts map[ast.PredicateSym]int) (restrictedFactStore, map[ast.PredicateSym]int) {
 	list := make([]ast.PredicateSym, 0, len(allowed))
+	perPred := make(map[ast.PredicateSym]int, len(allowed))
 	count := 0
 	for predicate := range allowed {
 		list = append(list, predicate)
 		if value, known := counts[predicate]; known {
+			perPred[predicate] = value
 			count += value
 			continue
 		}
+		n := 0
 		_ = base.GetFacts(ast.NewQuery(predicate), func(ast.Atom) error {
-			count++
+			n++
 			return nil
 		})
+		perPred[predicate] = n
+		count += n
 	}
 	sort.Slice(list, func(i, j int) bool {
 		if list[i].Symbol != list[j].Symbol {
@@ -123,7 +129,7 @@ func newRestrictedFactStore(base factstore.ReadOnlyFactStore, allowed map[ast.Pr
 		}
 		return list[i].Arity < list[j].Arity
 	})
-	return restrictedFactStore{base: base, allow: allowed, list: list, count: count}
+	return restrictedFactStore{base: base, allow: allowed, list: list, count: count}, perPred
 }
 
 func (view restrictedFactStore) GetFacts(query ast.Atom, callback func(ast.Atom) error) error {
@@ -293,31 +299,66 @@ func generatedRulePlanKey(catalogIdentity string, output runtime.ProgramOutput, 
 	return hex.EncodeToString(digest[:]), nil
 }
 
+func isFactLimitError(err error) bool {
+	return err != nil && strings.HasPrefix(err.Error(), "fact size limit reached")
+}
+
 func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[ast.PredicateSym]int, anchors map[string]facts.AnchorSupport, reportable map[facts.Predicate]map[string]struct{}, options evalOptions) ([]violation, *phaseError) {
-	rawDerived := factstore.NewMultiIndexedArrayInMemoryStore()
-	var derived factstore.FactStore = rawDerived
-	var counter *countingFactStore
-	if options.timing != nil {
-		counter = &countingFactStore{
-			MultiIndexedArrayInMemoryStore: rawDerived,
-			counts:                         make(map[ast.PredicateSym]int),
+	baseView, baseCounts := newRestrictedFactStore(base, plan.basePredicates, factCounts)
+
+	evalInfo := plan.info
+	var planned joinPlan
+	if !options.disableJoinReorder {
+		knownCounts := collectKnownEDBCounts(plan, baseCounts)
+		planned = planJoinOrder(plan.info, plan.predToStratum, knownCounts)
+		evalInfo = planned.info
+	}
+
+	newAttemptStore := func() (factstore.FactStore, *countingFactStore) {
+		rawDerived := factstore.NewMultiIndexedArrayInMemoryStore()
+		var derived factstore.FactStore = rawDerived
+		var counter *countingFactStore
+		if options.timing != nil {
+			counter = &countingFactStore{
+				MultiIndexedArrayInMemoryStore: rawDerived,
+				counts:                         make(map[ast.PredicateSym]int),
+			}
+			derived = counter
 		}
-		derived = counter
+		for _, fact := range plan.info.InitialFacts {
+			derived.Add(fact)
+		}
+		return factstore.NewMergedStore([]factstore.ReadOnlyFactStore{baseView, plan.ruleFacts}, derived), counter
 	}
-	for _, fact := range plan.info.InitialFacts {
-		derived.Add(fact)
-	}
-	baseView := newRestrictedFactStore(base, plan.basePredicates, factCounts)
-	store := factstore.NewMergedStore([]factstore.ReadOnlyFactStore{baseView, plan.ruleFacts}, derived)
+
+	store, counter := newAttemptStore()
 	var evalStart time.Time
 	if options.timing != nil {
 		evalStart = time.Now()
 	}
-	stats, evaluationErr := runEvaluation(plan.info, plan.strata, plan.predToStratum, store, options.factLimit, options.beforeEvaluation)
+	stats, evaluationErr := runEvaluation(evalInfo, plan.strata, plan.predToStratum, store, options.factLimit, options.beforeEvaluation)
+	usedReordered := planned.reorderedStrata
+	var fallbackDuration *time.Duration
+	if evaluationErr != nil && planned.changed && isFactLimitError(evaluationErr) {
+		store, counter = newAttemptStore()
+		var fallbackStart time.Time
+		if options.timing != nil {
+			fallbackStart = time.Now()
+		}
+		stats, evaluationErr = runEvaluation(plan.info, plan.strata, plan.predToStratum, store, options.factLimit, nil)
+		if options.timing != nil {
+			d := time.Since(fallbackStart)
+			fallbackDuration = &d
+		}
+		usedReordered = nil
+	}
 	if options.timing != nil {
 		options.timing.EvaluationUS = durationUSPtr(time.Since(evalStart))
+		if fallbackDuration != nil {
+			options.timing.FallbackUS = durationUSPtr(*fallbackDuration)
+		}
 		if evaluationErr == nil {
-			options.timing.Strata = buildStrataTimings(stats, counter.counts)
+			options.timing.Strata = buildStrataTimings(stats, counter.counts, usedReordered)
 		}
 	}
 	if evaluationErr != nil {

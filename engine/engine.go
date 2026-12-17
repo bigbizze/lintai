@@ -124,10 +124,11 @@ type Session struct {
 
 // testHooks are in-package synchronization points for tests.
 type testHooks struct {
-	beforeCollect    func()
-	beforeEvaluation func()
-	afterDispatch    func()
-	beforeWrite      func()
+	beforeCollect      func()
+	beforeEvaluation   func()
+	afterDispatch      func()
+	beforeWrite        func()
+	disableJoinReorder bool
 }
 
 // Open binds each producer's validated description once. On success, the
@@ -737,7 +738,7 @@ func runPreparedRule(rule *ruleRecord, assembled composedFacts, options Config, 
 	outcome = ruleOutcome{ruleID: rule.metadata.ID}
 	violations, perr := rule.plan.evaluate(assembled.base, assembled.factCounts, assembled.anchors, assembled.reportable, evalOptions{
 		factLimit: options.FactLimit, explain: options.Explain, beforeEvaluation: hooks.beforeEvaluation,
-		timing: jobTiming,
+		timing: jobTiming, disableJoinReorder: hooks.disableJoinReorder,
 	})
 	if perr != nil {
 		outcome.diagnostics = []diagnostics.Diagnostic{errorDiagnostic(rule.metadata.ID, perr.phase, rule.metadata.Version, "", nil, perr.Error())}
