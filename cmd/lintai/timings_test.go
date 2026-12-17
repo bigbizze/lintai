@@ -141,13 +141,17 @@ export default rule("timing.no-async").version(1)
 		t.Fatalf("expected timings line on suppression update, stderr:\n%s", errOn)
 	}
 
-	// Pre-engine error must not emit a timings line.
-	codeErr, _, errPre := runCLIWithStderr([]string{"check", "--timings", "--explain", "--workspace-root", workspace})
-	if codeErr != exitUsage {
-		t.Fatalf("pre-engine error exit = %d, want %d", codeErr, exitUsage)
-	}
-	if _, count := parseTimingsLine(t, errPre); count != 0 {
-		t.Fatalf("pre-engine failure must not emit timings line, got:\n%s", errPre)
+	for _, preErrArgs := range [][]string{
+		{"check", "--timings", "--explain", "--workspace-root", workspace},
+		{"check", "--timings", "--suppress-all", "--prune-suppressions", "--workspace-root", workspace},
+	} {
+		codeErr, _, errPre := runCLIWithStderr(preErrArgs)
+		if codeErr != exitUsage {
+			t.Fatalf("pre-engine error (%v) exit = %d, want %d", preErrArgs, codeErr, exitUsage)
+		}
+		if _, count := parseTimingsLine(t, errPre); count != 0 {
+			t.Fatalf("pre-engine failure (%v) must not emit timings line, got:\n%s", preErrArgs, errPre)
+		}
 	}
 }
 

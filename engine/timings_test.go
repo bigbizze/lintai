@@ -11,127 +11,11 @@ import (
 	"testing"
 
 	"codeberg.org/TauCeti/mangle-go/ast"
-	"github.com/bigbizze/lintai/backend"
-	"github.com/bigbizze/lintai/diagnostics"
+	"codeberg.org/TauCeti/mangle-go/factstore"
 	"github.com/bigbizze/lintai/facts"
 	"github.com/bigbizze/lintai/internal/testpack"
-	"github.com/bigbizze/lintai/observe"
+	"github.com/bigbizze/lintai/runtime"
 )
-
-type timingFixtureProducer struct {
-	description facts.ProducerDescription
-	nodes       [][2]string // (id, group)
-	edges       [][2]string // (from, to)
-}
-
-func newTimingFixtureProducer() *timingFixtureProducer {
-	description := facts.ProducerDescription{
-		Namespace: "graph", ImplementationID: "fixture.timing",
-		ImplementationStamp: "timing-v1", ContractVersion: "timing-contract/1",
-		EffectiveConfiguration: map[string]any{},
-		Schema: facts.Schema{
-			Declarations: strings.Join([]string{
-				`Decl node(Node, Group) descr [extensional(), arg(Node, "node id"), arg(Group, "group")].`,
-				`Decl edge(From, To) descr [extensional(), arg(From, "from id"), arg(To, "to id")].`,
-				`Decl empty(Node) descr [extensional(), arg(Node, "node id")].`,
-			}, "\n"),
-		},
-		BaseRelations: []facts.RelationDescription{
-			{
-				Predicate: facts.Predicate{Name: "graph.node", Arity: 2},
-				Arguments: []facts.ArgumentDescription{
-					{Name: "Node", Representations: []facts.ValueKind{facts.StringKind}, Role: facts.EntityRole, ReportSupport: facts.ReportRequired},
-					{Name: "Group", Representations: []facts.ValueKind{facts.StringKind}, Role: facts.ValueRole, ReportSupport: facts.ReportNone},
-				},
-			},
-			{
-				Predicate: facts.Predicate{Name: "graph.edge", Arity: 2},
-				Arguments: []facts.ArgumentDescription{
-					{Name: "From", Representations: []facts.ValueKind{facts.StringKind}, Role: facts.EntityRole, ReportSupport: facts.ReportRequired},
-					{Name: "To", Representations: []facts.ValueKind{facts.StringKind}, Role: facts.EntityRole, ReportSupport: facts.ReportRequired},
-				},
-			},
-			{
-				Predicate: facts.Predicate{Name: "graph.empty", Arity: 1},
-				Arguments: []facts.ArgumentDescription{
-					{Name: "Node", Representations: []facts.ValueKind{facts.StringKind}, Role: facts.EntityRole, ReportSupport: facts.ReportRequired},
-				},
-			},
-		},
-	}
-	return &timingFixtureProducer{
-		description: description,
-		nodes: [][2]string{
-			{"n1", "g1"},
-			{"n2", "g1"},
-			{"n3", "g2"},
-		},
-		edges: [][2]string{
-			{"n1", "n2"},
-			{"n2", "n3"},
-		},
-	}
-}
-
-func (p *timingFixtureProducer) Describe() (facts.ProducerDescription, error) {
-	return p.description, nil
-}
-
-func (p *timingFixtureProducer) Prepare(_ context.Context, request backend.CollectionRequest, _ observe.Mode) (backend.Generation, error) {
-	return timingFixtureGeneration{producer: p, requested: request.Predicates}, nil
-}
-
-func (p *timingFixtureProducer) Close() error { return nil }
-
-type timingFixtureGeneration struct {
-	producer  *timingFixtureProducer
-	requested []facts.Predicate
-}
-
-func (g timingFixtureGeneration) Metadata() backend.GenerationMetadata {
-	return backend.GenerationMetadata{
-		InputRevision: "timing-rev-1",
-		AnalyzedFiles: []string{"graph/data.txt"},
-	}
-}
-
-func (g timingFixtureGeneration) Emit(_ context.Context, builder *facts.Builder) error {
-	nodeRel, err := builder.Relation("node", 2)
-	if err != nil {
-		return err
-	}
-	edgeRel, err := builder.Relation("edge", 2)
-	if err != nil {
-		return err
-	}
-	if _, err := builder.Relation("empty", 1); err != nil {
-		return err
-	}
-	for i, n := range g.producer.nodes {
-		builder.Anchor(n[0], facts.AnchorSupport{
-			Location: diagnostics.SourceLocation{
-				File: "graph/data.txt", StartLine: i + 1, StartColumn: 1, EndLine: i + 1, EndColumn: 4,
-			},
-			Description: "node " + n[0],
-		})
-		builder.Add(nodeRel, facts.String(n[0]), facts.String(n[1]))
-	}
-	for _, e := range g.producer.edges {
-		builder.Add(edgeRel, facts.String(e[0]), facts.String(e[1]))
-	}
-	return nil
-}
-
-func writeTimingRule(t *testing.T, workspace, relPath, id, program, report string) {
-	t.Helper()
-	source := fmt.Sprintf(`import { dl, rule } from "@lintai/sdk";
-export default rule(%q).version(1)
-	.program(dl`+"`%s`"+`)
-	.report(%q)
-	.message(() => "hit");
-`, id, program, report)
-	writeTestFile(t, workspace, relPath, source)
-}
 
 func TestTimingTransformDerivedCountsExcludeTmpAndIncludeZeroBase(t *testing.T) {
 	repoRoot, err := filepath.Abs("..")
@@ -139,17 +23,31 @@ func TestTimingTransformDerivedCountsExcludeTmpAndIncludeZeroBase(t *testing.T) 
 		t.Fatal(err)
 	}
 	workspace := t.TempDir()
-	writeTimingRule(t, workspace, "lintai-rules/transform.ts", "timing.transform", `
-		Decl group_count(Group, N).
-		group_count(Group, N) :- graph.node(Node, Group) |> do fn:group_by(Group), let N = fn:count().
-		Decl unused_empty(Node).
-		unused_empty(Node) :- graph.empty(Node).
-		Decl violation(Node, Group, N).
-		violation(Node, Group, N) :- graph.node(Node, Group), group_count(Group, N), N > 1, !unused_empty(Node).
-	`, "violation")
+	program := `
+		Decl active(Code).
+		active("a").
+		active("c").
+		Decl group_count(Code, N).
+		group_count(Code, N) :- catalog.item(Entity, Code), active(Code) |> do fn:group_by(Code), let N = fn:count().
+		Decl unused_empty(Entity).
+		unused_empty(Entity) :- empty.item(Entity, _).
+		Decl violation(Entity, Code, N).
+		violation(Entity, Code, N) :- catalog.item(Entity, Code), group_count(Code, N), N > 1, !unused_empty(Entity).
+	`
+	writeTestFile(t, workspace, "lintai-rules/transform.ts", parallelRuleSource("timing.transform", program, `() => "hit"`))
+
+	populated := newParallelFixtureProducer()
+	populated.rows[1][1] = facts.String("a")
+	empty := newParallelFixtureProducer()
+	empty.description.Namespace = "empty"
+	empty.description.BaseRelations[0].Predicate.Name = "empty.item"
+	empty.description.Helpers[0].Predicate.Name = "empty.usable"
+	empty.description.Schema.Prelude = strings.ReplaceAll(empty.description.Schema.Prelude, "catalog.item", "empty.item")
+	empty.rows = nil
+	empty.anchors = nil
 
 	root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
-	session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1}, newTimingFixtureProducer())
+	session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1}, populated, empty)
 
 	var got *TimingReport
 	ctx := WithTimingSink(context.Background(), func(report TimingReport) {
@@ -172,8 +70,8 @@ func TestTimingTransformDerivedCountsExcludeTmpAndIncludeZeroBase(t *testing.T) 
 		t.Fatalf("expected non-nil phase durations: %+v", got)
 	}
 	wantBase := []PredicateTiming{
-		{Name: "graph.empty", Arity: 1, Rows: 0},
-		{Name: "graph.node", Arity: 2, Rows: 3},
+		{Name: "catalog.item", Arity: 2, Rows: 3},
+		{Name: "empty.item", Arity: 2, Rows: 0},
 	}
 	if !reflect.DeepEqual(got.Base, wantBase) {
 		t.Fatalf("base = %+v, want %+v", got.Base, wantBase)
@@ -207,9 +105,9 @@ func TestTimingTransformDerivedCountsExcludeTmpAndIncludeZeroBase(t *testing.T) 
 		}
 	}
 	wantRows := map[string]int{
-		"group_count/2":  2, // g1 -> 2, g2 -> 1
+		"group_count/2":  2,
 		"unused_empty/1": 0,
-		"violation/3":    2, // n1, n2 in g1
+		"violation/3":    2,
 	}
 	if !reflect.DeepEqual(gotRows, wantRows) {
 		t.Fatalf("derived rows = %+v, want %+v", gotRows, wantRows)
@@ -225,6 +123,41 @@ func TestTimingTransformDerivedCountsExcludeTmpAndIncludeZeroBase(t *testing.T) 
 	if strings.Contains(string(raw), `"fallback_us"`) || strings.Contains(string(raw), `"shared_id"`) {
 		t.Fatalf("optional fields should be omitted: %s", raw)
 	}
+
+	plan, perr := prepareProgram(session.catalog.sources, session.catalog.schemaDecls, session.catalog.namespaces, runtime.ProgramOutput{Text: program}, []string{"violation"}, nil, nil, nil)
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	rawDerived := factstore.NewMultiIndexedArrayInMemoryStore()
+	counter := &countingFactStore{MultiIndexedArrayInMemoryStore: rawDerived, counts: make(map[ast.PredicateSym]int)}
+	baseView := newRestrictedFactStore(session.currentFacts.base, plan.basePredicates, session.currentFacts.factCounts)
+	store := factstore.NewMergedStore([]factstore.ReadOnlyFactStore{baseView, plan.ruleFacts}, counter)
+	stats, err := runEvaluation(plan.info, plan.strata, plan.predToStratum, store, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var internalSyms []ast.PredicateSym
+	for _, sym := range rawDerived.ListPredicates() {
+		if sym.IsInternalPredicate() {
+			internalSyms = append(internalSyms, sym)
+		}
+	}
+	if len(internalSyms) == 0 {
+		t.Fatalf("expected Mangle to generate a %s predicate, derived=%v", ast.InternalPredicateSuffix, rawDerived.ListPredicates())
+	}
+	for sym := range counter.counts {
+		if sym.IsInternalPredicate() {
+			t.Fatalf("countingFactStore recorded internal predicate %v", sym)
+		}
+	}
+	stats.Strata = append(stats.Strata, internalSyms)
+	for _, stratum := range buildStrataTimings(stats, counter.counts) {
+		for _, pred := range stratum.Predicates {
+			if strings.HasSuffix(pred.Name, ast.InternalPredicateSuffix) {
+				t.Fatalf("buildStrataTimings leaked internal predicate: %+v", pred)
+			}
+		}
+	}
 }
 
 func TestTimingMultiPredicateMutuallyRecursiveStratum(t *testing.T) {
@@ -233,18 +166,21 @@ func TestTimingMultiPredicateMutuallyRecursiveStratum(t *testing.T) {
 		t.Fatal(err)
 	}
 	workspace := t.TempDir()
-	writeTimingRule(t, workspace, "lintai-rules/mutual.ts", "timing.mutual", `
+	writeTestFile(t, workspace, "lintai-rules/mutual.ts", parallelRuleSource("timing.mutual", `
+		Decl edge(A, B).
+		edge("a", "b").
+		edge("b", "c").
 		Decl odd_reach(A, B).
 		Decl even_reach(A, B).
-		odd_reach(A, B) :- graph.edge(A, B).
-		even_reach(A, C) :- odd_reach(A, B), graph.edge(B, C).
-		odd_reach(A, C) :- even_reach(A, B), graph.edge(B, C).
-		Decl violation(A, B).
-		violation(A, B) :- even_reach(A, B).
-	`, "violation")
+		odd_reach(A, B) :- edge(A, B).
+		even_reach(A, C) :- odd_reach(A, B), edge(B, C).
+		odd_reach(A, C) :- even_reach(A, B), edge(B, C).
+		Decl violation(Entity, B).
+		violation(Entity, B) :- catalog.item(Entity, A), even_reach(A, B).
+	`, `() => "hit"`))
 
 	root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
-	session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1}, newTimingFixtureProducer())
+	session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1}, newParallelFixtureProducer())
 
 	var got *TimingReport
 	ctx := WithTimingSink(context.Background(), func(report TimingReport) {
@@ -267,8 +203,8 @@ func TestTimingMultiPredicateMutuallyRecursiveStratum(t *testing.T) {
 		t.Fatalf("expected a multi-predicate stratum, got: %+v", got.Rules[0].Strata)
 	}
 	wantPreds := []PredicateTiming{
-		{Name: "even_reach", Arity: 2, Rows: 1}, // (n1, n3)
-		{Name: "odd_reach", Arity: 2, Rows: 2},  // (n1, n2), (n2, n3)
+		{Name: "even_reach", Arity: 2, Rows: 1},
+		{Name: "odd_reach", Arity: 2, Rows: 2},
 	}
 	if !reflect.DeepEqual(mutual.Predicates, wantPreds) {
 		t.Fatalf("stratum predicates = %+v, want %+v", mutual.Predicates, wantPreds)
@@ -284,20 +220,19 @@ func TestTimingFailedRuleAndCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	workspace := t.TempDir()
-	writeTimingRule(t, workspace, "lintai-rules/ok.ts", "timing.ok", `
-		Decl violation(Node).
-		violation(Node) :- graph.node(Node, "g2").
-	`, "violation")
-	writeTimingRule(t, workspace, "lintai-rules/overflow.ts", "timing.overflow", `
+	writeTestFile(t, workspace, "lintai-rules/ok.ts", parallelRuleSource("timing.ok", `
+		Decl violation(Entity).
+		violation(Entity) :- catalog.item(Entity, "c").
+	`, `() => "hit"`))
+	writeTestFile(t, workspace, "lintai-rules/overflow.ts", parallelRuleSource("timing.overflow", `
 		Decl pair(A, B).
-		pair(A, B) :- graph.node(A, _), graph.node(B, _).
-		Decl violation(Node).
-		violation(Node) :- pair(Node, _).
-	`, "violation")
+		pair(A, B) :- catalog.item(A, _), catalog.item(B, _).
+		Decl violation(Entity).
+		violation(Entity) :- pair(Entity, _).
+	`, `() => "hit"`))
 
 	root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
-	// FactLimit=4 lets timing.ok finish (1 row) while timing.overflow exceeds the limit (9 pairs).
-	session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: 4}, newTimingFixtureProducer())
+	session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: 4}, newParallelFixtureProducer())
 
 	var got *TimingReport
 	res, err := session.Check(WithTimingSink(context.Background(), func(report TimingReport) {
@@ -338,7 +273,6 @@ func TestTimingFailedRuleAndCancellation(t *testing.T) {
 		t.Fatalf("expected evaluation error diagnostic, got %+v", res.Diagnostics)
 	}
 
-	// Now cancel after the first job enters evaluation so the second planned job is cancelled.
 	cancelCtx, cancel := context.WithCancel(context.Background())
 	session.hooks.beforeEvaluation = func() {
 		cancel()
@@ -376,16 +310,16 @@ func TestTimingEmptyResult(t *testing.T) {
 		t.Fatal(err)
 	}
 	workspace := t.TempDir()
-	writeTimingRule(t, workspace, "lintai-rules/off.ts", "timing.off", `
-		Decl violation(Node).
-		violation(Node) :- graph.node(Node, _).
-	`, "violation")
+	writeTestFile(t, workspace, "lintai-rules/off.ts", parallelRuleSource("timing.off", `
+		Decl violation(Entity).
+		violation(Entity) :- catalog.item(Entity, _).
+	`, `() => "hit"`))
 
 	root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
 	session := openTestSession(t, Config{
 		WorkspaceRoot: root,
 		Rule:          map[string]RulePolicy{"timing.off": {Severity: "off"}},
-	}, newTimingFixtureProducer())
+	}, newParallelFixtureProducer())
 
 	var got *TimingReport
 	res, err := session.Check(WithTimingSink(context.Background(), func(report TimingReport) {
@@ -410,6 +344,31 @@ func TestTimingEmptyResult(t *testing.T) {
 	if !strings.Contains(string(raw), `"base":[]`) || !strings.Contains(string(raw), `"rules":[]`) || !strings.Contains(string(raw), `"shared":[]`) {
 		t.Fatalf("empty collections must marshal as arrays: %s", raw)
 	}
+
+	parentCalls := 0
+	parentCtx := WithTimingSink(context.Background(), func(TimingReport) {
+		parentCalls++
+	})
+	if _, err := session.Check(WithTimingSink(parentCtx, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if parentCalls != 0 {
+		t.Fatalf("WithTimingSink(ctx, nil) invoked parent sink %d times, want 0", parentCalls)
+	}
+
+	lockedSession := openTestSession(t, Config{
+		WorkspaceRoot: root,
+		RulesLock:     filepath.Join(workspace, "missing.lock.json"),
+	}, newParallelFixtureProducer())
+	var lockedReport *TimingReport
+	if _, err := lockedSession.Check(WithTimingSink(context.Background(), func(report TimingReport) {
+		lockedReport = &report
+	})); err != nil {
+		t.Fatal(err)
+	}
+	if lockedReport == nil || !lockedReport.Complete || lockedReport.PrepareUS == nil || lockedReport.CollectUS != nil || lockedReport.DispatchUS != nil {
+		t.Fatalf("early prepare exit must record prepare_us only: %+v", lockedReport)
+	}
 }
 
 func TestTimingParallelJobsSortedAndIsolated(t *testing.T) {
@@ -419,27 +378,27 @@ func TestTimingParallelJobsSortedAndIsolated(t *testing.T) {
 	}
 	workspace := t.TempDir()
 	for _, spec := range []struct {
-		file, id, group string
+		file, id, code string
 	}{
-		{"lintai-rules/z-last.ts", "timing.z-rule", "g1"},
-		{"lintai-rules/a-first.ts", "timing.a-rule", "g2"},
-		{"lintai-rules/m-mid.ts", "timing.m-rule", "g1"},
-		{"lintai-rules/b-second.ts", "timing.b-rule", "g2"},
+		{"lintai-rules/z-last.ts", "timing.z-rule", "a"},
+		{"lintai-rules/a-first.ts", "timing.a-rule", "b"},
+		{"lintai-rules/m-mid.ts", "timing.m-rule", "c"},
+		{"lintai-rules/b-second.ts", "timing.b-rule", "a"},
 	} {
-		writeTimingRule(t, workspace, spec.file, spec.id, fmt.Sprintf(`
-			Decl violation(Node).
-			violation(Node) :- graph.node(Node, %q).
-		`, spec.group), "violation")
+		writeTestFile(t, workspace, spec.file, parallelRuleSource(spec.id, fmt.Sprintf(`
+			Decl violation(Entity).
+			violation(Entity) :- catalog.item(Entity, %q).
+		`, spec.code), `() => "hit"`))
 	}
 
 	root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
-	sessionOff := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 3}, newTimingFixtureProducer())
+	sessionOff := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 3}, newParallelFixtureProducer())
 	resOff, err := sessionOff.Check(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	sessionOn := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 3}, newTimingFixtureProducer())
+	sessionOn := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 3}, newParallelFixtureProducer())
 	var got *TimingReport
 	resOn, err := sessionOn.Check(WithTimingSink(context.Background(), func(report TimingReport) {
 		got = &report

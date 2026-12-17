@@ -218,6 +218,9 @@ func (e *Session) UpdateSuppressions(ctx context.Context, update SuppressionUpda
 	if !update.writing() {
 		return Result{}, fmt.Errorf("suppression update records or prunes nothing")
 	}
+	if err := validateSuppressionUpdate(update); err != nil {
+		return Result{}, err
+	}
 	return e.check(ctx, update)
 }
 
@@ -227,7 +230,7 @@ func (e *Session) check(ctx context.Context, update SuppressionUpdate) (Result, 
 		return Result{}, err
 	}
 	var recorder *timingRecorder
-	if sink := timingSinkFromContext(ctx); sink != nil {
+	if sink, _ := checkCtx.Value(timingSinkKey{}).(func(TimingReport)); sink != nil {
 		recorder = newTimingRecorder(sink)
 		defer recorder.emit()
 	}
@@ -245,7 +248,7 @@ func (e *Session) check(ctx context.Context, update SuppressionUpdate) (Result, 
 	}
 	success = true
 	if recorder != nil {
-		recorder.complete = true
+		recorder.report.Complete = true
 	}
 	return cloneResult(result.result), nil
 }
@@ -455,6 +458,11 @@ func (e *Session) analyzeWithEvidence(ctx context.Context, mode observe.Mode, st
 	var prepareStart time.Time
 	if recorder != nil {
 		prepareStart = time.Now()
+		defer func() {
+			if recorder.report.PrepareUS == nil {
+				recorder.report.PrepareUS = durationUSPtr(time.Since(prepareStart))
+			}
+		}()
 	}
 	producerCatalog := e.catalog
 	ruleCatalog, err := openRuleCatalog(ctx, config.WorkspaceRoot, e)
@@ -491,9 +499,6 @@ func (e *Session) analyzeWithEvidence(ctx context.Context, mode observe.Mode, st
 	}
 	run.complete = true
 	if err := ruleCatalog.loadMetadata(ctx, true); err != nil {
-		if recorder != nil {
-			recorder.setPrepare(time.Since(prepareStart))
-		}
 		return Result{}, run, evidence, err
 	}
 	knownRules, loaded := classifyRuleIDs(ruleCatalog, config)
@@ -506,7 +511,7 @@ func (e *Session) analyzeWithEvidence(ctx context.Context, mode observe.Mode, st
 	prepareRulePlans(ruleCatalog, producerCatalog)
 	jobs, requested := ruleRelationDemand(ruleCatalog)
 	if recorder != nil {
-		recorder.setPrepare(time.Since(prepareStart))
+		recorder.report.PrepareUS = durationUSPtr(time.Since(prepareStart))
 		recorder.initJobs(jobs)
 	}
 	if e.hooks.beforeCollect != nil {
@@ -518,7 +523,7 @@ func (e *Session) analyzeWithEvidence(ctx context.Context, mode observe.Mode, st
 	}
 	assembled, err := producerCatalog.collect(ctx, config.WorkspaceRoot, requested, e.currentFacts, mode)
 	if recorder != nil {
-		recorder.setCollect(time.Since(collectStart))
+		recorder.report.CollectUS = durationUSPtr(time.Since(collectStart))
 	}
 	if err != nil {
 		return Result{}, run, evidence, err
@@ -546,11 +551,11 @@ func (e *Session) analyzeWithEvidence(ctx context.Context, mode observe.Mode, st
 	var jobTimings []RuleTiming
 	if recorder != nil {
 		dispatchStart = time.Now()
-		jobTimings = recorder.jobs
+		jobTimings = recorder.report.Rules
 	}
 	outcomes, dispatchErr := dispatchRuleJobs(ctx, jobs, assembled, config, e.hooks, jobTimings)
 	if recorder != nil {
-		recorder.setDispatch(time.Since(dispatchStart))
+		recorder.report.DispatchUS = durationUSPtr(time.Since(dispatchStart))
 	}
 	if dispatchErr != nil {
 		return Result{}, run, evidence, dispatchErr
@@ -717,22 +722,25 @@ dispatch:
 	return outcomes, nil
 }
 
-func runPreparedRule(rule *ruleRecord, assembled composedFacts, options Config, hooks testHooks, jobTiming *RuleTiming) ruleOutcome {
-	var jobStart time.Time
+func runPreparedRule(rule *ruleRecord, assembled composedFacts, options Config, hooks testHooks, jobTiming *RuleTiming) (outcome ruleOutcome) {
 	if jobTiming != nil {
-		jobStart = time.Now()
+		jobStart := time.Now()
+		defer func() {
+			if outcome.completed {
+				jobTiming.Status = TimingStatusCompleted
+			} else {
+				jobTiming.Status = TimingStatusFailed
+			}
+			jobTiming.ElapsedUS = durationUSPtr(time.Since(jobStart))
+		}()
 	}
-	outcome := ruleOutcome{ruleID: rule.metadata.ID}
+	outcome = ruleOutcome{ruleID: rule.metadata.ID}
 	violations, perr := rule.plan.evaluate(assembled.base, assembled.factCounts, assembled.anchors, assembled.reportable, evalOptions{
 		factLimit: options.FactLimit, explain: options.Explain, beforeEvaluation: hooks.beforeEvaluation,
 		timing: jobTiming,
 	})
 	if perr != nil {
 		outcome.diagnostics = []diagnostics.Diagnostic{errorDiagnostic(rule.metadata.ID, perr.phase, rule.metadata.Version, "", nil, perr.Error())}
-		if jobTiming != nil {
-			jobTiming.Status = TimingStatusFailed
-			jobTiming.ElapsedUS = durationUSPtr(time.Since(jobStart))
-		}
 		return outcome
 	}
 	for index := range violations {
@@ -743,10 +751,6 @@ func runPreparedRule(rule *ruleRecord, assembled composedFacts, options Config, 
 		message, err := rule.loaded.Message(item.row, item.predicate)
 		if err != nil {
 			outcome.diagnostics = []diagnostics.Diagnostic{errorDiagnostic(rule.metadata.ID, "message", rule.metadata.Version, "", nil, err.Error())}
-			if jobTiming != nil {
-				jobTiming.Status = TimingStatusFailed
-				jobTiming.ElapsedUS = durationUSPtr(time.Since(jobStart))
-			}
 			return outcome
 		}
 		if item.config {
@@ -790,10 +794,6 @@ func runPreparedRule(rule *ruleRecord, assembled composedFacts, options Config, 
 	outcome.findings = violations
 	outcome.diagnostics = provisional
 	outcome.completed = true
-	if jobTiming != nil {
-		jobTiming.Status = TimingStatusCompleted
-		jobTiming.ElapsedUS = durationUSPtr(time.Since(jobStart))
-	}
 	return outcome
 }
 

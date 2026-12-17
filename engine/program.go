@@ -298,7 +298,10 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 	var derived factstore.FactStore = rawDerived
 	var counter *countingFactStore
 	if options.timing != nil {
-		counter = newCountingFactStore(rawDerived)
+		counter = &countingFactStore{
+			MultiIndexedArrayInMemoryStore: rawDerived,
+			counts:                         make(map[ast.PredicateSym]int),
+		}
 		derived = counter
 	}
 	for _, fact := range plan.info.InitialFacts {
@@ -313,9 +316,7 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 	stats, evaluationErr := runEvaluation(plan.info, plan.strata, plan.predToStratum, store, options.factLimit, options.beforeEvaluation)
 	if options.timing != nil {
 		options.timing.EvaluationUS = durationUSPtr(time.Since(evalStart))
-		if evaluationErr != nil {
-			options.timing.Strata = []StratumTiming{}
-		} else {
+		if evaluationErr == nil {
 			options.timing.Strata = buildStrataTimings(stats, counter.counts)
 		}
 	}

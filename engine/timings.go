@@ -78,48 +78,26 @@ type timingSinkKey struct{}
 // WithTimingSink attaches a callback that receives one timing report when the
 // engine check operation using ctx finishes. A nil sink disables recording.
 func WithTimingSink(ctx context.Context, sink func(TimingReport)) context.Context {
-	if sink == nil {
-		return ctx
-	}
 	return context.WithValue(ctx, timingSinkKey{}, sink)
 }
 
-func timingSinkFromContext(ctx context.Context) func(TimingReport) {
-	if ctx == nil {
-		return nil
-	}
-	sink, _ := ctx.Value(timingSinkKey{}).(func(TimingReport))
-	return sink
-}
-
 type timingRecorder struct {
-	sink       func(TimingReport)
-	start      time.Time
-	prepareUS  *int64
-	collectUS  *int64
-	dispatchUS *int64
-	base       []PredicateTiming
-	jobs       []RuleTiming
-	complete   bool
+	sink   func(TimingReport)
+	start  time.Time
+	report TimingReport
 }
 
 func newTimingRecorder(sink func(TimingReport)) *timingRecorder {
 	return &timingRecorder{
 		sink:  sink,
 		start: time.Now(),
+		report: TimingReport{
+			Version: TimingReportVersion,
+			Base:    []PredicateTiming{},
+			Rules:   []RuleTiming{},
+			Shared:  []SharedTiming{},
+		},
 	}
-}
-
-func (r *timingRecorder) setPrepare(d time.Duration) {
-	r.prepareUS = durationUSPtr(d)
-}
-
-func (r *timingRecorder) setCollect(d time.Duration) {
-	r.collectUS = durationUSPtr(d)
-}
-
-func (r *timingRecorder) setDispatch(d time.Duration) {
-	r.dispatchUS = durationUSPtr(d)
 }
 
 func (r *timingRecorder) setBase(counts map[ast.PredicateSym]int) {
@@ -132,13 +110,13 @@ func (r *timingRecorder) setBase(counts map[ast.PredicateSym]int) {
 		})
 	}
 	sortPredicateTimings(base)
-	r.base = base
+	r.report.Base = base
 }
 
 func (r *timingRecorder) initJobs(jobs []*ruleRecord) {
-	r.jobs = make([]RuleTiming, len(jobs))
+	r.report.Rules = make([]RuleTiming, len(jobs))
 	for i, job := range jobs {
-		r.jobs[i] = RuleTiming{
+		r.report.Rules[i] = RuleTiming{
 			ID:     job.metadata.ID,
 			Path:   job.path,
 			Status: TimingStatusCancelled,
@@ -148,41 +126,18 @@ func (r *timingRecorder) initJobs(jobs []*ruleRecord) {
 }
 
 func (r *timingRecorder) emit() {
-	base := r.base
-	if base == nil {
-		base = []PredicateTiming{}
-	}
-	rules := make([]RuleTiming, len(r.jobs))
-	copy(rules, r.jobs)
-	for i := range rules {
-		if rules[i].Strata == nil {
-			rules[i].Strata = []StratumTiming{}
+	slices.SortFunc(r.report.Rules, func(a, b RuleTiming) int {
+		if c := cmp.Compare(a.ID, b.ID); c != 0 {
+			return c
 		}
-	}
-	sortRuleTimings(rules)
-	r.sink(TimingReport{
-		Version:    TimingReportVersion,
-		Complete:   r.complete,
-		TotalUS:    durationUS(time.Since(r.start)),
-		PrepareUS:  r.prepareUS,
-		CollectUS:  r.collectUS,
-		DispatchUS: r.dispatchUS,
-		Base:       base,
-		Rules:      rules,
-		Shared:     []SharedTiming{},
+		return cmp.Compare(a.Path, b.Path)
 	})
-}
-
-func durationUS(d time.Duration) int64 {
-	us := d.Microseconds()
-	if us < 0 {
-		return 0
-	}
-	return us
+	r.report.TotalUS = max(time.Since(r.start).Microseconds(), 0)
+	r.sink(r.report)
 }
 
 func durationUSPtr(d time.Duration) *int64 {
-	us := durationUS(d)
+	us := max(d.Microseconds(), 0)
 	return &us
 }
 
@@ -192,15 +147,6 @@ func sortPredicateTimings(items []PredicateTiming) {
 			return c
 		}
 		return cmp.Compare(a.Arity, b.Arity)
-	})
-}
-
-func sortRuleTimings(items []RuleTiming) {
-	slices.SortFunc(items, func(a, b RuleTiming) int {
-		if c := cmp.Compare(a.ID, b.ID); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.Path, b.Path)
 	})
 }
 
@@ -235,37 +181,14 @@ func buildStrataTimings(stats mangleengine.Stats, counts map[ast.PredicateSym]in
 // countingFactStore wraps a job's private derived store to count successful Add
 // calls per non-internal predicate without scanning the store after evaluation.
 type countingFactStore struct {
-	inner  *factstore.MultiIndexedArrayInMemoryStore
+	*factstore.MultiIndexedArrayInMemoryStore
 	counts map[ast.PredicateSym]int
 }
 
 var _ factstore.FactStoreWithRemove = (*countingFactStore)(nil)
 
-func newCountingFactStore(inner *factstore.MultiIndexedArrayInMemoryStore) *countingFactStore {
-	return &countingFactStore{
-		inner:  inner,
-		counts: make(map[ast.PredicateSym]int),
-	}
-}
-
-func (c *countingFactStore) GetFacts(query ast.Atom, fn func(ast.Atom) error) error {
-	return c.inner.GetFacts(query, fn)
-}
-
-func (c *countingFactStore) Contains(atom ast.Atom) bool {
-	return c.inner.Contains(atom)
-}
-
-func (c *countingFactStore) ListPredicates() []ast.PredicateSym {
-	return c.inner.ListPredicates()
-}
-
-func (c *countingFactStore) EstimateFactCount() int {
-	return c.inner.EstimateFactCount()
-}
-
 func (c *countingFactStore) Add(atom ast.Atom) bool {
-	if !c.inner.Add(atom) {
+	if !c.MultiIndexedArrayInMemoryStore.Add(atom) {
 		return false
 	}
 	if !atom.Predicate.IsInternalPredicate() {
@@ -275,7 +198,7 @@ func (c *countingFactStore) Add(atom ast.Atom) bool {
 }
 
 func (c *countingFactStore) Remove(atom ast.Atom) bool {
-	if !c.inner.Remove(atom) {
+	if !c.MultiIndexedArrayInMemoryStore.Remove(atom) {
 		return false
 	}
 	if !atom.Predicate.IsInternalPredicate() && c.counts[atom.Predicate] > 0 {
