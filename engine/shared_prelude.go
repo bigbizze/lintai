@@ -333,7 +333,7 @@ func runSharedJob(
 	}
 }
 
-func pruneConsumerPlan(plan *rulePlan, inputs []consumerSharedInput, effectiveLimit int) (prunedConsumerPlan, bool) {
+func pruneConsumerPlan(plan *rulePlan, inputs []consumerSharedInput, effectiveLimit int, withTiming bool) (prunedConsumerPlan, bool) {
 	if plan == nil || plan.info == nil || len(inputs) == 0 {
 		return prunedConsumerPlan{}, false
 	}
@@ -412,6 +412,9 @@ func pruneConsumerPlan(plan *rulePlan, inputs []consumerSharedInput, effectiveLi
 		}
 		if sharedCount != len(nodeset) {
 			return prunedConsumerPlan{}, false
+		}
+		if !withTiming {
+			continue
 		}
 		preds := make([]PredicateTiming, 0, len(nodeset))
 		for sym := range nodeset {

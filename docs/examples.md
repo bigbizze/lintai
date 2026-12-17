@@ -2357,6 +2357,7 @@ Then look at the strata of the slowest rule. This entry is from a rule that repo
 ```json
 {
   "id": "perf.calls-domain-no-sink",
+  "path": "rules/calls-domain-no-sink.ts",
   "status": "completed",
   "elapsed_us": 749114,
   "evaluation_us": 689071,
@@ -2374,4 +2375,4 @@ Read it as follows:
 - `ts.calls_reach` has 394,754 rows. It is the all-pairs call closure, so its size grows with the number of reachable function pairs.
 - The rule's own stratum took 689 ms to derive one `violation` row. The join planner changed its clause order (`reordered`).
 
-A stratum with many rows and a small result usually means that the rule filters a large closure on one side. If the closure is the rule's own `Decl`, lintai prints a one-sided closure warning on stderr. Seed the recursion from the filtered side as shown in [Performance: avoid all-pairs closures](rule-design.md#performance-avoid-all-pairs-closures). For a type closure, use the `typeReaches` helper from `@lintai/sdk/ts`. If a rule fails with a fact-limit error, check `fallback_us`: when it is present, the reordered or shared attempt went over `--fact-limit` and the rule was evaluated again in the written order. See [Timing report](api.md#timing-report) for every field.
+A stratum with many rows and a small result usually means that the rule filters a large closure on one side. lintai prints a one-sided closure warning on stderr when a rule defines or uses a binary closure, including prelude closures such as `ts.calls_reach`, and every use filters or projects one side. Seed the recursion from the filtered side as shown in [Performance: avoid all-pairs closures](rule-design.md#performance-avoid-all-pairs-closures). For a type closure, use the `typeReaches` helper from `@lintai/sdk/ts`. If a rule fails with a fact-limit error, check `fallback_us`: when it is present, the reordered or shared attempt went over `--fact-limit` and the rule was evaluated again in the written order. See [Timing report](api.md#timing-report) for every field.

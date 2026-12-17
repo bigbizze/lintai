@@ -319,7 +319,7 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 	usedShared := false
 	var stratumMeta []mergedStratumMeta
 
-	if pruned, ok := pruneConsumerPlan(plan, options.shared, effectiveLimit); ok {
+	if pruned, ok := pruneConsumerPlan(plan, options.shared, effectiveLimit, options.timing != nil); ok {
 		usedShared = true
 		physInfo = pruned.info
 		physStrata = pruned.strata
