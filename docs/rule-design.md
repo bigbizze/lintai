@@ -92,3 +92,72 @@ Anti-patterns:
 
 - A lintai rule that tries to match literal text through `ts.type_literal` or a rule-specific fact producer when a syntax rule can match the token.
 - A permanent lintai rule that lists literal values. A list of values is an inventory; it needs an edit for each new value.
+
+## Performance: avoid all-pairs closures
+
+Mangle evaluates rules bottom-up. When a rule defines or uses an unrestricted binary transitive closure -- such as `ts.type_contains(T, Inner)`, `ts.calls_reach(A, B)`, `ts.imports_reach(From, To)`, or a custom `scoped_reach(A, B)` over an unfiltered edge relation -- the engine materializes every reachable pair across the entire graph before later clauses filter the result.
+
+On a workspace with `N` nodes in the type or call graph, an unrestricted closure can store up to `N * N` rows, even if the rule only checks a small set of entrypoints or a small set of forbidden targets. Expanded workspace types make the type graph dense, so all-pairs closures over `ts.type_child` or a custom `public_child` relation are a common source of high CPU time and memory use.
+
+Replace an all-pairs-then-filter pattern with one of two one-sided forms:
+
+### Target-propagated recursion (backward from targets)
+
+When a rule asks whether a node reaches a target set (such as `any`, a forbidden type, or an ambient call), start at the targets and walk edges backward one step at a time:
+
+```mangle
+Decl holds_any(Type).
+holds_any(T) :- ts.type_kind(T, /any).
+holds_any(T) :- ts.type_child(T, C), holds_any(C).
+
+Decl violation(Fn).
+violation(Fn) :- ts.fn_signature(Fn, Sig), ts.signature_param(Sig, _, T), holds_any(T).
+```
+
+This stores at most one row per type that can reach `any`, instead of every `(parent, descendant)` pair in the workspace. When the rule needs to report which target or reason was reached, carry the extra columns along with the node:
+
+```mangle
+Decl forbidden_seed(Type, Reason).
+forbidden_seed(T, "DbClient") :- ts.type_named(T, _, "DbClient").
+
+Decl reaches_forbidden(Type, Reason).
+reaches_forbidden(T, R) :- forbidden_seed(T, R).
+reaches_forbidden(T, R) :- ts.type_child(T, C), reaches_forbidden(C, R).
+```
+
+For TypeScript type graphs, use `typeReaches` from `@lintai/sdk/ts` instead of writing a closure by hand. By default it skips `/private` and `/protected` class properties (`ts.type_prop_visibility`) and supports extra carried columns such as `["Reason"]`:
+
+```ts
+import { dl, rule } from "@lintai/sdk";
+import { typeReaches } from "@lintai/sdk/ts";
+
+const reachesAny = typeReaches({ seed: "is_any", out: "reaches_any" });
+```
+
+Target propagation includes the seed itself (zero or more edges). If a rule requires at least one edge, join one step first at the use site, for example `ts.calls(Fn, Callee), reaches_target(Callee)`.
+
+### Root-seeded recursion (forward from roots)
+
+When a rule starts from a small set of roots (such as entrypoints or shell scopes) and needs the nodes reachable from them, seed the base clause with the root predicate instead of computing an unrestricted `scoped_reach(A, B)` first:
+
+```mangle
+Decl reachable(Node).
+reachable(R) :- shell_root(R).
+reachable(Next) :- reachable(Curr), ts.calls(Curr, Next).
+```
+
+If the rule also needs to remember which root reached each node, keep the root in the first column and still seed the base clause with `shell_root(R)`:
+
+```mangle
+Decl root_reaches(Root, Node).
+root_reaches(R, Next) :- shell_root(R), ts.calls(R, Next).
+root_reaches(R, Next) :- root_reaches(R, Curr), ts.calls(Curr, Next).
+```
+
+Seeding by `shell_root(R)` limits derived rows to `|roots| * reachable` instead of all pairs across the whole call graph.
+
+### When an all-pairs closure is needed
+
+Use an unrestricted binary closure only when a rule genuinely needs both ends unrestricted, such as cycle detection (`reach(A, B), reach(B, A), A != B`) or reporting arbitrary pairs.
+
+When a rule defines or uses an unrestricted binary closure whose external uses all filter only one side or project out an unrestricted side, lintai emits a warning in `engine.Result.Warnings` naming the rule and predicate. `lintai check` prints warnings to stderr without changing the exit code, `lintai serve` logs them, and `lintai test-rules` reports them separately without failing a passing suite.

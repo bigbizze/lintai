@@ -501,7 +501,13 @@ func (e *Session) analyzeWithEvidence(ctx context.Context, mode observe.Mode, st
 	} else {
 		e.currentFacts = nil
 	}
-	result := Result{RulesLoaded: loaded, FactRevision: assembled.snapshotID, AnalyzedFiles: sortedSet(assembled.analyzedFiles), rules: ruleStatuses(ruleCatalog, config)}
+	result := Result{
+		RulesLoaded:   loaded,
+		FactRevision:  assembled.snapshotID,
+		AnalyzedFiles: sortedSet(assembled.analyzedFiles),
+		Warnings:      collectClosureWarnings(jobs),
+		rules:         ruleStatuses(ruleCatalog, config),
+	}
 	evidence.observations = observe.Union(evidence.observations, assembled.observations)
 	evidence.reusable = evidence.reusable && assembled.reusableFromObservations
 	producerNames := append([]string(nil), assembled.namespaces...)

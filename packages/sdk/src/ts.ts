@@ -1,6 +1,7 @@
 import { type Fragment, type Name, dl } from "./index.js";
 
 const predicateNamePattern = /^[a-z][a-z0-9_]*$/;
+const columnNamePattern = /^[A-Z][A-Za-z0-9_]*$/;
 
 /**
  * Options of `resolveExportedDecl`. Every option that names a predicate must match
@@ -36,6 +37,34 @@ export type CallDeclarationIssuesOptions = {
 	readonly sites: string;
 	/** The helper defines `issue(Site, File, Reason)`. */
 	readonly issue: string;
+};
+
+/**
+ * Options of `typeReaches`. The naming rules of `ResolveExportedDeclOptions` apply to `seed` and
+ * `out`. `properties` defaults to `"public"`, which skips `/private` and `/protected` class
+ * properties recorded in `ts.type_prop_visibility`. `carry` defaults to `[]`, defining unary
+ * `out(Type)`; pass column names such as `["Reason"]` to propagate extra columns from `seed` to
+ * `out`.
+ */
+export type TypeReachesOptions = {
+	/**
+	 * A predicate that you declare. Its first argument is a type; any additional columns must
+	 * match `carry` in order.
+	 */
+	readonly seed: string;
+	/** The helper defines `out(Type, ...carry)`. */
+	readonly out: string;
+	/**
+	 * Which class properties to traverse: `"public"` (default) excludes properties with
+	 * `ts.type_prop_visibility`; `"all"` follows `ts.type_child`.
+	 */
+	readonly properties?: "public" | "all";
+	/**
+	 * Optional extra column names carried from `seed` to `out`, for example `["Reason"]` or
+	 * `["Capability", "App"]`. Each name must match `^[A-Z][A-Za-z0-9_]*$` and must not be
+	 * `"Type"` or repeated.
+	 */
+	readonly carry?: readonly string[];
 };
 
 function show(value: unknown): string {
@@ -99,6 +128,40 @@ function declarationKinds(helper: string, value: unknown): string[] {
 	return [
 		...new Set(Array.from(value, (kind, index) => nameValue(helper, `kinds[${index}]`, kind))),
 	];
+}
+
+function typePropertiesMode(helper: string, value: unknown): "public" | "all" {
+	if (value === undefined) return "public";
+	if (value === "public" || value === "all") return value;
+	throw new TypeError(`${helper}: option properties must be "public" or "all", got ${show(value)}`);
+}
+
+function carryColumns(helper: string, value: unknown): string[] {
+	if (value === undefined) return [];
+	if (!Array.isArray(value)) {
+		throw new TypeError(`${helper}: option carry must be an array of column names, got ${show(value)}`);
+	}
+	const seen = new Set<string>();
+	const columns: string[] = [];
+	for (let index = 0; index < value.length; index++) {
+		const item: unknown = value[index];
+		if (typeof item !== "string" || !columnNamePattern.test(item)) {
+			throw new TypeError(
+				`${helper}: option carry[${index}] must be a column name that matches ${columnNamePattern}, got ${show(item)}`,
+			);
+		}
+		if (item === "Type") {
+			throw new TypeError(`${helper}: option carry[${index}] must not be "Type"`);
+		}
+		if (seen.has(item)) {
+			throw new TypeError(
+				`${helper}: option carry[${index}] duplicates column name ${JSON.stringify(item)}`,
+			);
+		}
+		seen.add(item);
+		columns.push(item);
+	}
+	return columns;
 }
 
 function fragment(lines: readonly string[]): Fragment {
@@ -182,5 +245,45 @@ export function callDeclarationIssues(options: CallDeclarationIssuesOptions): Fr
 		`Decl ${issue}(Site, File, Reason).`,
 		`${issue}(S, F, Reason) :- ${sites}(S, F), ts.call_declaration_incomplete(S, R), Reason = fn:string:replace(fn:name:to_string(R), "/", "", 1).`,
 		`${issue}(S, F, "missing declaration") :- ${sites}(S, F), !${issue}__declared(S), !${issue}__incomplete(S).`,
+	]);
+}
+
+/**
+ * Propagates a target predicate backward through the TypeScript type graph without building an
+ * all-pairs closure. Defines `out(Type, ...carry)`. When `properties` is `"public"` (the default),
+ * also defines internal predicates `out__hidden_prop` and `out__child` that exclude non-public
+ * (`/private` and `/protected`) class properties; when `properties` is `"all"`, traverses
+ * `ts.type_child` directly.
+ */
+export function typeReaches(options: TypeReachesOptions): Fragment {
+	const helper = "typeReaches";
+	const given = readOptions(helper, options);
+	const seed = predicateName(helper, "seed", given.seed);
+	const out = predicateName(helper, "out", given.out);
+	const properties = typePropertiesMode(helper, given.properties);
+	const carry = carryColumns(helper, given.carry);
+	const declArgs = ["Type", ...carry].join(", ");
+	const clauseVars = carry.map((_, index) => `V${index + 1}`);
+	const headArgs = ["T", ...clauseVars].join(", ");
+	const childArgs = ["C", ...clauseVars].join(", ");
+	if (properties === "all") {
+		return fragment([
+			`Decl ${out}(${declArgs}).`,
+			`${out}(${headArgs}) :- ${seed}(${headArgs}).`,
+			`${out}(${headArgs}) :- ts.type_child(T, C), ${out}(${childArgs}).`,
+		]);
+	}
+	return fragment([
+		`Decl ${out}__hidden_prop(Type, Name).`,
+		`${out}__hidden_prop(T, N) :- ts.type_prop_visibility(T, N, _).`,
+		`Decl ${out}__child(Type, Child).`,
+		`${out}__child(T, C) :- ts.type_arg(T, _, C).`,
+		`${out}__child(T, C) :- ts.type_member(T, C).`,
+		`${out}__child(T, C) :- ts.type_prop(T, N, C), !${out}__hidden_prop(T, N).`,
+		`${out}__child(T, C) :- ts.type_sig_param(T, _, C).`,
+		`${out}__child(T, C) :- ts.type_sig_returns(T, C).`,
+		`Decl ${out}(${declArgs}).`,
+		`${out}(${headArgs}) :- ${seed}(${headArgs}).`,
+		`${out}(${headArgs}) :- ${out}__child(T, C), ${out}(${childArgs}).`,
 	]);
 }

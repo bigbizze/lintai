@@ -92,6 +92,9 @@ type rulePlan struct {
 	// configSyms are the reported predicates that are configuration
 	// predicates.
 	configSyms map[ast.PredicateSym]struct{}
+	// allPairsClosures lists unrestricted binary closure predicates whose
+	// external uses all filter or project one side.
+	allPairsClosures []string
 }
 
 type restrictedFactStore struct {
@@ -234,10 +237,11 @@ func prepareProgram(catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym
 			}
 		}
 	}
+	allPairsClosures := analyzeAllPairsClosures(info, strata, predToStratum, reportDecls, expectSyms)
 	return &rulePlan{
 		info: info, strata: strata, predToStratum: predToStratum, ruleFacts: ruleFacts,
 		basePredicates: basePredicates, reportDecls: reportDecls, expectSyms: expectSyms,
-		suppressionRules: policies, configSyms: configSyms,
+		suppressionRules: policies, configSyms: configSyms, allPairsClosures: allPairsClosures,
 	}, nil
 }
 
