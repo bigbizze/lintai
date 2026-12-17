@@ -84,7 +84,7 @@ func TestExplainStableNestedProof(t *testing.T) {
 	for _, atom := range info.InitialFacts {
 		store.Add(atom)
 	}
-	if err := runEvaluation(info, strata, predToStratum, store, 0, nil); err != nil {
+	if _, err := runEvaluation(info, strata, predToStratum, store, 0, nil); err != nil {
 		t.Fatal(err)
 	}
 	goal := ast.NewAtom("violation", ast.String("shared.ts"))

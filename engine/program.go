@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	mangleanalysis "codeberg.org/TauCeti/mangle-go/analysis"
 	"codeberg.org/TauCeti/mangle-go/ast"
@@ -71,6 +72,7 @@ type evalOptions struct {
 	// beforeEvaluation is an in-package synchronization point for tests. It is
 	// called from the production evaluator immediately before Mangle runs.
 	beforeEvaluation func()
+	timing           *RuleTiming
 }
 
 type suppressionPolicy struct {
@@ -292,13 +294,31 @@ func generatedRulePlanKey(catalogIdentity string, output runtime.ProgramOutput, 
 }
 
 func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[ast.PredicateSym]int, anchors map[string]facts.AnchorSupport, reportable map[facts.Predicate]map[string]struct{}, options evalOptions) ([]violation, *phaseError) {
-	derived := factstore.NewMultiIndexedArrayInMemoryStore()
+	rawDerived := factstore.NewMultiIndexedArrayInMemoryStore()
+	var derived factstore.FactStore = rawDerived
+	var counter *countingFactStore
+	if options.timing != nil {
+		counter = newCountingFactStore(rawDerived)
+		derived = counter
+	}
 	for _, fact := range plan.info.InitialFacts {
 		derived.Add(fact)
 	}
 	baseView := newRestrictedFactStore(base, plan.basePredicates, factCounts)
 	store := factstore.NewMergedStore([]factstore.ReadOnlyFactStore{baseView, plan.ruleFacts}, derived)
-	evaluationErr := runEvaluation(plan.info, plan.strata, plan.predToStratum, store, options.factLimit, options.beforeEvaluation)
+	var evalStart time.Time
+	if options.timing != nil {
+		evalStart = time.Now()
+	}
+	stats, evaluationErr := runEvaluation(plan.info, plan.strata, plan.predToStratum, store, options.factLimit, options.beforeEvaluation)
+	if options.timing != nil {
+		options.timing.EvaluationUS = durationUSPtr(time.Since(evalStart))
+		if evaluationErr != nil {
+			options.timing.Strata = []StratumTiming{}
+		} else {
+			options.timing.Strata = buildStrataTimings(stats, counter.counts)
+		}
+	}
 	if evaluationErr != nil {
 		return nil, failPhase("evaluation", "%v", evaluationErr)
 	}
@@ -403,9 +423,10 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 	return violations, nil
 }
 
-func runEvaluation(info *mangleanalysis.ProgramInfo, strata []mangleanalysis.Nodeset, predToStratum map[ast.PredicateSym]int, store factstore.FactStore, factLimit int, beforeEvaluation func()) (err error) {
+func runEvaluation(info *mangleanalysis.ProgramInfo, strata []mangleanalysis.Nodeset, predToStratum map[ast.PredicateSym]int, store factstore.FactStore, factLimit int, beforeEvaluation func()) (stats mangleengine.Stats, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
+			stats = mangleengine.Stats{}
 			err = fmt.Errorf("evaluation failed: %v", recovered)
 		}
 	}()
@@ -422,12 +443,12 @@ func runEvaluation(info *mangleanalysis.ProgramInfo, strata []mangleanalysis.Nod
 	if decl := info.Decls[notGlobSym]; decl != nil && decl.IsExternal() {
 		externalPredicates[notGlobSym] = globPredicate{negated: true}
 	}
-	_, err = mangleengine.EvalStratifiedProgramWithStats(info, strata, predToStratum, store,
+	stats, err = mangleengine.EvalStratifiedProgramWithStats(info, strata, predToStratum, store,
 		mangleengine.WithDeterministicOrder(),
 		mangleengine.WithCreatedFactLimit(factLimit),
 		mangleengine.WithExternalPredicates(externalPredicates),
 	)
-	return err
+	return stats, err
 }
 
 func checkPureTimeFunctions(units []parse.SourceUnit) *phaseError {

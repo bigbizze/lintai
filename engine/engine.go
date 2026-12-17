@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/bigbizze/lintai/backend"
 	"github.com/bigbizze/lintai/diagnostics"
@@ -225,6 +226,11 @@ func (e *Session) check(ctx context.Context, update SuppressionUpdate) (Result, 
 	if err != nil {
 		return Result{}, err
 	}
+	var recorder *timingRecorder
+	if sink := timingSinkFromContext(ctx); sink != nil {
+		recorder = newTimingRecorder(sink)
+		defer recorder.emit()
+	}
 	defer finish()
 	success := false
 	defer func() {
@@ -233,11 +239,14 @@ func (e *Session) check(ctx context.Context, update SuppressionUpdate) (Result, 
 		}
 	}()
 	e.clearPublished()
-	result, err := e.runAndPublish(checkCtx, update, observe.Full)
+	result, err := e.runAndPublish(checkCtx, update, observe.Full, recorder)
 	if err != nil {
 		return Result{}, err
 	}
 	success = true
+	if recorder != nil {
+		recorder.complete = true
+	}
 	return cloneResult(result.result), nil
 }
 
@@ -289,7 +298,7 @@ func (e *Session) refresh(ctx context.Context, files []string, all bool) (FilesR
 		}
 	}
 	e.clearPublished()
-	current, err = e.runAndPublish(checkCtx, SuppressionUpdate{}, observe.Quick)
+	current, err = e.runAndPublish(checkCtx, SuppressionUpdate{}, observe.Quick, nil)
 	if err != nil {
 		return FilesResult{}, err
 	}
@@ -309,7 +318,7 @@ func (e *Session) clearCurrent() {
 }
 
 // runAndPublish is called by the active operation.
-func (e *Session) runAndPublish(checkCtx context.Context, update SuppressionUpdate, mode observe.Mode) (*publishedResult, error) {
+func (e *Session) runAndPublish(checkCtx context.Context, update SuppressionUpdate, mode observe.Mode, recorder *timingRecorder) (*publishedResult, error) {
 	config := e.config
 	state, err := loadSuppressions(config, update)
 	var result Result
@@ -325,7 +334,7 @@ func (e *Session) runAndPublish(checkCtx context.Context, update SuppressionUpda
 		result.Diagnostics = []diagnostics.Diagnostic{errorDiagnostic("rules-lock", "integrity", 0, "", nil, err.Error())}
 		err = nil
 	} else {
-		result, run, evidence, err = e.analyzeWithEvidence(checkCtx, mode, state)
+		result, run, evidence, err = e.analyzeWithEvidence(checkCtx, mode, state, recorder)
 		if err != nil {
 			return nil, err
 		}
@@ -423,7 +432,7 @@ func cloneResult(result Result) Result {
 	return result
 }
 
-func (e *Session) analyzeWithEvidence(ctx context.Context, mode observe.Mode, state suppressionsState) (Result, runInfo, executionEvidence, error) {
+func (e *Session) analyzeWithEvidence(ctx context.Context, mode observe.Mode, state suppressionsState, recorder *timingRecorder) (Result, runInfo, executionEvidence, error) {
 	config := e.config
 	run := runInfo{
 		root:       config.WorkspaceRoot,
@@ -442,6 +451,10 @@ func (e *Session) analyzeWithEvidence(ctx context.Context, mode observe.Mode, st
 	integrity := func(err error) (Result, runInfo, executionEvidence, error) {
 		evidence.reusable = false
 		return Result{Diagnostics: []diagnostics.Diagnostic{errorDiagnostic("rules-lock", "integrity", 0, "", nil, err.Error())}}, run, evidence, nil
+	}
+	var prepareStart time.Time
+	if recorder != nil {
+		prepareStart = time.Now()
 	}
 	producerCatalog := e.catalog
 	ruleCatalog, err := openRuleCatalog(ctx, config.WorkspaceRoot, e)
@@ -478,6 +491,9 @@ func (e *Session) analyzeWithEvidence(ctx context.Context, mode observe.Mode, st
 	}
 	run.complete = true
 	if err := ruleCatalog.loadMetadata(ctx, true); err != nil {
+		if recorder != nil {
+			recorder.setPrepare(time.Since(prepareStart))
+		}
 		return Result{}, run, evidence, err
 	}
 	knownRules, loaded := classifyRuleIDs(ruleCatalog, config)
@@ -489,12 +505,26 @@ func (e *Session) analyzeWithEvidence(ctx context.Context, mode observe.Mode, st
 	}
 	prepareRulePlans(ruleCatalog, producerCatalog)
 	jobs, requested := ruleRelationDemand(ruleCatalog)
+	if recorder != nil {
+		recorder.setPrepare(time.Since(prepareStart))
+		recorder.initJobs(jobs)
+	}
 	if e.hooks.beforeCollect != nil {
 		e.hooks.beforeCollect()
 	}
+	var collectStart time.Time
+	if recorder != nil {
+		collectStart = time.Now()
+	}
 	assembled, err := producerCatalog.collect(ctx, config.WorkspaceRoot, requested, e.currentFacts, mode)
+	if recorder != nil {
+		recorder.setCollect(time.Since(collectStart))
+	}
 	if err != nil {
 		return Result{}, run, evidence, err
+	}
+	if recorder != nil {
+		recorder.setBase(assembled.factCounts)
 	}
 	if len(jobs) > 0 {
 		e.currentFacts = &assembled
@@ -512,7 +542,16 @@ func (e *Session) analyzeWithEvidence(ctx context.Context, mode observe.Mode, st
 	evidence.anchorOwners = assembled.anchorOwners
 	run.factRevision = assembled.snapshotID
 	run.known = knownRules
-	outcomes, dispatchErr := dispatchRuleJobs(ctx, jobs, assembled, config, e.hooks)
+	var dispatchStart time.Time
+	var jobTimings []RuleTiming
+	if recorder != nil {
+		dispatchStart = time.Now()
+		jobTimings = recorder.jobs
+	}
+	outcomes, dispatchErr := dispatchRuleJobs(ctx, jobs, assembled, config, e.hooks, jobTimings)
+	if recorder != nil {
+		recorder.setDispatch(time.Since(dispatchStart))
+	}
 	if dispatchErr != nil {
 		return Result{}, run, evidence, dispatchErr
 	}
@@ -585,7 +624,7 @@ func (e *Session) analyze(ctx context.Context) (Result, runInfo, error) {
 	if err != nil {
 		return Result{}, runInfo{}, err
 	}
-	result, run, _, err := e.analyzeWithEvidence(ctx, observe.Full, state)
+	result, run, _, err := e.analyzeWithEvidence(ctx, observe.Full, state, nil)
 	return result, run, err
 }
 
@@ -621,7 +660,7 @@ func (rule *ruleRecord) release() {
 	rule.plan = nil
 }
 
-func dispatchRuleJobs(ctx context.Context, jobs []*ruleRecord, assembled composedFacts, options Config, hooks testHooks) ([]ruleOutcome, error) {
+func dispatchRuleJobs(ctx context.Context, jobs []*ruleRecord, assembled composedFacts, options Config, hooks testHooks, jobTimings []RuleTiming) ([]ruleOutcome, error) {
 	if len(jobs) == 0 {
 		return nil, ctx.Err()
 	}
@@ -644,7 +683,11 @@ func dispatchRuleJobs(ctx context.Context, jobs []*ruleRecord, assembled compose
 			defer group.Done()
 			for index := range jobIndexes {
 				rule := jobs[index]
-				outcomes[index] = runPreparedRule(rule, assembled, options, hooks)
+				var jobTiming *RuleTiming
+				if jobTimings != nil {
+					jobTiming = &jobTimings[index]
+				}
+				outcomes[index] = runPreparedRule(rule, assembled, options, hooks, jobTiming)
 				rule.release()
 			}
 		}()
@@ -674,13 +717,22 @@ dispatch:
 	return outcomes, nil
 }
 
-func runPreparedRule(rule *ruleRecord, assembled composedFacts, options Config, hooks testHooks) ruleOutcome {
+func runPreparedRule(rule *ruleRecord, assembled composedFacts, options Config, hooks testHooks, jobTiming *RuleTiming) ruleOutcome {
+	var jobStart time.Time
+	if jobTiming != nil {
+		jobStart = time.Now()
+	}
 	outcome := ruleOutcome{ruleID: rule.metadata.ID}
 	violations, perr := rule.plan.evaluate(assembled.base, assembled.factCounts, assembled.anchors, assembled.reportable, evalOptions{
 		factLimit: options.FactLimit, explain: options.Explain, beforeEvaluation: hooks.beforeEvaluation,
+		timing: jobTiming,
 	})
 	if perr != nil {
 		outcome.diagnostics = []diagnostics.Diagnostic{errorDiagnostic(rule.metadata.ID, perr.phase, rule.metadata.Version, "", nil, perr.Error())}
+		if jobTiming != nil {
+			jobTiming.Status = TimingStatusFailed
+			jobTiming.ElapsedUS = durationUSPtr(time.Since(jobStart))
+		}
 		return outcome
 	}
 	for index := range violations {
@@ -691,6 +743,10 @@ func runPreparedRule(rule *ruleRecord, assembled composedFacts, options Config, 
 		message, err := rule.loaded.Message(item.row, item.predicate)
 		if err != nil {
 			outcome.diagnostics = []diagnostics.Diagnostic{errorDiagnostic(rule.metadata.ID, "message", rule.metadata.Version, "", nil, err.Error())}
+			if jobTiming != nil {
+				jobTiming.Status = TimingStatusFailed
+				jobTiming.ElapsedUS = durationUSPtr(time.Since(jobStart))
+			}
 			return outcome
 		}
 		if item.config {
@@ -734,6 +790,10 @@ func runPreparedRule(rule *ruleRecord, assembled composedFacts, options Config, 
 	outcome.findings = violations
 	outcome.diagnostics = provisional
 	outcome.completed = true
+	if jobTiming != nil {
+		jobTiming.Status = TimingStatusCompleted
+		jobTiming.ElapsedUS = durationUSPtr(time.Since(jobStart))
+	}
 	return outcome
 }
 

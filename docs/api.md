@@ -774,6 +774,7 @@ An entry that fails to initialize, has an invalid shape, or shares an ID with an
 - `--source-links <file>`: an optional JSON file of source entries; a relative path is based at the workspace root. See "Source links".
 - `--json`
 - `--explain`: with `--json`, attach `explanation` to each violation
+- `--timings`: emit one `lintai: timings <json>` timing report line on stderr after the engine operation returns. See [Timing report](#timing-report).
 - `--fact-limit`: the maximum number of facts that one rule may derive (default 5,000,000)
 - `--rule-workers N`: maximum concurrent rule jobs; `0` (the default) uses `GOMAXPROCS`, and `1` runs jobs sequentially
 - `--rules-lock <path>`: a rules lock file, relative to the workspace root, that `lintai lock` wrote. See "Rules lock".
@@ -914,6 +915,33 @@ Exit codes:
 | 3 | Integrity or rule execution failure, producer failure or cancellation. Other findings may still be in the output. |
 
 Priority is 3, then 2, then 1. A configuration finding means that a rule could not establish its policy for an entry, which is invalid configuration. Exit 2 can therefore come with output: with `--json`, the diagnostics are on standard output as for exits 1 and 3. The summary line for exit 2 is `lintai: <n> configuration errors and <n> violations`. With a rule error it is `lintai: <n> rule errors, <n> configuration errors and <n> violations`. The violation count never includes configuration findings. A `config.parse` failure is still a rule error with exit 3.
+
+### Timing report
+
+Pass `--timings` to `lintai` or `lintai check` to print one timing report line on stderr after the engine operation returns. It works with text and `--json` diagnostics, `--explain`, `--rules-lock`, and suppression flags. Other subcommands and `lintai serve` do not accept `--timings`.
+
+```sh
+lintai check --rules-lock lintai-rules.lock.json --json --timings >diagnostics.json 2>check.log
+```
+
+The line starts with `lintai: timings ` followed by a compact JSON object. Warnings, suppression write notices, exit summaries, and the `LINTAI_EXTRACT_TIMING=1` line stay separate on stderr, so parsers can match the `lintai: timings ` prefix directly. The line is still emitted when a rule fails. If execution stops before the engine operation starts (for example on invalid flags, a broken `lintai.toml`, or a failed pack rebuild), lintai prints only the existing error. Enabling `--timings` does not change stdout, diagnostics, exit status, lock checks, or suppression writes.
+
+Report version 1 uses monotonic elapsed time in integer microseconds. Empty collections are JSON arrays (`[]`). Unavailable measurements are `null`, while completed measurements below timer resolution are `0`.
+
+| Field | Meaning |
+|---|---|
+| `version` | Report schema version (`1`). |
+| `complete` | `true` when the engine operation finished all scheduled work (including runs with violations or rule errors); `false` on cancellation or an engine-level error. |
+| `total_us` | Monotonic elapsed microseconds around the engine operation, excluding CLI setup and output formatting. |
+| `prepare_us` | Rule preparation through relation demand calculation, or `null` if preparation did not run. |
+| `collect_us` | Producer fact collection through base store indexing, or `null` if collection did not run. |
+| `dispatch_us` | Dispatch through worker completion, or `null` if dispatch did not run. |
+| `base` | Requested base predicates sorted by `name` then `arity`, each with `name`, `arity`, and stored `rows` (including zero). |
+| `rules` | Planned rule jobs sorted by `id` then `path`. Each entry has `id`, `path`, `status` (`completed`, `failed`, or `cancelled`), `elapsed_us` (worker pickup through reporting and messages), `evaluation_us` (around the Mangle evaluator call), optional `fallback_us` (present only on bounded fallback retries), and `strata`. Pre-dispatch failures remain in diagnostics and are not listed here. |
+| `rules[].strata` | Evaluated strata in execution order, or `[]` when evaluation failed or the job was cancelled. Each entry has `predicates` (sorted by `name` then `arity`, each with `name`, `arity`, and exact derived `rows`, excluding Mangle's internal `__tmp` predicates), `elapsed_us`, `strategy` (`original`, `reordered`, or `shared`), and optional `shared_id` (present when `strategy` is `shared`). |
+| `shared` | Shared prelude computations (currently `[]`). |
+
+Every duration in the report is monotonic elapsed wall time, not a CPU sample. With `--rule-workers` greater than 1 (or the default `0`, which uses `GOMAXPROCS`), parallel rule jobs overlap in wall time, so the sum of `rules[].elapsed_us` can exceed `dispatch_us` and `total_us`, and contention or garbage collection can lengthen a job's elapsed duration without increasing its own CPU work. A multi-predicate stratum (such as mutually recursive predicates) reports one combined `elapsed_us` for the whole stratum rather than splitting time across predicates.
 
 ### Rule fixture tests
 
