@@ -2,12 +2,14 @@ package engine
 
 import (
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/bigbizze/lintai/backend/typescript"
 	"github.com/bigbizze/lintai/diagnostics"
 	"github.com/bigbizze/lintai/internal/testpack"
+	"github.com/bigbizze/lintai/runtime"
 )
 
 func runClosureRule(t *testing.T, tsSource, ruleSource string) Result {
@@ -41,266 +43,284 @@ func assertClosureWarning(t *testing.T, warnings []string, ruleID, predicate str
 	t.Fatalf("expected warning naming rule %q, predicate %q, and docs/rule-design.md; got %v", ruleID, predicate, warnings)
 }
 
-func TestAllPairsClosureWarningRightLinear(t *testing.T) {
-	result := runClosureRule(t,
-		`export function bad() {}
-export function helper() { bad(); }
-export function entry() { helper(); }
-`,
-		`import { dl, rule } from "@lintai/sdk";
-export default rule("test.right-linear-closure").version(1).program(dl`+"`"+`
-	Decl call_reach(A, B).
-	call_reach(A, B) :- ts.calls(A, B).
-	call_reach(A, C) :- ts.calls(A, B), call_reach(B, C).
+func TestAnalyzeAllPairsClosures(t *testing.T) {
+	catalog, declarations := typeScriptCatalogForTest(t)
 
-	Decl target(Fn).
-	target(Fn) :- ts.fn(Fn, _, "bad").
+	const reachDef = `
+		Decl reach(A, B).
+		reach(A, B) :- ts.calls(A, B).
+		reach(A, C) :- ts.calls(A, B), reach(B, C).
+	`
 
-	Decl violation(Fn).
-	violation(Fn) :- call_reach(Fn, Target), target(Target).
-`+"`"+`).report("violation").message(() => "reaches bad");
-`,
-	)
-	assertClosureWarning(t, result.Warnings, "test.right-linear-closure", "call_reach")
-	for _, item := range result.Diagnostics {
-		if item.DiagnosticKind != diagnostics.KindArchitectureViolation {
-			t.Fatalf("closure warning must never produce a non-violation diagnostic: %+v", item)
-		}
-	}
-	if len(result.Diagnostics) != 2 {
-		t.Fatalf("expected 2 violations (entry and helper), got %+v", result.Diagnostics)
-	}
-}
-
-func TestAllPairsClosureWarningLeftLinear(t *testing.T) {
-	result := runClosureRule(t,
-		`export function bad() {}
-export function helper() { bad(); }
-export function entry() { helper(); }
-`,
-		`import { dl, rule } from "@lintai/sdk";
-export default rule("test.left-linear-closure").version(1).program(dl`+"`"+`
-	Decl call_reach(A, B).
-	call_reach(A, B) :- ts.calls(A, B).
-	call_reach(A, C) :- call_reach(A, B), ts.calls(B, C).
-
-	Decl root(Fn).
-	root(Fn) :- ts.fn(Fn, _, "entry").
-
-	Decl violation(Fn, Callee).
-	violation(Fn, Callee) :- root(Fn), call_reach(Fn, Callee).
-`+"`"+`).report("violation").message(() => "entry reaches callee");
-`,
-	)
-	assertClosureWarning(t, result.Warnings, "test.left-linear-closure", "call_reach")
-	if len(result.Diagnostics) != 2 || result.Diagnostics[0].DiagnosticKind != diagnostics.KindArchitectureViolation {
-		t.Fatalf("expected 2 violations (helper and bad) and no error diagnostics, got %+v", result.Diagnostics)
-	}
-}
-
-func TestAllPairsClosureWarningWithEdgeGuardAndPreludeClosure(t *testing.T) {
-	result := runClosureRule(t,
-		`export interface Box { value: any; }
-export function f(x: Box) { return x; }
-`,
-		`import { dl, rule } from "@lintai/sdk";
-export default rule("test.guarded-and-prelude-closure").version(1).program(dl`+"`"+`
-	Decl hidden_prop(T, N).
-	hidden_prop(T, N) :- ts.type_prop_visibility(T, N, _).
-
-	Decl public_prop_contains(T, Inner).
-	public_prop_contains(T, C) :- ts.type_prop(T, N, C), !hidden_prop(T, N).
-	public_prop_contains(T, D) :- ts.type_prop(T, N, C), !hidden_prop(T, N), public_prop_contains(C, D).
-
-	Decl sig_type(Fn, T).
-	sig_type(Fn, T) :- ts.fn_signature(Fn, Sig), ts.signature_param(Sig, _, T).
-
-	Decl via_custom(Fn).
-	via_custom(Fn) :- sig_type(Fn, T), public_prop_contains(T, Inner), ts.type_kind(Inner, /any).
-
-	Decl via_prelude(Fn).
-	via_prelude(Fn) :- sig_type(Fn, T), ts.type_contains(T, Inner), ts.type_kind(Inner, /any).
-`+"`"+`).report("via_custom", "via_prelude").message(() => "contains any");
-`,
-	)
-	assertClosureWarning(t, result.Warnings, "test.guarded-and-prelude-closure", "public_prop_contains")
-	assertClosureWarning(t, result.Warnings, "test.guarded-and-prelude-closure", "ts.type_contains")
-}
-
-func TestNoAllPairsClosureWarningForPropagationRules(t *testing.T) {
 	cases := []struct {
-		name       string
-		ruleSource string
+		name           string
+		program        string
+		report         []string
+		expectNonEmpty []string
+		want           []string
 	}{
 		{
+			name: "right-linear closure with one-sided target filter",
+			program: reachDef + `
+				Decl target(Fn).
+				target(Fn) :- ts.fn(Fn, _, "bad").
+				Decl violation(Fn).
+				violation(Fn) :- reach(Fn, Target), target(Target).
+			`,
+			report: []string{"violation"},
+			want:   []string{"reach"},
+		},
+		{
+			name: "left-linear closure with one-sided root filter",
+			program: `
+				Decl call_reach(A, B).
+				call_reach(A, B) :- ts.calls(A, B).
+				call_reach(A, C) :- call_reach(A, B), ts.calls(B, C).
+				Decl root(Fn).
+				root(Fn) :- ts.fn(Fn, _, "entry").
+				Decl violation(Fn, Callee).
+				violation(Fn, Callee) :- root(Fn), call_reach(Fn, Callee).
+			`,
+			report: []string{"violation"},
+			want:   []string{"call_reach"},
+		},
+		{
+			name: "edge guard and prelude closure",
+			program: `
+				Decl hidden_prop(T, N).
+				hidden_prop(T, N) :- ts.type_prop_visibility(T, N, _).
+				Decl public_prop_contains(T, Inner).
+				public_prop_contains(T, C) :- ts.type_prop(T, N, C), !hidden_prop(T, N).
+				public_prop_contains(T, D) :- ts.type_prop(T, N, C), !hidden_prop(T, N), public_prop_contains(C, D).
+				Decl sig_type(Fn, T).
+				sig_type(Fn, T) :- ts.fn_signature(Fn, Sig), ts.signature_param(Sig, _, T).
+				Decl via_custom(Fn).
+				via_custom(Fn) :- sig_type(Fn, T), public_prop_contains(T, Inner), ts.type_kind(Inner, /any).
+				Decl via_prelude(Fn).
+				via_prelude(Fn) :- sig_type(Fn, T), ts.type_contains(T, Inner), ts.type_kind(Inner, /any).
+			`,
+			report: []string{"via_custom", "via_prelude"},
+			want:   []string{"public_prop_contains", "ts.type_contains"},
+		},
+		{
+			name: "wildcard in contract-types shape",
+			program: `
+				Decl violation(Fn).
+				violation(Fn) :-
+					ts.fn_signature(Fn, Sig),
+					ts.signature_param(Sig, _, T),
+					ts.type_contains(T, Inner),
+					ts.type_named(Inner, _, "DbClient").
+			`,
+			report: []string{"violation"},
+			want:   []string{"ts.type_contains"},
+		},
+		{
+			name: "wildcard in shell-ambient shape",
+			program: `
+				Decl violation(Fn).
+				violation(Fn) :-
+					ts.fn(Fn, File, _),
+					lintai.glob(File, "src/shell/**"),
+					ts.calls_reach(Fn, Callee),
+					ts.site_owner(Site, Callee),
+					ts.ambient_use(Site, _, /env).
+			`,
+			report: []string{"violation"},
+			want:   []string{"ts.calls_reach"},
+		},
+		{
+			name: "wildcard in closure argument and filter",
+			program: `
+				Decl violation(Fn).
+				violation(Fn) :- ts.fn(Fn, _, "entry"), ts.calls_reach(Fn, _).
+			`,
+			report: []string{"violation"},
+			want:   []string{"ts.calls_reach"},
+		},
+		{
+			name: "double wildcard is not self reachability",
+			program: reachDef + `
+				Decl any_fn(Fn).
+				any_fn(Fn) :- ts.fn(Fn, _, _), reach(_, _).
+			`,
+			report: []string{"any_fn"},
+			want:   []string{"reach"},
+		},
+		{
+			name: "wildcard in edge does not hide node filter",
+			program: `
+				Decl scoped_contains(T, Inner).
+				scoped_contains(T, C) :- ts.type_named(T, _, "OnlyThis"), ts.type_arg(T, _, C).
+				scoped_contains(T, D) :- ts.type_named(T, _, "OnlyThis"), ts.type_arg(T, _, C), scoped_contains(C, D).
+				Decl violation(T).
+				violation(T) :- scoped_contains(T, Inner), ts.type_kind(Inner, /any).
+			`,
+			report: []string{"violation"},
+		},
+		{
+			name: "irreflexive all-pairs closure warns",
+			program: `
+				Decl strict_reach(A, B).
+				strict_reach(A, B) :- ts.calls(A, B), A != B.
+				strict_reach(A, C) :- ts.calls(A, B), strict_reach(B, C), A != C.
+				Decl target(Fn).
+				target(Fn) :- ts.fn(Fn, _, "bad").
+				Decl violation(Fn).
+				violation(Fn) :- strict_reach(Fn, T), target(T).
+			`,
+			report: []string{"violation"},
+			want:   []string{"strict_reach"},
+		},
+		{
 			name: "unary target propagation",
-			ruleSource: `import { dl, rule } from "@lintai/sdk";
-export default rule("test.unary-propagation").version(1).program(dl` + "`" + `
-	Decl reaches_any(T).
-	reaches_any(T) :- ts.type_kind(T, /any).
-	reaches_any(T) :- ts.type_child(T, C), reaches_any(C).
-
-	Decl violation(Fn).
-	violation(Fn) :- ts.fn_signature(Fn, Sig), ts.signature_param(Sig, _, T), reaches_any(T).
-` + "`" + `).report("violation").message(() => "reaches any");
-`,
+			program: `
+				Decl reaches_any(T).
+				reaches_any(T) :- ts.type_kind(T, /any).
+				reaches_any(T) :- ts.type_child(T, C), reaches_any(C).
+				Decl violation(Fn).
+				violation(Fn) :- ts.fn_signature(Fn, Sig), ts.signature_param(Sig, _, T), reaches_any(T).
+			`,
+			report: []string{"violation"},
 		},
 		{
 			name: "binary reason-carrying propagation",
-			ruleSource: `import { dl, rule } from "@lintai/sdk";
-export default rule("test.reason-propagation").version(1).program(dl` + "`" + `
-	Decl seed(T, Reason).
-	seed(T, "any") :- ts.type_kind(T, /any).
-
-	Decl reaches_reason(T, Reason).
-	reaches_reason(T, R) :- seed(T, R).
-	reaches_reason(T, R) :- ts.type_child(T, C), reaches_reason(C, R).
-
-	Decl violation(Fn, Reason).
-	violation(Fn, R) :- ts.fn_signature(Fn, Sig), ts.signature_param(Sig, _, T), reaches_reason(T, R).
-` + "`" + `).report("violation").message((row) => String(row.Reason));
-`,
+			program: `
+				Decl seed(T, Reason).
+				seed(T, "any") :- ts.type_kind(T, /any).
+				Decl reaches_reason(T, Reason).
+				reaches_reason(T, R) :- seed(T, R).
+				reaches_reason(T, R) :- ts.type_child(T, C), reaches_reason(C, R).
+				Decl violation(Fn, Reason).
+				violation(Fn, R) :- ts.fn_signature(Fn, Sig), ts.signature_param(Sig, _, T), reaches_reason(T, R).
+			`,
+			report: []string{"violation"},
 		},
 		{
 			name: "root-seeded recursion",
-			ruleSource: `import { dl, rule } from "@lintai/sdk";
-export default rule("test.root-seeded").version(1).program(dl` + "`" + `
-	Decl entry(Fn).
-	entry(Fn) :- ts.fn(Fn, _, "f").
-
-	Decl from_entry(Root, Callee).
-	from_entry(R, B) :- entry(R), ts.calls(R, B).
-	from_entry(R, C) :- from_entry(R, B), ts.calls(B, C).
-
-	Decl violation(Fn).
-	violation(Fn) :- from_entry(Fn, _).
-` + "`" + `).report("violation").message(() => "entry reaches call");
-`,
+			program: `
+				Decl entry(Fn).
+				entry(Fn) :- ts.fn(Fn, _, "f").
+				Decl from_entry(Root, Callee).
+				from_entry(R, B) :- entry(R), ts.calls(R, B).
+				from_entry(R, C) :- from_entry(R, B), ts.calls(B, C).
+				Decl violation(Fn).
+				violation(Fn) :- from_entry(Fn, _).
+			`,
+			report: []string{"violation"},
 		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			result := runClosureRule(t, `export function f(x: any) { return x; }`, tc.ruleSource)
-			if len(result.Warnings) != 0 {
-				t.Fatalf("expected no warnings for %s, got %v", tc.name, result.Warnings)
-			}
-		})
-	}
-}
-
-func TestNoAllPairsClosureWarningWhenUseNeedsBothSides(t *testing.T) {
-	tsSource := `export function a() { b(); }
-export function b() { a(); }
-`
-	cases := []struct {
-		name       string
-		ruleSource string
-	}{
 		{
 			name: "cycle check alongside one-sided use",
-			ruleSource: `import { dl, rule } from "@lintai/sdk";
-export default rule("test.cycle-use").version(1).program(dl` + "`" + `
-	Decl reach(A, B).
-	reach(A, B) :- ts.calls(A, B).
-	reach(A, C) :- ts.calls(A, B), reach(B, C).
-
-	Decl target(Fn).
-	target(Fn) :- ts.fn(Fn, _, "b").
-
-	Decl one_sided(Fn).
-	one_sided(Fn) :- reach(Fn, T), target(T).
-
-	Decl cycle(A, B).
-	cycle(A, B) :- reach(A, B), reach(B, A), A != B.
-` + "`" + `).report("one_sided", "cycle").message(() => "finding");
-`,
+			program: reachDef + `
+				Decl target(Fn).
+				target(Fn) :- ts.fn(Fn, _, "b").
+				Decl one_sided(Fn).
+				one_sided(Fn) :- reach(Fn, T), target(T).
+				Decl cycle(A, B).
+				cycle(A, B) :- reach(A, B), reach(B, A), A != B.
+			`,
+			report: []string{"one_sided", "cycle"},
 		},
 		{
 			name: "self reachability",
-			ruleSource: `import { dl, rule } from "@lintai/sdk";
-export default rule("test.self-reach").version(1).program(dl` + "`" + `
-	Decl reach(A, B).
-	reach(A, B) :- ts.calls(A, B).
-	reach(A, C) :- ts.calls(A, B), reach(B, C).
-
-	Decl self_cycle(Fn).
-	self_cycle(Fn) :- reach(Fn, Fn).
-` + "`" + `).report("self_cycle").message(() => "self cycle");
-`,
+			program: reachDef + `
+				Decl self_cycle(Fn).
+				self_cycle(Fn) :- reach(Fn, Fn).
+			`,
+			report: []string{"self_cycle"},
+		},
+		{
+			name: "self reachability via equality",
+			program: reachDef + `
+				Decl self_cycle(A).
+				self_cycle(A) :- reach(A, B), A = B.
+			`,
+			report: []string{"self_cycle"},
 		},
 		{
 			name: "exports both unrestricted ends",
-			ruleSource: `import { dl, rule } from "@lintai/sdk";
-export default rule("test.all-pairs-export").version(1).program(dl` + "`" + `
-	Decl reach(A, B).
-	reach(A, B) :- ts.calls(A, B).
-	reach(A, C) :- ts.calls(A, B), reach(B, C).
-
-	Decl pair(A, B).
-	pair(A, B) :- reach(A, B).
-` + "`" + `).report("pair").message(() => "pair");
-`,
+			program: reachDef + `
+				Decl pair(A, B).
+				pair(A, B) :- reach(A, B).
+			`,
+			report: []string{"pair"},
 		},
 		{
 			name: "ends coupled by another relation",
-			ruleSource: `import { dl, rule } from "@lintai/sdk";
-export default rule("test.coupled-ends").version(1).program(dl` + "`" + `
-	Decl reach(A, B).
-	reach(A, B) :- ts.calls(A, B).
-	reach(A, C) :- ts.calls(A, B), reach(B, C).
-
-	Decl same_file_reach(A).
-	same_file_reach(A) :- reach(A, B), ts.fn(A, File, _), ts.fn(B, File, _).
-` + "`" + `).report("same_file_reach").message(() => "same file");
-`,
+			program: reachDef + `
+				Decl same_file_reach(A).
+				same_file_reach(A) :- reach(A, B), ts.fn(A, File, _), ts.fn(B, File, _).
+			`,
+			report: []string{"same_file_reach"},
 		},
 		{
-			name: "closure directly reported",
-			ruleSource: `import { dl, rule } from "@lintai/sdk";
-export default rule("test.direct-report").version(1).program(dl` + "`" + `
-	Decl reach(A, B).
-	reach(A, B) :- ts.calls(A, B).
-	reach(A, C) :- ts.calls(A, B), reach(B, C).
-` + "`" + `).report("reach").message(() => "reach");
-`,
+			name:    "closure directly reported",
+			program: reachDef,
+			report:  []string{"reach"},
 		},
 		{
 			name: "closure in expectNonEmpty",
-			ruleSource: `import { dl, rule } from "@lintai/sdk";
-export default rule("test.expect-non-empty").version(1).program(dl` + "`" + `
-	Decl reach(A, B).
-	reach(A, B) :- ts.calls(A, B).
-	reach(A, C) :- ts.calls(A, B), reach(B, C).
-
-	Decl target(Fn).
-	target(Fn) :- ts.fn(Fn, _, "b").
-
-	Decl violation(Fn).
-	violation(Fn) :- reach(Fn, T), target(T).
-` + "`" + `).report("violation").expectNonEmpty("reach").message(() => "reaches b");
-`,
+			program: reachDef + `
+				Decl target(Fn).
+				target(Fn) :- ts.fn(Fn, _, "b").
+				Decl violation(Fn).
+				violation(Fn) :- reach(Fn, T), target(T).
+			`,
+			report:         []string{"violation"},
+			expectNonEmpty: []string{"reach"},
 		},
 		{
 			name: "negation over two variables",
-			ruleSource: `import { dl, rule } from "@lintai/sdk";
-export default rule("test.negated-pair").version(1).program(dl` + "`" + `
-	Decl reach(A, B).
-	reach(A, B) :- ts.calls(A, B).
-	reach(A, C) :- ts.calls(A, B), reach(B, C).
-
-	Decl missing(A, B).
-	missing(A, B) :- ts.fn(A, _, _), ts.fn(B, _, _), !reach(A, B).
-` + "`" + `).report("missing").message(() => "unreachable");
-`,
+			program: reachDef + `
+				Decl missing(A, B).
+				missing(A, B) :- ts.fn(A, _, _), ts.fn(B, _, _), !reach(A, B).
+			`,
+			report: []string{"missing"},
+		},
+		{
+			name: "negated use with ApplyFn via Eq",
+			program: reachDef + `
+				Decl missing(A, B).
+				missing(A, B) :- ts.module(A), ts.module(B), T = fn:string:concat(B, ""), !reach(A, T).
+			`,
+			report: []string{"missing"},
+		},
+		{
+			name: "negated use with direct ApplyFn",
+			program: reachDef + `
+				Decl missing(A, B).
+				missing(A, B) :- ts.module(A), ts.module(B), !reach(A, fn:string:concat(B, "")).
+			`,
+			report: []string{"missing"},
+		},
+		{
+			name: "negated use with constant via Eq",
+			program: reachDef + `
+				Decl missing(A).
+				missing(A) :- ts.module(A), T = "root", !reach(A, T).
+			`,
+			report: []string{"missing"},
+			want:   []string{"reach"},
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			result := runClosureRule(t, tsSource, tc.ruleSource)
-			if len(result.Warnings) != 0 {
-				t.Fatalf("expected no warnings for %s, got %v", tc.name, result.Warnings)
+			plan, perr := prepareProgram(
+				catalog,
+				declarations,
+				[]string{"ts"},
+				runtime.ProgramOutput{Text: tc.program},
+				tc.report,
+				nil,
+				tc.expectNonEmpty,
+				nil,
+			)
+			if perr != nil {
+				t.Fatalf("prepareProgram failed in phase %s: %v", perr.phase, perr)
+			}
+			if !slices.Equal(plan.allPairsClosures, tc.want) {
+				t.Fatalf("allPairsClosures = %v, want %v", plan.allPairsClosures, tc.want)
 			}
 		})
 	}
@@ -312,8 +332,6 @@ func TestAllPairsClosureWarningDeliveryAcrossSessionReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	root := t.TempDir()
-	// No violations exist in this workspace, so diagnostics must remain empty
-	// (unchanged clean exit status) while result.Warnings delivers the warning.
 	writeTestFile(t, root, "src/app.ts", "export function clean() {}\n")
 	rulePath := writeTestFile(t, t.TempDir(), "rule.ts", `import { dl, rule } from "@lintai/sdk";
 export default rule("test.clean-with-warning").version(1).program(dl`+"`"+`
@@ -322,11 +340,11 @@ export default rule("test.clean-with-warning").version(1).program(dl`+"`"+`
 	reach(A, C) :- ts.calls(A, B), reach(B, C).
 
 	Decl target(Fn).
-	target(Fn) :- ts.fn(Fn, _, "missing").
+	target(Fn) :- ts.fn(Fn, _, "bad").
 
 	Decl violation(Fn).
 	violation(Fn) :- reach(Fn, T), target(T).
-`+"`"+`).report("violation").message(() => "unreachable");
+`+"`"+`).report("violation").message(() => "reaches bad");
 `)
 	session := openTestSession(t, Config{
 		WorkspaceRoot: testpack.Build(t, repoRoot, root, rulePath),
@@ -351,7 +369,6 @@ export default rule("test.clean-with-warning").version(1).program(dl`+"`"+`
 		t.Fatal("expected retained rulePlan after first check")
 	}
 
-	// A second check reuses the cached rulePlan (no re-analysis) and still delivers Warnings.
 	second, err := session.Check(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -374,4 +391,27 @@ export default rule("test.clean-with-warning").version(1).program(dl`+"`"+`
 		t.Fatalf("warning must not appear in WorkspaceProblems: %+v", filesResult.WorkspaceProblems)
 	}
 	assertClosureWarning(t, filesResult.Warnings, "test.clean-with-warning", "reach")
+
+	writeTestFile(t, root, "src/app.ts", `export function bad() {}
+export function helper() { bad(); }
+export function entry() { helper(); }
+`)
+	violating, err := session.Check(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range session.ruleEntries {
+		if entry.plan != firstPlan {
+			t.Fatal("expected check after source edit to reuse the retained rulePlan")
+		}
+	}
+	assertClosureWarning(t, violating.Warnings, "test.clean-with-warning", "reach")
+	for _, item := range violating.Diagnostics {
+		if item.DiagnosticKind != diagnostics.KindArchitectureViolation {
+			t.Fatalf("closure warning must never produce a non-violation diagnostic: %+v", item)
+		}
+	}
+	if len(violating.Diagnostics) != 2 {
+		t.Fatalf("expected 2 violations (entry and helper), got %+v", violating.Diagnostics)
+	}
 }
