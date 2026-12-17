@@ -2,7 +2,6 @@ package engine
 
 import (
 	"math"
-	"slices"
 
 	mangleanalysis "codeberg.org/TauCeti/mangle-go/analysis"
 	"codeberg.org/TauCeti/mangle-go/ast"
@@ -56,21 +55,20 @@ func planJoinOrder(info *mangleanalysis.ProgramInfo, predToStratum map[ast.Predi
 // without mutating any retained plan state.
 func collectKnownEDBCounts(plan *rulePlan, baseCounts map[ast.PredicateSym]int) map[ast.PredicateSym]int {
 	counts := make(map[ast.PredicateSym]int, len(plan.info.EdbPredicates))
+	for pred := range plan.info.EdbPredicates {
+		if decl := plan.info.Decls[pred]; decl != nil && decl.IsExternal() {
+			continue
+		}
+		counts[pred] = 0
+	}
 	for pred, count := range baseCounts {
-		if _, isIDB := plan.info.IdbPredicates[pred]; isIDB {
-			continue
+		if _, ok := counts[pred]; ok {
+			counts[pred] = count
 		}
-		if isExternalPredicate(plan.info, pred) {
-			continue
-		}
-		counts[pred] = count
 	}
 	if plan.ruleFacts != nil {
 		for _, pred := range plan.ruleFacts.ListPredicates() {
-			if _, isIDB := plan.info.IdbPredicates[pred]; isIDB {
-				continue
-			}
-			if isExternalPredicate(plan.info, pred) {
+			if _, ok := counts[pred]; !ok {
 				continue
 			}
 			n := 0
@@ -81,43 +79,12 @@ func collectKnownEDBCounts(plan *rulePlan, baseCounts map[ast.PredicateSym]int) 
 			counts[pred] += n
 		}
 	}
-	if len(plan.info.InitialFacts) > 0 {
-		initFacts := make(map[ast.PredicateSym]map[string]struct{})
-		for _, fact := range plan.info.InitialFacts {
-			pred := fact.Predicate
-			if _, isIDB := plan.info.IdbPredicates[pred]; isIDB {
-				continue
-			}
-			if isExternalPredicate(plan.info, pred) {
-				continue
-			}
-			if initFacts[pred] == nil {
-				initFacts[pred] = make(map[string]struct{})
-			}
-			initFacts[pred][fact.String()] = struct{}{}
+	for _, fact := range plan.info.InitialFacts {
+		if _, ok := counts[fact.Predicate]; ok {
+			counts[fact.Predicate]++
 		}
-		for pred, atoms := range initFacts {
-			counts[pred] += len(atoms)
-		}
-	}
-	for pred := range plan.info.EdbPredicates {
-		if _, exists := counts[pred]; exists {
-			continue
-		}
-		if isExternalPredicate(plan.info, pred) {
-			continue
-		}
-		counts[pred] = 0
 	}
 	return counts
-}
-
-func isExternalPredicate(info *mangleanalysis.ProgramInfo, pred ast.PredicateSym) bool {
-	if info == nil {
-		return false
-	}
-	decl := info.Decls[pred]
-	return decl != nil && decl.IsExternal()
 }
 
 type premiseKind int
@@ -156,7 +123,7 @@ func isOrdinaryRelationalAtom(atom ast.Atom, info *mangleanalysis.ProgramInfo) b
 	}
 	if info != nil {
 		if decl := info.Decls[atom.Predicate]; decl != nil {
-			if decl.IsExternal() || decl.DeferredPredicate() || decl.IsTemporal() || decl.IsMaybeTemporal() || len(decl.Modes()) > 0 {
+			if decl.IsExternal() || decl.DeferredPredicate() || decl.IsTemporal() || len(decl.Modes()) > 0 {
 				return false
 			}
 		}
@@ -184,24 +151,9 @@ func isRecursiveClause(clause ast.Clause, predToStratum map[ast.PredicateSym]int
 		return true
 	}
 	for _, premise := range clause.Premises {
-		switch p := premise.(type) {
-		case ast.Atom:
-			if s, exists := predToStratum[p.Predicate]; exists && s == headStratum {
+		if atom, isAtom := premise.(ast.Atom); isAtom {
+			if s, exists := predToStratum[atom.Predicate]; exists && s == headStratum {
 				return true
-			}
-		case ast.NegAtom:
-			if s, exists := predToStratum[p.Atom.Predicate]; exists && s == headStratum {
-				return true
-			}
-		case ast.TemporalAtom:
-			if s, exists := predToStratum[p.Atom.Predicate]; exists && s == headStratum {
-				return true
-			}
-		case ast.TemporalLiteral:
-			if atom, isAtom := p.Literal.(ast.Atom); isAtom {
-				if s, exists := predToStratum[atom.Predicate]; exists && s == headStratum {
-					return true
-				}
 			}
 		}
 	}
@@ -216,7 +168,7 @@ func reorderClause(clause ast.Clause, info *mangleanalysis.ProgramInfo, predToSt
 		return clause, false
 	}
 	if decl := info.Decls[clause.Head.Predicate]; decl != nil {
-		if decl.DeferredPredicate() || decl.IsTemporal() || decl.IsMaybeTemporal() || len(decl.Modes()) > 0 {
+		if decl.DeferredPredicate() || decl.IsTemporal() || len(decl.Modes()) > 0 {
 			return clause, false
 		}
 	}
@@ -315,16 +267,21 @@ func advanceBoundThroughBarrier(barrier ast.Term, info *mangleanalysis.ProgramIn
 	case ast.Atom:
 		if p.Predicate.IsBuiltin() {
 			mode, ok := builtin.Predicates[p.Predicate]
-			if !ok {
-				return false
-			}
-			addModeBoundVars(p, mode, bound)
-			return true
+			return ok && isInputOnlyMode(mode)
 		}
 		if info != nil {
-			if decl := info.Decls[p.Predicate]; decl != nil && len(decl.Modes()) > 0 {
-				addModeBoundVars(p, mergeDeclModes(decl.Modes()), bound)
-				return true
+			if decl := info.Decls[p.Predicate]; decl != nil {
+				if decl.DeferredPredicate() || decl.IsTemporal() {
+					return false
+				}
+				if modes := decl.Modes(); len(modes) > 0 {
+					for _, m := range modes {
+						if !isInputOnlyMode(m) {
+							return false
+						}
+					}
+					return true
+				}
 			}
 		}
 		addAtomBoundVars(p, bound)
@@ -341,42 +298,21 @@ func nonWildcardVar(term ast.BaseTerm) (ast.Variable, bool) {
 	return v, ok && v.Symbol != "_"
 }
 
-func addModeBoundVars(atom ast.Atom, mode ast.Mode, bound map[ast.Variable]struct{}) {
-	for i, argMode := range mode {
-		if i >= len(atom.Args) {
-			break
-		}
-		if argMode&(ast.ArgModeOutput|ast.ArgModeInputOutput) == 0 {
-			continue
-		}
-		if v, ok := nonWildcardVar(atom.Args[i]); ok {
-			bound[v] = struct{}{}
+func isInputOnlyMode(mode ast.Mode) bool {
+	for _, argMode := range mode {
+		if argMode != ast.ArgModeInput {
+			return false
 		}
 	}
-}
-
-func mergeDeclModes(modes []ast.Mode) ast.Mode {
-	if len(modes) == 0 {
-		return nil
-	}
-	merged := slices.Clone(modes[0])
-	for _, m := range modes[1:] {
-		for i := range merged {
-			if i < len(m) && merged[i] != m[i] {
-				merged[i] = ast.ArgModeInputOutput
-			}
-		}
-	}
-	return merged
+	return true
 }
 
 type posCandidate struct {
-	atom       ast.Atom
-	origIdx    int
-	hasCount   bool
-	count      int
-	constCount int
-	estStart   int64
+	atom     ast.Atom
+	origIdx  int
+	posIdx   int
+	hasCount bool
+	count    int
 }
 
 type filterItem struct {
@@ -392,23 +328,12 @@ func reorderSegment(segment []ast.Term, initialBound map[ast.Variable]struct{}, 
 		switch p := term.(type) {
 		case ast.Atom:
 			count, hasCount := knownCounts[p.Predicate]
-			constCount := 0
-			for _, arg := range p.Args {
-				if _, ok := arg.(ast.Constant); ok {
-					constCount++
-				}
-			}
-			var estStart int64
-			if hasCount {
-				estStart = estimateScaledCost(count, constCount, hasRepeatedVars(p, nil))
-			}
 			positives = append(positives, posCandidate{
-				atom:       p,
-				origIdx:    idx,
-				hasCount:   hasCount,
-				count:      count,
-				constCount: constCount,
-				estStart:   estStart,
+				atom:     p,
+				origIdx:  idx,
+				posIdx:   len(positives),
+				hasCount: hasCount,
+				count:    count,
 			})
 		case ast.NegAtom:
 			filters = append(filters, filterItem{
@@ -485,102 +410,34 @@ func orderPositives(positives []posCandidate, initialBound map[ast.Variable]stru
 	if len(positives) <= 1 {
 		return positives
 	}
-	startIdx := -1
-	if len(initialBound) == 0 {
-		startIdx = pickStartCandidate(positives)
-	}
-	return runGreedyOrder(positives, initialBound, startIdx)
-}
-
-func pickStartCandidate(positives []posCandidate) int {
-	// Tier 0: provably empty EDB short-circuits immediately.
-	for i, c := range positives {
-		if c.hasCount && c.count == 0 {
-			return i
-		}
-	}
-	// Tier 1: nullary predicate checks at most one fact in O(1).
-	for i, c := range positives {
-		if len(c.atom.Args) == 0 {
-			return i
-		}
-	}
-
-	if positives[0].hasCount {
-		return bestKnownStart(positives)
-	}
-
-	// positives[0] has an unknown (derived) row count. Retain it as the start
-	// unless starting there forces joining through a larger known EDB before
-	// reaching a strictly smaller known EDB (for example, reach -> site -> ambient_use).
-	sim := runGreedyOrder(positives, nil, 0)
-	maxEDBCost := int64(-1)
-	bestOverride := -1
-	for _, c := range sim {
-		if !c.hasCount {
-			continue
-		}
-		if maxEDBCost >= 0 && c.estStart < maxEDBCost {
-			idx := findByOrigIdx(positives, c.origIdx)
-			if bestOverride < 0 || compareStartKnown(positives[idx], positives[bestOverride]) < 0 {
-				bestOverride = idx
+	ordered := runGreedyOrder(positives, initialBound, -1)
+	if len(initialBound) == 0 && !positives[0].hasCount && len(positives[0].atom.Args) > 0 && ordered[0].posIdx == 0 {
+		// positives[0] has an unknown (derived) row count. Retain it as the start
+		// unless starting there joins through a larger known EDB before reaching
+		// a strictly smaller known EDB (for example, reach -> site -> ambient_use).
+		maxEDBCost := int64(-1)
+		var bestOverride stepMetrics
+		hasOverride := false
+		for _, c := range ordered {
+			if !c.hasCount {
+				continue
+			}
+			m := measureStep(c.posIdx, c, nil)
+			if maxEDBCost >= 0 && m.estCost < maxEDBCost {
+				if !hasOverride || compareStepMetrics(m, bestOverride, true) < 0 {
+					bestOverride = m
+					hasOverride = true
+				}
+			}
+			if m.estCost > maxEDBCost {
+				maxEDBCost = m.estCost
 			}
 		}
-		if c.estStart > maxEDBCost {
-			maxEDBCost = c.estStart
+		if hasOverride {
+			return runGreedyOrder(positives, nil, bestOverride.idx)
 		}
 	}
-	if bestOverride >= 0 {
-		return bestOverride
-	}
-	return 0
-}
-
-func bestKnownStart(positives []posCandidate) int {
-	best := -1
-	for i, c := range positives {
-		if !c.hasCount {
-			continue
-		}
-		if best < 0 || compareStartKnown(c, positives[best]) < 0 {
-			best = i
-		}
-	}
-	if best < 0 {
-		return 0
-	}
-	return best
-}
-
-func compareStartKnown(a, b posCandidate) int {
-	if a.estStart != b.estStart {
-		if a.estStart < b.estStart {
-			return -1
-		}
-		return 1
-	}
-	if a.constCount != b.constCount {
-		if a.constCount > b.constCount {
-			return -1
-		}
-		return 1
-	}
-	if a.origIdx < b.origIdx {
-		return -1
-	}
-	if a.origIdx > b.origIdx {
-		return 1
-	}
-	return 0
-}
-
-func findByOrigIdx(positives []posCandidate, origIdx int) int {
-	for i, c := range positives {
-		if c.origIdx == origIdx {
-			return i
-		}
-	}
-	return 0
+	return ordered
 }
 
 func runGreedyOrder(positives []posCandidate, initialBound map[ast.Variable]struct{}, forcedFirst int) []posCandidate {
@@ -620,7 +477,8 @@ type stepMetrics struct {
 
 func pickNextCandidate(positives []posCandidate, used []bool, bound map[ast.Variable]struct{}) int {
 	bestTier := math.MaxInt
-	var tierCandidates []stepMetrics
+	var best stepMetrics
+	preferKnown := false
 
 	for i, c := range positives {
 		if used[i] {
@@ -629,26 +487,9 @@ func pickNextCandidate(positives []posCandidate, used []bool, bound map[ast.Vari
 		m := measureStep(i, c, bound)
 		if m.tier < bestTier {
 			bestTier = m.tier
-			tierCandidates = tierCandidates[:0]
-			tierCandidates = append(tierCandidates, m)
-		} else if m.tier == bestTier {
-			tierCandidates = append(tierCandidates, m)
-		}
-	}
-
-	if len(tierCandidates) == 1 {
-		return tierCandidates[0].idx
-	}
-
-	// tierCandidates is already in ascending origIdx order.
-	// If the earliest candidate in this tier has a known count, unknown IDBs do
-	// not override known EDBs; if the earliest candidate is unknown, known EDBs
-	// do not override unknown IDBs (empty EDBs are already separated into tier 0).
-	preferKnown := tierCandidates[0].hasCount
-
-	best := tierCandidates[0]
-	for _, m := range tierCandidates[1:] {
-		if compareStepMetrics(m, best, preferKnown) < 0 {
+			best = m
+			preferKnown = m.hasCount
+		} else if m.tier == bestTier && compareStepMetrics(m, best, preferKnown) < 0 {
 			best = m
 		}
 	}
@@ -689,7 +530,7 @@ func measureStep(idx int, c posCandidate, bound map[ast.Variable]struct{}) stepM
 
 	// MultiIndexedArrayInMemoryStore.GetFacts probes the hash index on the first
 	// bound position when boundArgs > 0 (or constants map when arity == 0).
-	tier := 4
+	tier := 3
 	switch {
 	case c.hasCount && c.count == 0:
 		tier = 0
@@ -697,15 +538,11 @@ func measureStep(idx int, c posCandidate, bound map[ast.Variable]struct{}) stepM
 		tier = 1
 	case connected:
 		tier = 2
-	case constArgs > 0:
-		tier = 3
-	default:
-		tier = 4
 	}
 
 	var estCost int64
 	if c.hasCount {
-		estCost = estimateScaledCost(c.count, boundArgs, hasRepeatedVars(c.atom, bound))
+		estCost = estimateScaledCost(c.count, boundArgs)
 	}
 
 	return stepMetrics{
@@ -767,18 +604,12 @@ func compareStepMetrics(a, b stepMetrics, preferKnown bool) int {
 }
 
 // estimateScaledCost computes an integer selectivity score (scaled by 1000)
-// from a base relation's row count, number of bound argument positions, and
-// whether the atom constrains repeated unbound variables.
-func estimateScaledCost(count int, boundArgs int, repeatedUnbound bool) int64 {
+// from a base relation's row count and number of bound argument positions.
+func estimateScaledCost(count int, boundArgs int) int64 {
 	if count <= 0 {
 		return 0
 	}
-	const maxCount = 1_000_000_000_000
-	c := int64(count)
-	if c > maxCount {
-		c = maxCount
-	}
-	score := c * 1000
+	score := int64(count) * 1000
 	for range boundArgs {
 		score = (score + 9) / 10
 		if score < 1 {
@@ -786,29 +617,5 @@ func estimateScaledCost(count int, boundArgs int, repeatedUnbound bool) int64 {
 			break
 		}
 	}
-	if repeatedUnbound && score > 1 {
-		score = (score + 1) / 2
-	}
 	return score
-}
-
-func hasRepeatedVars(atom ast.Atom, bound map[ast.Variable]struct{}) bool {
-	var seen map[ast.Variable]struct{}
-	for _, arg := range atom.Args {
-		v, ok := nonWildcardVar(arg)
-		if !ok {
-			continue
-		}
-		if _, alreadyBound := bound[v]; alreadyBound {
-			continue
-		}
-		if seen == nil {
-			seen = make(map[ast.Variable]struct{}, len(atom.Args))
-		}
-		if _, dup := seen[v]; dup {
-			return true
-		}
-		seen[v] = struct{}{}
-	}
-	return false
 }

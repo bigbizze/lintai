@@ -8,30 +8,23 @@ import (
 	"reflect"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 
 	mangleanalysis "codeberg.org/TauCeti/mangle-go/analysis"
 	"codeberg.org/TauCeti/mangle-go/ast"
 	"codeberg.org/TauCeti/mangle-go/factstore"
 	"codeberg.org/TauCeti/mangle-go/parse"
-	"github.com/bigbizze/lintai/backend"
 	"github.com/bigbizze/lintai/diagnostics"
 	"github.com/bigbizze/lintai/facts"
-	"github.com/bigbizze/lintai/internal/testpack"
-	"github.com/bigbizze/lintai/observe"
 	"github.com/bigbizze/lintai/runtime"
 )
 
-// countingReadStore wraps a ReadOnlyFactStore to count GetFacts calls, yielded
-// rows, and the exact query sequence Mangle executes.
+// countingReadStore wraps a ReadOnlyFactStore to count GetFacts calls and the
+// exact query sequence Mangle executes.
 type countingReadStore struct {
 	factstore.ReadOnlyFactStore
-	mu          sync.Mutex
-	lookups     int
-	yieldedRows int
-	queries     []recordedQuery
-	byPredicate map[string]int
+	lookups int
+	queries []recordedQuery
 }
 
 type recordedQuery struct {
@@ -42,10 +35,7 @@ type recordedQuery struct {
 }
 
 func newCountingReadStore(inner factstore.ReadOnlyFactStore) *countingReadStore {
-	return &countingReadStore{
-		ReadOnlyFactStore: inner,
-		byPredicate:       make(map[string]int),
-	}
+	return &countingReadStore{ReadOnlyFactStore: inner}
 }
 
 func (s *countingReadStore) GetFacts(query ast.Atom, cb func(ast.Atom) error) error {
@@ -62,17 +52,13 @@ func (s *countingReadStore) GetFacts(query ast.Atom, cb func(ast.Atom) error) er
 		yielded++
 		return cb(atom)
 	})
-	s.mu.Lock()
 	s.lookups++
-	s.yieldedRows += yielded
-	s.byPredicate[query.Predicate.Symbol]++
 	s.queries = append(s.queries, recordedQuery{
 		predicate:  query.Predicate.Symbol,
 		boundMask:  mask,
 		boundArgs:  bound,
 		yieldCount: yielded,
 	})
-	s.mu.Unlock()
 	return err
 }
 
@@ -688,6 +674,22 @@ func TestJoinOrderBarrierPreservation(t *testing.T) {
 	})
 }
 
+func newCatalogFixtureProducer(items [][2]string) *parallelFixtureProducer {
+	prod := newParallelFixtureProducer()
+	prod.rows = make([][]facts.Value, len(items))
+	prod.anchors = make(map[string]facts.AnchorSupport, len(items))
+	for i, item := range items {
+		prod.rows[i] = []facts.Value{facts.String(item[0]), facts.String(item[1])}
+		prod.anchors[item[0]] = facts.AnchorSupport{
+			Location: diagnostics.SourceLocation{
+				File: "catalog/items.sql", StartLine: i + 1, StartColumn: 1, EndLine: i + 1, EndColumn: 5,
+			},
+			Description: "catalog item " + item[0],
+		}
+	}
+	return prod
+}
+
 // TestJoinOrderDifferentialParity checks full output parity (diagnostics,
 // explanations, suppressions, coverage, fact revision) between the reordered
 // evaluator and the internal reference path with 1 and multiple workers on both
@@ -698,52 +700,18 @@ func TestJoinOrderDifferentialParity(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	makeWorkspace := func(t *testing.T, planted bool) (string, *timingFixtureProducer) {
+	makeWorkspace := func(t *testing.T, planted bool) (string, *parallelFixtureProducer) {
 		t.Helper()
 		workspace := t.TempDir()
-		// Rule 1: cycle rule (reordered).
-		writeTestFile(t, workspace, "lintai-rules/cycles.ts", `import { dl, rule } from "@lintai/sdk";
-export default rule("parity.cycles").version(1)
-	.program(dl`+"`"+`
-		Decl reach(A, B).
-		reach(A, B) :- graph.edge(A, B).
-		reach(A, C) :- graph.edge(A, B), reach(B, C).
-		Decl cycle(A, B).
-		cycle(A, B) :- graph.node(A, _), graph.node(B, _), A != B, reach(A, B), reach(B, A).
-	`+"`"+`)
-	.report("cycle")
-	.message((row) => `+"`${row.A} <-> ${row.B}`"+`);
-`)
-		// Rule 2: ambient-like rule with negation, inequality, and glob barrier (reordered).
-		writeTestFile(t, workspace, "lintai-rules/selective.ts", `import { dl, rule } from "@lintai/sdk";
-export default rule("parity.selective").version(1)
-	.facts(() => ({ wanted: [["g1"]], banned: [["n3"]] }))
-	.program(dl`+"`"+`
-		Decl wanted(Group) descr [extensional()].
-		Decl banned(Node) descr [extensional()].
-		Decl hit(Node, Group).
-		hit(Node, Group) :- graph.node(Node, Group), graph.edge(Node, Next), wanted(Group), Next != Node, !banned(Next), lintai.glob(Node, "n*").
-	`+"`"+`)
-	.report("hit")
-	.message((row) => `+"`${row.Node}:${row.Group}`"+`);
-`)
-		// Rule 3: suppression-capable rule.
-		writeTestFile(t, workspace, "lintai-rules/suppressed.ts", `import { dl, rule } from "@lintai/sdk";
-export default rule("parity.suppressed").version(1)
-	.facts(() => ({ target: [["g2"]] }))
-	.program(dl`+"`"+`
-		Decl target(Group) descr [extensional()].
-		Decl flagged(Node, Group).
-		flagged(Node, Group) :- graph.node(Node, Group), target(Group).
-	`+"`"+`)
-	.report("flagged")
-	.suppression("flagged", { by: ["Group"] })
-	.message((row) => `+"`flagged ${row.Node}`"+`);
-`)
-
-		prod := newTimingFixtureProducer()
+		edgesJS := `[["catalog:n1", "catalog:n2"], ["catalog:n2", "catalog:n3"]]`
+		items := [][2]string{
+			{"n1", "g3"},
+			{"n2", "g3"},
+			{"n3", "g3"},
+		}
 		if planted {
-			prod.nodes = [][2]string{
+			edgesJS = `[["catalog:n1", "catalog:n2"], ["catalog:n2", "catalog:n1"], ["catalog:n4", "catalog:n4"], ["catalog:n1", "catalog:n3"], ["catalog:n5", "catalog:n6"]]`
+			items = [][2]string{
 				{"n1", "g1"},
 				{"n2", "g1"},
 				{"n3", "g2"},
@@ -751,26 +719,48 @@ export default rule("parity.suppressed").version(1)
 				{"n5", "g2"},
 				{"n6", "g3"},
 			}
-			prod.edges = [][2]string{
-				{"n1", "n2"},
-				{"n2", "n1"}, // 2-cycle
-				{"n4", "n4"}, // self-loop (must be excluded by A != B)
-				{"n1", "n3"}, // filtered by !banned(n3)
-				{"n5", "n6"},
-			}
-		} else {
-			prod.nodes = [][2]string{
-				{"n1", "g3"},
-				{"n2", "g3"},
-				{"n3", "g3"},
-			}
-			prod.edges = [][2]string{
-				{"n1", "n2"},
-				{"n2", "n3"},
-			}
 		}
-		root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
-		return root, prod
+		writeTestFile(t, workspace, "lintai-rules/cycles.ts", fmt.Sprintf(`import { dl, rule } from "@lintai/sdk";
+export default rule("parity.cycles").version(1)
+	.facts(() => ({ edge: %s }))
+	.program(dl`+"`"+`
+		Decl edge(From, To) descr [extensional()].
+		Decl reach(A, B).
+		reach(A, B) :- edge(A, B).
+		reach(A, C) :- edge(A, B), reach(B, C).
+		Decl cycle(A, B).
+		cycle(A, B) :- catalog.item(A, _), catalog.item(B, _), A != B, reach(A, B), reach(B, A).
+	`+"`"+`)
+	.report("cycle")
+	.message((row) => `+"`${row.A} <-> ${row.B}`"+`);
+`, edgesJS))
+		writeTestFile(t, workspace, "lintai-rules/selective.ts", fmt.Sprintf(`import { dl, rule } from "@lintai/sdk";
+export default rule("parity.selective").version(1)
+	.facts(() => ({ edge: %s, wanted: [["g1"]], banned: [["catalog:n3"]] }))
+	.program(dl`+"`"+`
+		Decl edge(From, To) descr [extensional()].
+		Decl wanted(Group) descr [extensional()].
+		Decl banned(Node) descr [extensional()].
+		Decl hit(Node, Group).
+		hit(Node, Group) :- catalog.item(Node, Group), edge(Node, Next), wanted(Group), Next != Node, !banned(Next), lintai.glob(Node, "catalog:n*").
+	`+"`"+`)
+	.report("hit")
+	.message((row) => `+"`${row.Node}:${row.Group}`"+`);
+`, edgesJS))
+		writeTestFile(t, workspace, "lintai-rules/suppressed.ts", `import { dl, rule } from "@lintai/sdk";
+export default rule("parity.suppressed").version(1)
+	.facts(() => ({ target: [["g2"]] }))
+	.program(dl`+"`"+`
+		Decl target(Group) descr [extensional()].
+		Decl flagged(Node, Group).
+		flagged(Node, Group) :- catalog.item(Node, Group), target(Group).
+	`+"`"+`)
+	.report("flagged")
+	.suppression("flagged", { by: ["Group"] })
+	.message((row) => `+"`flagged ${row.Node}`"+`);
+`)
+
+		return parallelFixtureOptions(t, repoRoot, workspace).WorkspaceRoot, newCatalogFixtureProducer(items)
 	}
 
 	for _, tc := range []struct {
@@ -873,139 +863,6 @@ export default rule("parity.suppressed").version(1)
 	}
 }
 
-// limitSkewProducer supplies 3 base relations designed to exercise both fact
-// limit outcomes: (1) original exceeds while reordered passes, and (2)
-// reordered exceeds due to key skew and falls back once to original.
-type limitSkewProducer struct {
-	description facts.ProducerDescription
-	small       [][2]string // (K, X)
-	medium      [][2]string // (K, Y)
-	filter      [][2]string // (X, Z)
-}
-
-func newLimitSkewProducer() *limitSkewProducer {
-	description := facts.ProducerDescription{
-		Namespace: "skew", ImplementationID: "fixture.skew",
-		ImplementationStamp: "skew-v1", ContractVersion: "skew-contract/1",
-		EffectiveConfiguration: map[string]any{},
-		Schema: facts.Schema{
-			Declarations: strings.Join([]string{
-				`Decl small(K, X) descr [extensional(), arg(K, "k"), arg(X, "x")].`,
-				`Decl medium(K, Y) descr [extensional(), arg(K, "k"), arg(Y, "y")].`,
-				`Decl filter(X, Z) descr [extensional(), arg(X, "x"), arg(Z, "z")].`,
-			}, "\n"),
-		},
-		BaseRelations: []facts.RelationDescription{
-			{
-				Predicate: facts.Predicate{Name: "skew.small", Arity: 2},
-				Arguments: []facts.ArgumentDescription{
-					{Name: "K", Representations: []facts.ValueKind{facts.StringKind}, Role: facts.EntityRole, ReportSupport: facts.ReportRequired},
-					{Name: "X", Representations: []facts.ValueKind{facts.StringKind}, Role: facts.EntityRole, ReportSupport: facts.ReportRequired},
-				},
-			},
-			{
-				Predicate: facts.Predicate{Name: "skew.medium", Arity: 2},
-				Arguments: []facts.ArgumentDescription{
-					{Name: "K", Representations: []facts.ValueKind{facts.StringKind}, Role: facts.EntityRole, ReportSupport: facts.ReportRequired},
-					{Name: "Y", Representations: []facts.ValueKind{facts.StringKind}, Role: facts.ValueRole, ReportSupport: facts.ReportNone},
-				},
-			},
-			{
-				Predicate: facts.Predicate{Name: "skew.filter", Arity: 2},
-				Arguments: []facts.ArgumentDescription{
-					{Name: "X", Representations: []facts.ValueKind{facts.StringKind}, Role: facts.EntityRole, ReportSupport: facts.ReportRequired},
-					{Name: "Z", Representations: []facts.ValueKind{facts.StringKind}, Role: facts.ValueRole, ReportSupport: facts.ReportNone},
-				},
-			},
-		},
-	}
-	small := make([][2]string, 0, 10)
-	for i := range 10 {
-		small = append(small, [2]string{"hot", fmt.Sprintf("x%d", i)})
-	}
-	medium := make([][2]string, 0, 12)
-	for i := range 5 {
-		medium = append(medium, [2]string{"hot", fmt.Sprintf("y%d", i)})
-	}
-	for i := range 7 {
-		medium = append(medium, [2]string{fmt.Sprintf("cold%d", i), "y0"})
-	}
-	filter := make([][2]string, 0, 15)
-	filter = append(filter, [2]string{"x0", "z0"})
-	for i := 1; i < 15; i++ {
-		filter = append(filter, [2]string{fmt.Sprintf("unrelated%d", i), fmt.Sprintf("z%d", i)})
-	}
-	return &limitSkewProducer{
-		description: description,
-		small:       small,
-		medium:      medium,
-		filter:      filter,
-	}
-}
-
-func (p *limitSkewProducer) Describe() (facts.ProducerDescription, error) { return p.description, nil }
-func (p *limitSkewProducer) Prepare(_ context.Context, req backend.CollectionRequest, _ observe.Mode) (backend.Generation, error) {
-	return limitSkewGeneration{producer: p}, nil
-}
-func (p *limitSkewProducer) Close() error { return nil }
-
-type limitSkewGeneration struct {
-	producer *limitSkewProducer
-}
-
-func (g limitSkewGeneration) Metadata() backend.GenerationMetadata {
-	return backend.GenerationMetadata{
-		InputRevision: "skew-rev-1",
-		AnalyzedFiles: []string{"skew/data.txt"},
-	}
-}
-
-func (g limitSkewGeneration) Emit(_ context.Context, builder *facts.Builder) error {
-	smallRel, err := builder.Relation("small", 2)
-	if err != nil {
-		return err
-	}
-	mediumRel, err := builder.Relation("medium", 2)
-	if err != nil {
-		return err
-	}
-	filterRel, err := builder.Relation("filter", 2)
-	if err != nil {
-		return err
-	}
-	anchored := map[string]bool{}
-	addAnchor := func(id string, line int) {
-		if anchored[id] {
-			return
-		}
-		anchored[id] = true
-		builder.Anchor(id, facts.AnchorSupport{
-			Location: diagnostics.SourceLocation{
-				File: "skew/data.txt", StartLine: line, StartColumn: 1, EndLine: line, EndColumn: 4,
-			},
-			Description: id,
-		})
-	}
-	line := 1
-	for _, r := range g.producer.small {
-		addAnchor(r[0], line)
-		addAnchor(r[1], line)
-		line++
-		builder.Add(smallRel, facts.String(r[0]), facts.String(r[1]))
-	}
-	for _, r := range g.producer.medium {
-		addAnchor(r[0], line)
-		line++
-		builder.Add(mediumRel, facts.String(r[0]), facts.String(r[1]))
-	}
-	for _, r := range g.producer.filter {
-		addAnchor(r[0], line)
-		line++
-		builder.Add(filterRel, facts.String(r[0]), facts.String(r[1]))
-	}
-	return nil
-}
-
 // TestJoinOrderFactLimitPassesAndFallsBackOnce verifies:
 //  1. A cycle rule whose original order exceeds factLimit completes under the
 //     reordered plan with strategy="reordered" and no fallback.
@@ -1023,17 +880,23 @@ func TestJoinOrderFactLimitPassesAndFallsBackOnce(t *testing.T) {
 
 	t.Run("original_exceeds_reordered_passes", func(t *testing.T) {
 		workspace := t.TempDir()
-		writeTimingRule(t, workspace, "lintai-rules/cycle.ts", "limit.cycle", `
-			Decl cycle(A, B).
-			cycle(A, B) :- graph.node(A, _), graph.node(B, _), A != B, graph.edge(A, B), graph.edge(B, A).
-		`, "cycle")
-		prod := newTimingFixtureProducer()
-		prod.nodes = make([][2]string, 20)
+		writeTestFile(t, workspace, "lintai-rules/cycle.ts", `import { dl, rule } from "@lintai/sdk";
+export default rule("limit.cycle").version(1)
+	.facts(() => ({ edge: [["catalog:n0", "catalog:n1"], ["catalog:n1", "catalog:n0"]] }))
+	.program(dl`+"`"+`
+		Decl edge(From, To) descr [extensional()].
+		Decl cycle(A, B).
+		cycle(A, B) :- catalog.item(A, _), catalog.item(B, _), A != B, edge(A, B), edge(B, A).
+	`+"`"+`)
+	.report("cycle")
+	.message(() => "hit");
+`)
+		items := make([][2]string, 20)
 		for i := range 20 {
-			prod.nodes[i] = [2]string{fmt.Sprintf("n%d", i), "g1"}
+			items[i] = [2]string{fmt.Sprintf("n%d", i), "g1"}
 		}
-		prod.edges = [][2]string{{"n0", "n1"}, {"n1", "n0"}}
-		root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
+		prod := newCatalogFixtureProducer(items)
+		root := parallelFixtureOptions(t, repoRoot, workspace).WorkspaceRoot
 
 		// Original order forms 20*20=400 pairs (> 50); reordered starts at edge (2 rows).
 		refSession := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: 50}, prod)
@@ -1069,16 +932,25 @@ func TestJoinOrderFactLimitPassesAndFallsBackOnce(t *testing.T) {
 		}
 	})
 
-	t.Run("reordered_exceeds_falls_back_once_and_passes", func(t *testing.T) {
-		workspace := t.TempDir()
-		// Message callback counts invocations via a counter inside JS to verify
-		// callbacks are never repeated after fallback.
-		writeTestFile(t, workspace, "lintai-rules/skew.ts", `import { dl, rule } from "@lintai/sdk";
+	skewWorkspace := t.TempDir()
+	// Message callback counts invocations via a counter inside JS to verify
+	// callbacks are never repeated after fallback.
+	writeTestFile(t, skewWorkspace, "lintai-rules/skew.ts", `import { dl, rule } from "@lintai/sdk";
 let calls = 0;
 export default rule("limit.skew").version(1)
+	.facts(() => {
+		const medium = [];
+		for (let i = 0; i < 5; i++) medium.push(["hot", `+"`y${i}`"+`]);
+		for (let i = 0; i < 7; i++) medium.push([`+"`cold${i}`"+`, "y0"]);
+		const filt = [["catalog:x0", "z0"]];
+		for (let i = 1; i < 15; i++) filt.push([`+"`unrelated${i}`"+`, `+"`z${i}`"+`]);
+		return { medium, filt };
+	})
 	.program(dl`+"`"+`
-		Decl hit(K, X, Y, Z).
-		hit(K, X, Y, Z) :- skew.filter(X, Z), skew.small(K, X), skew.medium(K, Y).
+		Decl filt(X, Z) descr [extensional()].
+		Decl medium(K, Y) descr [extensional()].
+		Decl hit(X, K, Y, Z).
+		hit(X, K, Y, Z) :- filt(X, Z), catalog.item(X, K), medium(K, Y).
 	`+"`"+`)
 	.report("hit")
 	.message((row) => {
@@ -1086,12 +958,16 @@ export default rule("limit.skew").version(1)
 		return `+"`${row.K}:${row.X}:${row.Y}:${calls}`"+`;
 	});
 `)
-		prod := newLimitSkewProducer()
-		root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
+	skewItems := make([][2]string, 10)
+	for i := range 10 {
+		skewItems[i] = [2]string{fmt.Sprintf("x%d", i), "hot"}
+	}
+	skewRoot := parallelFixtureOptions(t, repoRoot, skewWorkspace).WorkspaceRoot
 
-		// FactLimit=25: reordered small(10)*medium(5)=50 > 25 triggers fallback;
-		// original filter(15)->small(1)->medium(5) stays <= 15 and passes with 5 rows.
-		session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: 25}, prod)
+	t.Run("reordered_exceeds_falls_back_once_and_passes", func(t *testing.T) {
+		// FactLimit=25: reordered catalog.item(10)*medium(5)=50 > 25 triggers fallback;
+		// original filt(15)->catalog.item(1)->medium(5) stays <= 15 and passes with 5 rows.
+		session := openTestSession(t, Config{WorkspaceRoot: skewRoot, RuleWorkers: 1, FactLimit: 25}, newCatalogFixtureProducer(skewItems))
 		var report *TimingReport
 		res, err := session.Check(WithTimingSink(context.Background(), func(r TimingReport) {
 			report = &r
@@ -1134,21 +1010,8 @@ export default rule("limit.skew").version(1)
 	})
 
 	t.Run("reordered_and_original_both_exceed_reports_original_error", func(t *testing.T) {
-		workspace := t.TempDir()
-		writeTestFile(t, workspace, "lintai-rules/skew_fail.ts", `import { dl, rule } from "@lintai/sdk";
-export default rule("limit.skew-fail").version(1)
-	.program(dl`+"`"+`
-		Decl hit(K, X, Y, Z).
-		hit(K, X, Y, Z) :- skew.filter(X, Z), skew.small(K, X), skew.medium(K, Y).
-	`+"`"+`)
-	.report("hit")
-	.message(() => "hit");
-`)
-		prod := newLimitSkewProducer()
-		root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
-
 		// FactLimit=5: both reordered (50) and original (15) exceed limit.
-		session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: 5}, prod)
+		session := openTestSession(t, Config{WorkspaceRoot: skewRoot, RuleWorkers: 1, FactLimit: 5}, newCatalogFixtureProducer(skewItems))
 		var report *TimingReport
 		res, err := session.Check(WithTimingSink(context.Background(), func(r TimingReport) {
 			report = &r
