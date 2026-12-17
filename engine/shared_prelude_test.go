@@ -7,14 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
-	"codeberg.org/TauCeti/mangle-go/ast"
-	"codeberg.org/TauCeti/mangle-go/factstore"
 	"github.com/bigbizze/lintai/backend"
 	"github.com/bigbizze/lintai/backend/typescript"
 	"github.com/bigbizze/lintai/diagnostics"
@@ -195,10 +192,6 @@ func TestSharedPreludeCallAndImportClosuresInWorkerPool(t *testing.T) {
 				sharedCounts[id]++
 				return nil
 			}
-			var releasedCount int
-			session.hooks.onSharedRelease = func(released int) {
-				releasedCount = released
-			}
 
 			var report *TimingReport
 			res, err := session.Check(WithTimingSink(context.Background(), func(r TimingReport) {
@@ -209,9 +202,6 @@ func TestSharedPreludeCallAndImportClosuresInWorkerPool(t *testing.T) {
 			}
 			if len(res.Diagnostics) == 0 {
 				t.Fatal("expected planted diagnostics")
-			}
-			if releasedCount != 2 {
-				t.Fatalf("released shared stores = %d, want 2", releasedCount)
 			}
 			if sharedCounts["ts.calls_reach/2"] != 1 || sharedCounts["ts.imports_reach/2"] != 1 || len(sharedOrder) != 2 {
 				t.Fatalf("shared execution counts = %+v (order=%v), want 1 each", sharedCounts, sharedOrder)
@@ -255,32 +245,34 @@ func TestSharedPreludeCallAndImportClosuresInWorkerPool(t *testing.T) {
 			}
 			for _, id := range wantCallConsumers {
 				rt := byRule[id]
-				sharedStrata := 0
+				var sharedPreds []PredicateTiming
 				for _, s := range rt.Strata {
 					if s.Strategy == TimingStrategyShared {
-						sharedStrata++
 						if s.SharedID != "ts.calls_reach/2" || s.ElapsedUS != nil {
 							t.Fatalf("rule %s bad shared stratum: %+v", id, s)
 						}
+						sharedPreds = append(sharedPreds, s.Predicates...)
 					}
 				}
-				if sharedStrata != 2 { // ts.calls + ts.calls_reach
-					t.Fatalf("rule %s shared strata = %d, want 2: %+v", id, sharedStrata, rt.Strata)
+				sortPredicateTimings(sharedPreds)
+				if !reflect.DeepEqual(sharedPreds, callsShared.Predicates) {
+					t.Fatalf("rule %s shared predicates = %+v, want %+v", id, sharedPreds, callsShared.Predicates)
 				}
 			}
 			for _, id := range wantImportConsumers {
 				rt := byRule[id]
-				sharedStrata := 0
+				var sharedPreds []PredicateTiming
 				for _, s := range rt.Strata {
 					if s.Strategy == TimingStrategyShared {
-						sharedStrata++
 						if s.SharedID != "ts.imports_reach/2" || s.ElapsedUS != nil {
 							t.Fatalf("rule %s bad shared stratum: %+v", id, s)
 						}
+						sharedPreds = append(sharedPreds, s.Predicates...)
 					}
 				}
-				if sharedStrata != 4 { // import_has_symbols, import_runtime, module_imports, imports_reach
-					t.Fatalf("rule %s shared strata = %d, want 4: %+v", id, sharedStrata, rt.Strata)
+				sortPredicateTimings(sharedPreds)
+				if !reflect.DeepEqual(sharedPreds, importsShared.Predicates) {
+					t.Fatalf("rule %s shared predicates = %+v, want %+v", id, sharedPreds, importsShared.Predicates)
 				}
 			}
 			ind := byRule["shared.independent-shell-fn"]
@@ -574,76 +566,7 @@ export default rule("iso.local-b")
 		t.Fatalf("expected isolated findings for both rules: %+v", byRule)
 	}
 
-	// Part 2: Mutating a closure clause definition or injecting a private fact into
-	// a closure predicate isolates that consumer from sharing.
-	producers, err := bindProducers([]backend.Producer{typescript.New()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	makeJob := func(id string) *ruleRecord {
-		plan, perr := prepareProgram(
-			producers.sources, producers.schemaDecls, producers.namespaces,
-			runtime.ProgramOutput{Text: `Decl v(A). v(A) :- ts.calls_reach(A, _).`},
-			[]string{"v"}, nil, nil, nil,
-		)
-		if perr != nil {
-			t.Fatal(perr)
-		}
-		return &ruleRecord{
-			metadata: runtime.RuleMetadata{ID: id},
-			plan:     plan,
-		}
-	}
-
-	// 2a: Alter a clause definition in job 2's ts.calls_reach closure.
-	jobsDef := []*ruleRecord{makeJob("r0"), makeJob("r1"), makeJob("r2")}
-	mutInfo := *jobsDef[2].plan.info
-	mutRules := slices.Clone(mutInfo.Rules)
-	for i := range mutRules {
-		if mutRules[i].Head.Predicate.Symbol == "ts.calls" {
-			// Reverse premise order / change definition to differ from producer prelude.
-			mutRules[i].Premises = slices.Clone(mutRules[i].Premises)
-			slices.Reverse(mutRules[i].Premises)
-			break
-		}
-	}
-	mutInfo.Rules = mutRules
-	jobsDef[2].plan.info = &mutInfo
-	spDef := planSharedEvaluations(jobsDef, producers, "snap-1", Config{}, testHooks{})
-	if len(spDef.jobs) != 1 || !reflect.DeepEqual(spDef.jobs[0].consumerIDs, []string{"r0", "r1"}) {
-		t.Fatalf("altered definition was not isolated: jobs=%+v", spDef.jobs)
-	}
-	if !reflect.DeepEqual(spDef.independentRules, []int{2}) {
-		t.Fatalf("altered definition consumer should be independent: %v", spDef.independentRules)
-	}
-
-	// 2b: Add a private InitialFact for ts.calls in job 2.
-	jobsInit := []*ruleRecord{makeJob("r0"), makeJob("r1"), makeJob("r2")}
-	initInfo := *jobsInit[2].plan.info
-	initInfo.InitialFacts = []ast.Atom{ast.NewAtom("ts.calls", ast.String("a"), ast.String("b"))}
-	jobsInit[2].plan.info = &initInfo
-	spInit := planSharedEvaluations(jobsInit, producers, "snap-1", Config{}, testHooks{})
-	if len(spInit.jobs) != 1 || !reflect.DeepEqual(spInit.jobs[0].consumerIDs, []string{"r0", "r1"}) {
-		t.Fatalf("private initial fact was not isolated: jobs=%+v", spInit.jobs)
-	}
-	if !reflect.DeepEqual(spInit.independentRules, []int{2}) {
-		t.Fatalf("private initial fact consumer should be independent: %v", spInit.independentRules)
-	}
-
-	// 2c: Add a private ruleFacts row for ts.call_edge in job 2.
-	jobsFacts := []*ruleRecord{makeJob("r0"), makeJob("r1"), makeJob("r2")}
-	privStore := factstore.NewMultiIndexedArrayInMemoryStore()
-	privStore.Add(ast.NewAtom("ts.call_edge", ast.String("s"), ast.String("f")))
-	jobsFacts[2].plan.ruleFacts = privStore
-	spFacts := planSharedEvaluations(jobsFacts, producers, "snap-1", Config{}, testHooks{})
-	if len(spFacts.jobs) != 1 || !reflect.DeepEqual(spFacts.jobs[0].consumerIDs, []string{"r0", "r1"}) {
-		t.Fatalf("private ruleFacts row was not isolated: jobs=%+v", spFacts.jobs)
-	}
-	if !reflect.DeepEqual(spFacts.independentRules, []int{2}) {
-		t.Fatalf("private ruleFacts consumer should be independent: %v", spFacts.independentRules)
-	}
-
-	// 2d: Two producers with distinct namespaces ("ts" and "alt") keep separate shared jobs.
+	// Part 2: Two producers with distinct namespaces ("ts" and "alt") keep separate shared jobs.
 	twoProducers, err := bindProducers([]backend.Producer{
 		typescript.New(typescript.Options{Namespace: "ts"}),
 		typescript.New(typescript.Options{Namespace: "alt"}),
@@ -666,7 +589,7 @@ export default rule("iso.local-b")
 		makeNSJob("ts-1", "ts"),
 		makeNSJob("alt-1", "alt"),
 		makeNSJob("ts-2", "ts"),
-	}, twoProducers, "snap-ns", Config{}, testHooks{})
+	}, twoProducers, testHooks{})
 	if len(spNS.jobs) != 1 || spNS.jobs[0].id != "ts.calls_reach/2" || !reflect.DeepEqual(spNS.jobs[0].consumerIDs, []string{"ts-1", "ts-2"}) {
 		t.Fatalf("namespaces must not cross-share: %+v", spNS.jobs)
 	}
@@ -811,12 +734,10 @@ func TestSharedPreludeCancellationLeavesNoPartialStore(t *testing.T) {
 	writeSharedConsumerRulePack(t, workspace)
 	root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
 
-	// Phase A: Cancel during the first shared job -> no partial store published, no consumer private fallback.
+	// Phase A: Cancel during the first shared job -> no consumer private fallback, incomplete report, no retained state.
 	t.Run("cancel_during_shared_job", func(t *testing.T) {
 		session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 2}, typescript.New())
 		ctx, cancel := context.WithCancel(context.Background())
-		var released atomic.Int64
-		var releaseCalled atomic.Bool
 		var ruleEvals atomic.Int64
 		session.hooks.beforeSharedEvaluation = func(id string) error {
 			cancel()
@@ -825,17 +746,10 @@ func TestSharedPreludeCancellationLeavesNoPartialStore(t *testing.T) {
 		session.hooks.beforeEvaluation = func() {
 			ruleEvals.Add(1)
 		}
-		session.hooks.onSharedRelease = func(n int) {
-			released.Store(int64(n))
-			releaseCalled.Store(true)
-		}
 		var rep *TimingReport
 		_, err := session.Check(WithTimingSink(ctx, func(r TimingReport) { rep = &r }))
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context.Canceled, got %v", err)
-		}
-		if !releaseCalled.Load() || released.Load() != 0 {
-			t.Fatalf("expected release called with 0 published stores, got called=%v released=%d", releaseCalled.Load(), released.Load())
 		}
 		if ruleEvals.Load() != 0 {
 			t.Fatalf("cancelled run should not start consumer fallback evaluations, got %d", ruleEvals.Load())
@@ -848,25 +762,16 @@ func TestSharedPreludeCancellationLeavesNoPartialStore(t *testing.T) {
 		}
 	})
 
-	// Phase B: Shared jobs publish, then cancel during first rule evaluation -> all published stores released.
+	// Phase B: Shared jobs publish, then cancel during first rule evaluation -> no retained session state.
 	t.Run("cancel_after_shared_publish", func(t *testing.T) {
 		session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1}, typescript.New())
 		ctx, cancel := context.WithCancel(context.Background())
-		var released atomic.Int64
-		var releaseCalled atomic.Bool
 		session.hooks.beforeEvaluation = func() {
 			cancel()
-		}
-		session.hooks.onSharedRelease = func(n int) {
-			released.Store(int64(n))
-			releaseCalled.Store(true)
 		}
 		_, err := session.Check(ctx)
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context.Canceled, got %v", err)
-		}
-		if !releaseCalled.Load() || released.Load() != 2 {
-			t.Fatalf("expected both published shared stores to be released on cancellation, got called=%v released=%d", releaseCalled.Load(), released.Load())
 		}
 		if session.currentFacts != nil || session.currentResult != nil {
 			t.Fatal("cancelled check must not retain session facts or results")

@@ -128,8 +128,8 @@ func (r *timingRecorder) initJobs(jobs []*ruleRecord) {
 func (r *timingRecorder) initShared(jobs []*sharedJob) {
 	r.report.Shared = make([]SharedTiming, len(jobs))
 	for i, job := range jobs {
-		preds := make([]PredicateTiming, 0, len(job.idbPredicates))
-		for sym := range job.idbPredicates {
+		preds := make([]PredicateTiming, 0, len(job.info.IdbPredicates))
+		for sym := range job.info.IdbPredicates {
 			if sym.IsInternalPredicate() {
 				continue
 			}

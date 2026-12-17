@@ -127,7 +127,6 @@ type testHooks struct {
 	beforeCollect          func()
 	beforeEvaluation       func()
 	beforeSharedEvaluation func(id string) error
-	onSharedRelease        func(released int)
 	afterDispatch          func()
 	beforeWrite            func()
 	disableJoinReorder     bool
@@ -677,7 +676,7 @@ func dispatchRuleJobs(ctx context.Context, jobs []*ruleRecord, producers produce
 		return nil, ctx.Err()
 	}
 
-	shared := planSharedEvaluations(jobs, producers, assembled.snapshotID, options, hooks)
+	shared := planSharedEvaluations(jobs, producers, hooks)
 	var jobTimings []RuleTiming
 	var sharedTimings []SharedTiming
 	if recorder != nil {
@@ -688,9 +687,8 @@ func dispatchRuleJobs(ctx context.Context, jobs []*ruleRecord, producers produce
 		}
 	}
 
-	// Enqueue in strict order to prevent worker-pool deadlock (including with
-	// RuleWorkers == 1): shared jobs in topological order, then independent
-	// rule jobs, then consumer rule jobs.
+	// Enqueue shared jobs before consumer rules to prevent worker-pool
+	// deadlock, including with RuleWorkers == 1.
 	workQueue := make([]poolWorkItem, 0, len(shared.jobs)+len(jobs))
 	for i := range shared.jobs {
 		workQueue = append(workQueue, poolWorkItem{sharedIndex: i, ruleIndex: -1})
@@ -716,10 +714,6 @@ func dispatchRuleJobs(ctx context.Context, jobs []*ruleRecord, producers produce
 	outcomes := make([]ruleOutcome, len(jobs))
 	workChan := make(chan poolWorkItem)
 	var group sync.WaitGroup
-	defer func() {
-		group.Wait()
-		shared.release(hooks)
-	}()
 
 	for worker := 0; worker < workers; worker++ {
 		group.Add(1)
@@ -801,7 +795,7 @@ func awaitSharedInputs(ctx context.Context, deps []*sharedJob) ([]consumerShared
 		inputs = append(inputs, consumerSharedInput{
 			id:         sj.id,
 			store:      sj.result.store,
-			predicates: sj.idbPredicates,
+			predicates: sj.info.IdbPredicates,
 			counts:     sj.result.counts,
 		})
 	}
