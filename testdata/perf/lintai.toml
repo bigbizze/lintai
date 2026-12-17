@@ -1,0 +1,12 @@
+[rules]
+entries = [
+	"rules/calls-core-no-infra.ts",
+	"rules/calls-pure-no-shell.ts",
+	"rules/calls-domain-no-sink.ts",
+	"rules/shell-ambient.ts",
+	"rules/no-cycles.ts",
+	"rules/domain-no-any-type.ts",
+]
+
+[producers.ts]
+files = "tsconfig"
