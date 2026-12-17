@@ -270,7 +270,7 @@ export function typeReaches(options: TypeReachesOptions): Fragment {
 		return fragment([
 			`Decl ${out}(${declArgs}).`,
 			`${out}(${headArgs}) :- ${seed}(${headArgs}).`,
-			`${out}(${headArgs}) :- ts.type_child(T, C), ${out}(${childArgs}).`,
+			`${out}(${headArgs}) :- ${out}(${childArgs}), ts.type_child(T, C).`,
 		]);
 	}
 	return fragment([
@@ -284,6 +284,6 @@ export function typeReaches(options: TypeReachesOptions): Fragment {
 		`${out}__child(T, C) :- ts.type_sig_returns(T, C).`,
 		`Decl ${out}(${declArgs}).`,
 		`${out}(${headArgs}) :- ${seed}(${headArgs}).`,
-		`${out}(${headArgs}) :- ${out}__child(T, C), ${out}(${childArgs}).`,
+		`${out}(${headArgs}) :- ${out}(${childArgs}), ${out}__child(T, C).`,
 	]);
 }

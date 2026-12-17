@@ -1878,7 +1878,7 @@ export default rule<z.infer<typeof config>>("semantic.no-brand-casts")
 		brand(T) :- ts.type_named(T, "semantic-values", "Nominal"), ts.type_origin_kind(T, /package).
 		Decl contains_brand(Type, Brand).
 		contains_brand(T, T) :- brand(T).
-		contains_brand(T, B) :- ts.type_child(T, C), contains_brand(C, B).
+		contains_brand(T, B) :- contains_brand(C, B), ts.type_child(T, C).
 
 		Decl scoped(Site, File).
 		scoped(Site, File) :- ts.type_assertion_cast(Site), ts.site(Site, File), !allowed(File).

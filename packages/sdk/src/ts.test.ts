@@ -123,7 +123,7 @@ test("typeReaches defaults to public properties and unary propagation", () => {
 			"reaches_any__child(T, C) :- ts.type_sig_returns(T, C).",
 			"Decl reaches_any(Type).",
 			"reaches_any(T) :- is_any(T).",
-			"reaches_any(T) :- reaches_any__child(T, C), reaches_any(C).",
+			"reaches_any(T) :- reaches_any(C), reaches_any__child(T, C).",
 		),
 	);
 });
@@ -139,7 +139,7 @@ test("typeReaches supports properties: all and carried columns", () => {
 		program(
 			"Decl reaches_forbidden(Type, Reason).",
 			"reaches_forbidden(T, V1) :- forbidden_seed(T, V1).",
-			"reaches_forbidden(T, V1) :- ts.type_child(T, C), reaches_forbidden(C, V1).",
+			"reaches_forbidden(T, V1) :- reaches_forbidden(C, V1), ts.type_child(T, C).",
 		),
 	);
 	assert.equal(
@@ -160,7 +160,7 @@ test("typeReaches supports properties: all and carried columns", () => {
 			"reaches_cap__child(T, C) :- ts.type_sig_returns(T, C).",
 			"Decl reaches_cap(Type, Capability, App).",
 			"reaches_cap(T, V1, V2) :- cap_seed(T, V1, V2).",
-			"reaches_cap(T, V1, V2) :- reaches_cap__child(T, C), reaches_cap(C, V1, V2).",
+			"reaches_cap(T, V1, V2) :- reaches_cap(C, V1, V2), reaches_cap__child(T, C).",
 		),
 	);
 });

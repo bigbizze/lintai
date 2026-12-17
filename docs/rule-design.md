@@ -108,7 +108,7 @@ When a rule asks whether a node reaches a target set (such as `any`, a forbidden
 ```mangle
 Decl holds_any(Type).
 holds_any(T) :- ts.type_kind(T, /any).
-holds_any(T) :- ts.type_child(T, C), holds_any(C).
+holds_any(T) :- holds_any(C), ts.type_child(T, C).
 
 Decl violation(Fn).
 violation(Fn) :- ts.fn_signature(Fn, Sig), ts.signature_param(Sig, _, T), holds_any(T).
@@ -122,7 +122,7 @@ forbidden_seed(T, "DbClient") :- ts.type_named(T, _, "DbClient").
 
 Decl reaches_forbidden(Type, Reason).
 reaches_forbidden(T, R) :- forbidden_seed(T, R).
-reaches_forbidden(T, R) :- ts.type_child(T, C), reaches_forbidden(C, R).
+reaches_forbidden(T, R) :- reaches_forbidden(C, R), ts.type_child(T, C).
 ```
 
 For TypeScript type graphs, use `typeReaches` from `@lintai/sdk/ts` instead of writing a closure by hand. By default it skips `/private` and `/protected` class properties (`ts.type_prop_visibility`) and supports extra carried columns such as `["Reason"]`:
