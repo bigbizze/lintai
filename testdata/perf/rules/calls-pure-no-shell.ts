@@ -1,4 +1,4 @@
-import { dl, rule } from "./sdk";
+import { dl, rule } from "@lintai/sdk";
 
 export default rule("perf.calls-pure-no-shell")
 	.version(1)

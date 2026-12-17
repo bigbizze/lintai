@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const templateRoot = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(templateRoot, "../..");
 const outArg = process.argv[2];
 if (!outArg) {
 	console.error("Usage: node testdata/perf/generate.mjs <output-dir>");
@@ -236,6 +237,12 @@ function copyStaticInputs() {
 	const outRulesDir = path.join(outRoot, "rules");
 	rmSync(outRulesDir, { recursive: true, force: true });
 	cpSync(path.join(templateRoot, "rules"), outRulesDir, { recursive: true });
+	const outSdkDir = path.join(outRoot, "node_modules", "@lintai", "sdk");
+	rmSync(outSdkDir, { recursive: true, force: true });
+	cpSync(path.join(repoRoot, "packages", "sdk", "src"), outSdkDir, {
+		recursive: true,
+		filter: (src) => !src.endsWith(".test.ts"),
+	});
 	copyFileSync(path.join(templateRoot, "lintai.toml"), path.join(outRoot, "lintai.toml"));
 	copyFileSync(path.join(templateRoot, "tsconfig.json"), path.join(outRoot, "tsconfig.json"));
 }

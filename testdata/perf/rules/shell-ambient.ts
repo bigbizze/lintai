@@ -1,4 +1,4 @@
-import { dl, rule } from "./sdk";
+import { dl, rule } from "@lintai/sdk";
 
 export default rule("perf.shell-ambient")
 	.version(1)
