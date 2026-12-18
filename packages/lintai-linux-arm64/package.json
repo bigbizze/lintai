@@ -1,6 +1,6 @@
 {
 	"name": "@lintai/lintai-linux-arm64",
-	"version": "0.11.3",
+	"version": "0.12.0",
 	"type": "module",
 	"license": "MIT",
 	"repository": {
