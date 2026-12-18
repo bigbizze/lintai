@@ -54,7 +54,7 @@ func (a *auxiliarySourcePrograms) close() {
 	}
 }
 
-func (a *auxiliarySourcePrograms) forEntry(entry configuredSourceEntry) (*auxiliarySourceView, string) {
+func (a *auxiliarySourcePrograms) forEntry(entry configuredSourceEntry, shared *SharedExtractionState) (*auxiliarySourceView, string) {
 	if !a.host.FS().FileExists(tspath.RootedFilePathFromAbsolute(entry.SourcePath)) {
 		return nil, AssociationUnresolved
 	}
@@ -129,6 +129,7 @@ func (a *auxiliarySourcePrograms) forEntry(entry configuredSourceEntry) (*auxili
 	ex := &extractor{
 		workspaceRoot: a.workspaceRoot, host: a.host, program: item.program, resolver: item.resolver, checker: item.checker,
 		declarations: make(map[string]*DeclarationFact), semanticBindingCache: item.semanticBindingCache,
+		demand: DemandSourceRecovery, shared: shared,
 	}
 	return &auxiliarySourceView{file: file, ex: ex}, ""
 }
@@ -240,15 +241,8 @@ func (e *extractor) applyConfiguredSourceEntries(entries []configuredSourceEntry
 		})
 		e.host.FS().FileExists(tspath.RootedFilePathFromAbsolute(entry.SourcePath))
 		e.recordSourceConfigCandidates(entry.SourcePath)
-		sourceProgram, sourceOutcome := auxiliary.forEntry(entry)
+		sourceProgram, sourceOutcome := auxiliary.forEntry(entry, e.shared)
 		if sourceOutcome == "" {
-			// Auxiliary declaration anchors use the same immutable source-key
-			// cache as the primary context, including on an unchanged check.
-			sourceProgram.ex.operations.extraction = e.operations.extraction
-			sourceProgram.ex.operations.sourceDigests = e.operations.sourceDigests
-			sourceProgram.ex.operations.trackingCache = e.operations.trackingCache
-			sourceProgram.ex.operations.trackingPrevious = e.operations.trackingPrevious
-			sourceProgram.ex.operations.sourceRecovery = e.operations.sourceRecovery
 			for _, reason := range sourceProgram.ex.exportInventoryIncomplete(sourceProgram.file) {
 				e.sourceEntryFacts = append(e.sourceEntryFacts, SourceEntryFact{ID: entry.ID, Incomplete: []string{reason}})
 			}

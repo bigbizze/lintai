@@ -527,7 +527,6 @@ type extractor struct {
 	parameterCalls              []ParameterUse
 	parameterEscapes            []ParameterUse
 	argumentFunctions           []ArgumentFunction
-	pendingArguments            map[*ast.Node]argumentSlot
 	argumentParameters          []ArgumentParameter
 	argumentNone                []ArgumentNone
 	parameters                  *parameterIndex
@@ -539,7 +538,6 @@ type extractor struct {
 	ambientUses                 []AmbientUse
 	globalRefs                  []GlobalRef
 	ambient                     *ambientIndex
-	ambientFile                 *ambientFileState
 	ambientMembers              map[*ast.Symbol][]*AmbientMatcher
 	ambientDone                 map[*ast.Node]struct{}
 	globalSyms                  map[string]*ast.Symbol
@@ -557,48 +555,41 @@ type extractor struct {
 	declarationMaps             *declarationMapCache
 	moduleExportIndex           map[*ast.SourceFile]map[string]*ast.Symbol
 	semanticBindingCache        *semanticBindingCache
-	operations                  semanticOperations
-	plan                        *ordinaryPlan
-	owner                       *ordinaryProgram
+	demand                      DemandMask
+	shared                      *SharedExtractionState
+	programState                ProgramExtractionState
 	originError                 error
 }
 
-// semanticOperations are private collection families, derived from relation
-// demand; they are not user-facing configuration.
-type semanticOperations struct {
+// SharedExtractionState holds per-snapshot state shared across ordinary and
+// auxiliary extractors.
+type SharedExtractionState struct {
 	sourceDigests    map[string]string
 	extraction       *snapshotExtraction
-	functions        bool
-	imports          bool
-	calls            bool
-	callDeclarations bool
-	functionRefs     bool
-	typeRefs         bool
-	accesses         bool
-	ambient          bool
-	suspensions      bool
-	exports          bool
-	signatures       bool
-	declarationTypes bool
-	typeStructure    bool
-	sourceRecovery   bool
-
-	// arguments registers argument sites; parameterBindings resolves
-	// argument identifiers and parameter assignments with the checker.
-	arguments               bool
-	parameterBindings       bool
-	declarationInitializers bool
-
-	assertions       bool
 	trackingCache    map[string]TrackingSupport
 	trackingPrevious map[string]TrackingSupport
-	plan             *ordinaryPlan
-	owner            *ordinaryProgram
-	visits           *semanticOperationVisits
+}
 
-	// Callback binding families: parameter calls and transfers, absent and
-	// forwarded arguments, and function arguments.
-	parameterUses, argumentBindings, argumentFunctions bool
+func (s *SharedExtractionState) withFile(file string, extract func()) {
+	if s == nil {
+		extract()
+		return
+	}
+	s.extraction.withFile(file, extract)
+}
+
+// ProgramExtractionState holds state owned by one ordinary program and is never
+// passed to auxiliary extractors.
+type ProgramExtractionState struct {
+	plan   *ordinaryPlan
+	owner  *ordinaryProgram
+	visits *semanticOperationVisits
+}
+
+type fileWalkState struct {
+	functionRefs     bool
+	ambientFile      *ambientFileState
+	pendingArguments map[*ast.Node]argumentSlot
 }
 
 // Optional, per-extraction instrumentation used to verify that expensive
@@ -613,8 +604,7 @@ type semanticOperationVisits struct {
 // snapshotExtraction belongs to one BuildSnapshot call, so concurrent
 // extractions cannot overwrite each other's panic context.
 type snapshotExtraction struct {
-	visits *semanticOperationVisits
-	file   string
+	file string
 }
 
 func (s *snapshotExtraction) withFile(file string, extract func()) {
@@ -637,10 +627,10 @@ type observationOrigin struct {
 
 func (e *extractor) validateOrigin(origin observationOrigin, family string, direct *ast.Node) bool {
 	var expected *ordinaryProgram
-	if e.plan != nil {
-		expected = e.plan.owners[origin.rootFile]
+	if e.programState.plan != nil {
+		expected = e.programState.plan.owners[origin.rootFile]
 	}
-	valid := origin.context != nil && expected == origin.context && e.owner == origin.context && origin.context.prepared.program == e.program
+	valid := origin.context != nil && expected == origin.context && e.programState.owner == origin.context && origin.context.prepared.program == e.program
 	if valid && direct != nil {
 		file := ast.GetSourceFileOfNode(direct)
 		if valid = file != nil; valid {
@@ -707,7 +697,7 @@ var ErrExtractionPanic = errors.New("TypeScript extraction panic")
 // for the inputs it observed. The producer validates that evidence before reuse.
 func BuildSnapshot(ctx context.Context, req BuildSnapshotRequest) (*Snapshot, error) {
 	snapshot, err := runSnapshotAttempt(func(extraction *snapshotExtraction) (*Snapshot, error) {
-		return buildSnapshotAttempt(ctx, req, extraction)
+		return buildSnapshotAttempt(ctx, req, extraction, nil)
 	})
 	if err != nil {
 		return nil, err
@@ -751,7 +741,7 @@ func runSnapshotAttempt(attempt func(*snapshotExtraction) (*Snapshot, error)) (s
 	return attempt(extraction)
 }
 
-func buildSnapshotAttempt(ctx context.Context, req BuildSnapshotRequest, extraction *snapshotExtraction) (*Snapshot, error) {
+func buildSnapshotAttempt(ctx context.Context, req BuildSnapshotRequest, extraction *snapshotExtraction, visits *semanticOperationVisits) (*Snapshot, error) {
 	started := time.Now()
 	timing := &extractTiming{}
 	workspaceRoot, err := normalizeAbsPath(req.WorkspaceRoot)
@@ -808,17 +798,22 @@ func buildSnapshotAttempt(ctx context.Context, req BuildSnapshotRequest, extract
 		host.FS().FileExists(tspath.RootedFilePathFromAbsolute(entry.CheckedPath))
 		host.FS().FileExists(tspath.RootedFilePathFromAbsolute(entry.SourcePath))
 	}
-	operations := operationsForRelations(req.RequestedRelations)
-	operations.extraction = extraction
-	operations.visits = extraction.visits
+	demand := demandForRelations(req.RequestedRelations)
 	merged.SourceDigests = make(map[string]string)
-	operations.sourceDigests = merged.SourceDigests
-	operations.trackingCache = req.trackingCache
-	operations.trackingPrevious = req.trackingPrevious
 	merged.trackingCache = req.trackingCache
+	shared := &SharedExtractionState{
+		sourceDigests:    merged.SourceDigests,
+		extraction:       extraction,
+		trackingCache:    req.trackingCache,
+		trackingPrevious: req.trackingPrevious,
+	}
 	for _, owner := range plan.programs {
-		operations.plan, operations.owner = plan, owner
-		partial, err := buildSnapshotForGroup(ctx, host, workspaceRoot, files, owner.group, owner.prepared, req.AmbientMatchers, sourceEntries, configs, auxiliary, entryResolutions, timing, operations)
+		programState := ProgramExtractionState{
+			plan:   plan,
+			owner:  owner,
+			visits: visits,
+		}
+		partial, err := buildSnapshotForGroup(ctx, host, workspaceRoot, files, owner.group, owner.prepared, req.AmbientMatchers, sourceEntries, configs, auxiliary, entryResolutions, timing, demand, shared, programState)
 		if err != nil {
 			return nil, err
 		}
@@ -826,7 +821,7 @@ func buildSnapshotAttempt(ctx context.Context, req BuildSnapshotRequest, extract
 			return nil, err
 		}
 	}
-	if operations.sourceRecovery {
+	if demand.has(DemandSourceRecovery) {
 		for _, entry := range sourceEntries {
 			merged.SourceEntries = append(merged.SourceEntries, SourceEntryFact{ID: entry.ID, CheckedEntry: entry.CheckedEntry, SourceEntry: entry.SourceEntry, Tsconfig: entry.SourceConfig})
 		}
@@ -850,7 +845,7 @@ func buildSnapshotAttempt(ctx context.Context, req BuildSnapshotRequest, extract
 	if err := finalizeSemanticObservations(merged); err != nil {
 		return nil, err
 	}
-	if operations.callDeclarations {
+	if demand.has(DemandCallDeclarations) {
 		finalizeCallDeclarationObservations(merged)
 	}
 	keepRetainedSemantics(merged)
@@ -992,7 +987,7 @@ func prepareGroupProgram(host compiler.CompilerHost, workspaceRoot string, group
 	return groupProgram{program: program, resolver: resolver}, nil
 }
 
-func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, workspaceRoot string, requestedFiles []string, group configGroup, prepared groupProgram, ambientMatchers []AmbientMatcher, sourceEntries []configuredSourceEntry, configs *configCache, auxiliary *auxiliarySourcePrograms, resolutions *sourceEntryResolutions, timing *extractTiming, demand ...semanticOperations) (*validatedContribution, error) {
+func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, workspaceRoot string, requestedFiles []string, group configGroup, prepared groupProgram, ambientMatchers []AmbientMatcher, sourceEntries []configuredSourceEntry, configs *configCache, auxiliary *auxiliarySourcePrograms, resolutions *sourceEntryResolutions, timing *extractTiming, demand DemandMask, shared *SharedExtractionState, programState ProgramExtractionState) (*validatedContribution, error) {
 	program, resolver := prepared.program, prepared.resolver
 	checkerStarted := time.Now()
 	typeChecker, done := program.GetTypeChecker(ctx)
@@ -1024,15 +1019,13 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 		timing:         timing,
 		sourceEntries:  sourceEntries,
 		instanceOwners: make(map[*ast.Node]*functionState),
-		operations:     operationsForRelations(nil),
+		demand:         demand,
+		shared:         shared,
+		programState:   programState,
 	}
-	if len(demand) != 0 {
-		ex.operations = demand[0]
-	}
-	if ex.operations.ambient {
+	if ex.demand.has(DemandAmbient) {
 		ex.ambient = newAmbientIndex(ambientMatchers)
 	}
-	ex.plan, ex.owner = ex.operations.plan, ex.operations.owner
 	for _, file := range requestedFiles {
 		if sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(file)); sourceFile != nil {
 			ex.filesByPath[file] = sourceFile
@@ -1048,11 +1041,11 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 			continue
 		}
 		var canceled error
-		ex.operations.extraction.withFile(file, func() {
+		ex.shared.withFile(file, func() {
 			if canceled = ctx.Err(); canceled != nil {
 				return
 			}
-			if !ex.validateOrigin(observationOrigin{rootFile: file, context: ex.owner}, "module", sourceFile.AsNode()) {
+			if !ex.validateOrigin(observationOrigin{rootFile: file, context: ex.programState.owner}, "module", sourceFile.AsNode()) {
 				return
 			}
 			relative := ex.relativePath(file)
@@ -1073,62 +1066,60 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 		}
 	}
 
-	if ex.operations.functions {
+	if ex.demand.has(DemandFunctions) {
 		for _, file := range requestedFiles {
 			sourceFile := ex.filesByPath[file]
 			if sourceFile == nil {
 				continue
 			}
-			if ex.plan != nil && ex.plan.owners[file] != nil {
-				ex.operations.extraction.withFile(file, func() {
+			if ex.programState.plan != nil && ex.programState.plan.owners[file] != nil {
+				ex.shared.withFile(file, func() {
 					ex.indexFunctions(sourceFile.AsNode())
 				})
 			}
 		}
 	}
-	if ex.operations.functions || ex.operations.signatures {
-		if ex.operations.needsParameterIndex() {
+	if ex.demand.has(DemandFunctions) || ex.demand.has(DemandSignatures) {
+		if ex.demand.needsParameterIndex() {
 			ex.parameters = newParameterIndex()
 		}
 		for _, file := range group.PrimaryFiles {
 			if sourceFile := ex.filesByPath[file]; sourceFile != nil {
-				ex.operations.extraction.withFile(file, func() {
-					if ex.parameters != nil && ex.operations.visits != nil {
-						ex.operations.visits.parameterIndex++
+				ex.shared.withFile(file, func() {
+					if ex.parameters != nil && ex.programState.visits != nil {
+						ex.programState.visits.parameterIndex++
 					}
-					ex.walkFunctions(sourceFile.AsNode(), nil, observationOrigin{rootFile: file, context: ex.owner})
+					ex.walkFunctions(sourceFile.AsNode(), nil, observationOrigin{rootFile: file, context: ex.programState.owner})
 				})
 			}
 		}
-		if ex.operations.parameterBindings {
+		if ex.demand.has(DemandParameterBindings) {
 			ex.emitParameterAssignments()
 		}
 	}
-	if ex.operations.needsWalkFacts() {
-		functionRefs := ex.operations.functionRefs
+	if ex.demand.needsWalkFacts() {
 		for _, file := range group.PrimaryFiles {
 			sourceFile := ex.filesByPath[file]
 			if sourceFile == nil {
 				continue
 			}
-			ex.operations.extraction.withFile(file, func() {
+			ex.shared.withFile(file, func() {
 				// Declaration files contain no runtime function values.
-				ex.operations.functionRefs = functionRefs && !sourceFile.IsDeclarationFile
-				if ex.operations.ambient {
-					ex.beginAmbientFile(sourceFile)
+				fileState := &fileWalkState{
+					functionRefs: ex.demand.has(DemandFunctionRefs) && !sourceFile.IsDeclarationFile,
 				}
-				ex.walkFacts(sourceFile.AsNode(), nil, observationOrigin{rootFile: file, context: ex.owner})
-				clear(ex.pendingArguments)
+				if ex.demand.has(DemandAmbient) {
+					fileState.ambientFile = ex.newAmbientFileState(sourceFile)
+				}
+				ex.walkFacts(sourceFile.AsNode(), nil, observationOrigin{rootFile: file, context: ex.programState.owner}, fileState)
 			})
 		}
-		ex.operations.functionRefs = functionRefs
-		ex.ambientFile = nil
 	}
-	if ex.operations.exports {
+	if ex.demand.has(DemandExports) {
 		for _, file := range group.PrimaryFiles {
 			if sourceFile := ex.filesByPath[file]; sourceFile != nil {
-				ex.operations.extraction.withFile(file, func() {
-					ex.collectSemanticExports(sourceFile, observationOrigin{rootFile: file, context: ex.owner})
+				ex.shared.withFile(file, func() {
+					ex.collectSemanticExports(sourceFile, observationOrigin{rootFile: file, context: ex.programState.owner})
 				})
 			}
 		}
@@ -1136,12 +1127,12 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 	if ex.originError != nil {
 		return nil, ex.originError
 	}
-	if len(sourceEntries) > 0 && ex.operations.sourceRecovery {
+	if len(sourceEntries) > 0 && ex.demand.has(DemandSourceRecovery) {
 		if err := ex.applyConfiguredSourceEntries(sourceEntries, auxiliary, resolutions); err != nil {
 			return nil, err
 		}
 	}
-	if ex.operations.sourceRecovery {
+	if ex.demand.has(DemandSourceRecovery) {
 		ex.recoverRetainedDeclarationMaps()
 	}
 
@@ -1702,9 +1693,9 @@ func (e *extractor) indexFunctions(node *ast.Node) {
 	})
 }
 
-func (e *extractor) walkFacts(node *ast.Node, currentFunction *functionState, origin observationOrigin) {
-	if e.operations.visits != nil {
-		e.operations.visits.walkFacts++
+func (e *extractor) walkFacts(node *ast.Node, currentFunction *functionState, origin observationOrigin, fileState *fileWalkState) {
+	if e.programState.visits != nil {
+		e.programState.visits.walkFacts++
 	}
 	if node == nil {
 		return
@@ -1712,7 +1703,7 @@ func (e *extractor) walkFacts(node *ast.Node, currentFunction *functionState, or
 	if !e.validateOrigin(origin, "source-site traversal", node) {
 		return
 	}
-	if e.operations.suspensions {
+	if e.demand.has(DemandSuspensions) {
 		if node.Kind == ast.KindAwaitExpression {
 			e.collectSuspension(node, "await", currentFunction, origin)
 		} else if node.Kind == ast.KindForOfStatement && node.AsForInOrOfStatement().AwaitModifier != nil {
@@ -1721,10 +1712,10 @@ func (e *extractor) walkFacts(node *ast.Node, currentFunction *functionState, or
 			e.collectSuspension(node, "await_using", currentFunction, origin)
 		}
 	}
-	if e.operations.accesses && ast.IsPropertyAccessExpression(node) {
+	if e.demand.has(DemandAccesses) && ast.IsPropertyAccessExpression(node) {
 		e.collectAccess(node, currentFunction, origin)
 	}
-	if e.operations.imports {
+	if e.demand.has(DemandImports) {
 		switch {
 		case ast.IsImportDeclaration(node):
 			e.collectImport(node, node.ModuleSpecifier(), ImportFormStatic, node.ImportClause() != nil && node.ImportClause().IsTypeOnly(), currentFunction, origin)
@@ -1749,43 +1740,43 @@ func (e *extractor) walkFacts(node *ast.Node, currentFunction *functionState, or
 		}
 	}
 	switch {
-	case e.operations.typeRefs && ast.IsTypeReferenceNode(node):
+	case e.demand.has(DemandTypeRefs) && ast.IsTypeReferenceNode(node):
 		e.collectTypeRef(node.AsTypeReferenceNode().TypeName, node.AsTypeReferenceNode().TypeName.AsNode(), currentFunction, origin)
-	case e.operations.typeRefs && ast.IsExpressionWithTypeArguments(node):
+	case e.demand.has(DemandTypeRefs) && ast.IsExpressionWithTypeArguments(node):
 		expression := node.AsExpressionWithTypeArguments().Expression
 		e.collectTypeRef(expression.AsNode(), expression.AsNode(), currentFunction, origin)
-	case e.operations.calls && (ast.IsCallExpression(node) || ast.IsNewExpression(node) || ast.IsTaggedTemplateExpression(node)) && !ast.IsImportCall(node) && !ast.IsRequireCall(node, false):
-		e.collectCall(e.callSourceFor(node, currentFunction), node, origin)
+	case e.demand.has(DemandCalls) && (ast.IsCallExpression(node) || ast.IsNewExpression(node) || ast.IsTaggedTemplateExpression(node)) && !ast.IsImportCall(node) && !ast.IsRequireCall(node, false):
+		e.collectCall(e.callSourceFor(node, currentFunction), node, origin, fileState)
 	}
-	if e.operations.assertions && isTypeAssertionNode(node) {
+	if e.demand.has(DemandAssertions) && isTypeAssertionNode(node) {
 		e.collectTypeAssertion(node, currentFunction, origin)
 	}
-	if e.ambientFile != nil {
+	if fileState.ambientFile != nil {
 		switch node.Kind {
 		case ast.KindIdentifier:
-			e.matchAmbient(node, currentFunction, origin)
-			e.matchGlobalRef(node, currentFunction, origin)
+			e.matchAmbient(fileState.ambientFile, node, currentFunction, origin)
+			e.matchGlobalRef(fileState.ambientFile, node, currentFunction, origin)
 		case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression, ast.KindBindingElement, ast.KindShorthandPropertyAssignment, ast.KindPropertyAssignment:
-			e.matchAmbientMember(node, currentFunction, origin)
+			e.matchAmbientMember(fileState.ambientFile, node, currentFunction, origin)
 		}
 	}
-	if e.operations.functionRefs && ast.IsIdentifier(node) {
-		e.matchFnRef(node, currentFunction, origin)
+	if fileState.functionRefs && ast.IsIdentifier(node) {
+		e.matchFnRef(node, currentFunction, origin, fileState)
 	}
 
 	var functionOwner *functionState
 	if ast.IsFunctionLike(node) {
 		record := e.functionNodes[node]
 		functionOwner = newFunctionState(node, record, currentFunction)
-		if record != nil && node.Body() != nil && e.operations.functionRefs && createsFunctionValue(node) {
+		if record != nil && node.Body() != nil && fileState.functionRefs && createsFunctionValue(node) {
 			ref := e.recordFnRef(e.callSourceFor(node, currentFunction), record, node)
-			if slot, ok := e.pendingArguments[node]; ok {
+			if slot, ok := fileState.pendingArguments[node]; ok {
 				e.argumentFunctions = append(e.argumentFunctions, ArgumentFunction{Site: slot.site, Index: slot.index, Ref: ref})
 			}
 		}
 	}
 	node.ForEachChild(func(child *ast.Node) bool {
-		e.walkFacts(child, e.childFunctionOwner(node, child, currentFunction, functionOwner), origin)
+		e.walkFacts(child, e.childFunctionOwner(node, child, currentFunction, functionOwner), origin, fileState)
 		return false
 	})
 }
@@ -1945,7 +1936,7 @@ func (e *extractor) collectFunction(node *ast.Node, currentFunction *functionSta
 	var returnType string
 	var parameterTypes []string
 	var observation *FunctionSignatureObservation
-	if !omitted && e.operations.signatures {
+	if !omitted && e.demand.has(DemandSignatures) {
 		returnType, parameterTypes = e.functionTypes(node, origin)
 		value := e.functionSignatureObservation(node, parameterTypes, returnType)
 		observation = &value
@@ -2004,8 +1995,8 @@ func (e *extractor) collectImport(node *ast.Node, moduleSpecifier *ast.Node, for
 			info = e.fileInfo(sf)
 		} else {
 			path := resolvedPath
-			if e.plan != nil {
-				if planned, ok := e.plan.ownedByKey[cs.PathKey(tspath.RootedPath(resolved.ResolvedFileName))]; ok {
+			if e.programState.plan != nil {
+				if planned, ok := e.programState.plan.ownedByKey[cs.PathKey(tspath.RootedPath(resolved.ResolvedFileName))]; ok {
 					path = planned
 				}
 			}
@@ -2243,20 +2234,20 @@ func (e *extractor) collectOpaqueImport(node *ast.Node, owner *functionState, or
 
 // collectCall records one fact for a call or new expression: a call edge to
 // a collected function, an external call, or an unresolved call.
-func (e *extractor) collectCall(source callSource, node *ast.Node, origin observationOrigin) {
+func (e *extractor) collectCall(source callSource, node *ast.Node, origin observationOrigin, fileState *fileWalkState) {
 	if !e.validateOrigin(origin, "call", node) {
 		return
 	}
-	site := e.recordRuntimeCall(source, node)
-	if e.operations.arguments && site != "" {
+	site := e.recordRuntimeCall(source, node, fileState)
+	if e.demand.has(DemandArguments) && site != "" {
 		e.collectCallArguments(source, site, node)
 	}
-	if e.operations.callDeclarations && site != "" {
+	if e.demand.has(DemandCallDeclarations) && site != "" {
 		e.collectCallDeclaration(node, site, origin)
 	}
 }
 
-func (e *extractor) recordRuntimeCall(source callSource, node *ast.Node) string {
+func (e *extractor) recordRuntimeCall(source callSource, node *ast.Node, fileState *fileWalkState) string {
 	file := ast.GetSourceFileOfNode(node)
 	if file == nil {
 		return ""
@@ -2302,8 +2293,8 @@ func (e *extractor) recordRuntimeCall(source callSource, node *ast.Node) string 
 		ToPath:          target.FilePath,
 		Range:           location,
 	})
-	if e.operations.argumentBindings || e.operations.argumentFunctions {
-		e.recordArgumentBindings(source, node, semanticKey, target)
+	if e.demand.has(DemandArgumentBindings) || e.demand.has(DemandArgumentFunctions) {
+		e.recordArgumentBindings(source, node, semanticKey, target, fileState)
 	}
 	return semanticKey
 }
@@ -2365,7 +2356,7 @@ func (e *extractor) collectEscapingCallbacks(source callSource, file *ast.Source
 			evidence.Target = target.SemanticKey
 		}
 		e.functionEscapes = append(e.functionEscapes, evidence)
-		if evidence.Unknown && e.operations.parameterUses {
+		if evidence.Unknown && e.demand.has(DemandParameterUses) {
 			e.recordParameterEscape(source, value, site)
 		}
 	}
@@ -2428,7 +2419,7 @@ func (e *extractor) recordUnresolvedCall(source callSource, node *ast.Node) stri
 		EntityID: semanticKey, SemanticKey: semanticKey, FromSemanticKey: source.key,
 		FromModule: source.module, FromPath: source.path, Range: e.nodeLocation(file, node),
 	})
-	if e.operations.parameterUses {
+	if e.demand.has(DemandParameterUses) {
 		e.recordParameterCall(source, node, semanticKey)
 	}
 	e.collectEscapingCallbacks(source, file, node)
@@ -2561,9 +2552,9 @@ func hasInstanceInitializer(class *ast.Node) bool {
 // identifier or a property name that resolves to the function, outside the
 // callee of a call or new expression, a declaration name, an import or
 // export, an assignment target and a type position.
-func (e *extractor) matchFnRef(node *ast.Node, currentFunction *functionState, origin observationOrigin) {
-	if e.operations.visits != nil {
-		e.operations.visits.matchFnRef++
+func (e *extractor) matchFnRef(node *ast.Node, currentFunction *functionState, origin observationOrigin, fileState *fileWalkState) {
+	if e.programState.visits != nil {
+		e.programState.visits.matchFnRef++
 	}
 	if !e.validateOrigin(origin, "matchFnRef", node) {
 		return
@@ -2605,7 +2596,7 @@ func (e *extractor) matchFnRef(node *ast.Node, currentFunction *functionState, o
 		return
 	}
 	ref := e.recordFnRef(e.callSourceFor(reference, currentFunction), target, reference)
-	if slot, ok := e.pendingArguments[reference]; ok && e.certainBindingTarget(symbol) == target {
+	if slot, ok := fileState.pendingArguments[reference]; ok && e.certainBindingTarget(symbol) == target {
 		e.argumentFunctions = append(e.argumentFunctions, ArgumentFunction{Site: slot.site, Index: slot.index, Ref: ref})
 	}
 }
@@ -3267,7 +3258,7 @@ func (e *extractor) sourceFilePath(file *ast.SourceFile) *sourceFilePath {
 	if !ok {
 		name := file.FileName().AsString()
 		entry = &sourceFilePath{}
-		if planned, ok := e.plan.ownedPath(file); ok {
+		if planned, ok := e.programState.plan.ownedPath(file); ok {
 			name = planned
 			entry.relative = e.relativePath(name)
 		} else {
@@ -3290,7 +3281,7 @@ func (e *extractor) fileInfo(file *ast.SourceFile) fileInfo {
 	entry := e.sourceFilePath(file)
 	if entry.info.class == 0 {
 		name := file.FileName().AsString()
-		if planned, ok := e.plan.ownedPath(file); ok {
+		if planned, ok := e.programState.plan.ownedPath(file); ok {
 			name = planned
 		}
 		entry.info = e.classifyPath(name, file.IsDeclarationFile, e.program.IsSourceFileDefaultLibrary(file.PathKey()))
