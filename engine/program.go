@@ -74,6 +74,7 @@ type evalOptions struct {
 	beforeEvaluation   func()
 	timing             *RuleTiming
 	disableJoinReorder bool
+	shared             []consumerSharedInput
 }
 
 type suppressionPolicy struct {
@@ -309,16 +310,38 @@ func isFactLimitError(err error) bool {
 
 func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[ast.PredicateSym]int, anchors map[string]facts.AnchorSupport, reportable map[facts.Predicate]map[string]struct{}, options evalOptions) ([]violation, *phaseError) {
 	baseView, baseCounts := newRestrictedFactStore(base, plan.basePredicates, factCounts)
+	effectiveLimit := options.factLimit
+	if effectiveLimit <= 0 {
+		effectiveLimit = DefaultFactLimit
+	}
 
-	evalInfo := plan.info
+	physInfo := plan.info
+	physStrata := plan.strata
+	physPredToStratum := plan.predToStratum
+	evalLimit := options.factLimit
+	readStores := []factstore.ReadOnlyFactStore{baseView, plan.ruleFacts}
+	usedShared := false
+	var stratumMeta []mergedStratumMeta
+
+	if pruned, ok := pruneConsumerPlan(plan, options.shared, effectiveLimit, options.timing != nil); ok {
+		usedShared = true
+		physInfo = pruned.info
+		physStrata = pruned.strata
+		physPredToStratum = pruned.predToStratum
+		evalLimit = pruned.remaining
+		readStores = append(readStores, pruned.readViews...)
+		stratumMeta = pruned.stratumMeta
+	}
+
+	evalInfo := physInfo
 	var planned joinPlan
 	if !options.disableJoinReorder {
 		knownCounts := collectKnownEDBCounts(plan, baseCounts)
-		planned = planJoinOrder(plan.info, plan.predToStratum, knownCounts)
+		planned = planJoinOrder(physInfo, physPredToStratum, knownCounts)
 		evalInfo = planned.info
 	}
 
-	newAttemptStore := func() (factstore.FactStore, *countingFactStore) {
+	newAttemptStore := func(reads []factstore.ReadOnlyFactStore) (factstore.FactStore, *countingFactStore) {
 		rawDerived := factstore.NewMultiIndexedArrayInMemoryStore()
 		var derived factstore.FactStore = rawDerived
 		var counter *countingFactStore
@@ -332,19 +355,20 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 		for _, fact := range plan.info.InitialFacts {
 			derived.Add(fact)
 		}
-		return factstore.NewMergedStore([]factstore.ReadOnlyFactStore{baseView, plan.ruleFacts}, derived), counter
+		return factstore.NewMergedStore(reads, derived), counter
 	}
 
-	store, counter := newAttemptStore()
+	store, counter := newAttemptStore(readStores)
 	var evalStart time.Time
 	if options.timing != nil {
 		evalStart = time.Now()
 	}
-	stats, evaluationErr := runEvaluation(evalInfo, plan.strata, plan.predToStratum, store, options.factLimit, options.beforeEvaluation)
+	stats, evaluationErr := runEvaluation(evalInfo, physStrata, physPredToStratum, store, evalLimit, options.beforeEvaluation)
 	usedReordered := planned.reorderedStrata
+	finalShared := usedShared
 	var fallbackDuration *time.Duration
-	if evaluationErr != nil && planned.changed && isFactLimitError(evaluationErr) {
-		store, counter = newAttemptStore()
+	if evaluationErr != nil && (planned.changed || usedShared) && isFactLimitError(evaluationErr) {
+		store, counter = newAttemptStore([]factstore.ReadOnlyFactStore{baseView, plan.ruleFacts})
 		var fallbackStart time.Time
 		if options.timing != nil {
 			fallbackStart = time.Now()
@@ -355,13 +379,16 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 			fallbackDuration = &d
 		}
 		usedReordered = nil
+		finalShared = false
 	}
 	if options.timing != nil {
 		options.timing.EvaluationUS = durationUSPtr(time.Since(evalStart))
 		if fallbackDuration != nil {
 			options.timing.FallbackUS = durationUSPtr(*fallbackDuration)
 		}
-		if evaluationErr == nil {
+		if evaluationErr == nil && finalShared {
+			options.timing.Strata = buildMergedStrataTimings(stratumMeta, stats, counter.counts, usedReordered)
+		} else if evaluationErr == nil {
 			options.timing.Strata = buildStrataTimings(stats, counter.counts, usedReordered)
 		}
 	}
