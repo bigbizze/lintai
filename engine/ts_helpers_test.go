@@ -3,6 +3,7 @@ package engine
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -194,9 +195,19 @@ export class PublicAny {
 	public leaked: any;
 	ok: string = "";
 }
+export class HiddenAndPublicProp {
+	private secret: any;
+	public exposed: any;
+}
+export class HiddenAndTypeArg<T> {
+	private secret: T;
+	constructor(x: T) { this.secret = x; }
+}
 export function privateFn(x: PrivateAny) { return x; }
 export function protectedFn(x: ProtectedAny) { return x; }
 export function publicFn(x: PublicAny) { return x; }
+export function hiddenAndPublicPropFn(x: HiddenAndPublicProp) { return x; }
+export function hiddenAndTypeArgFn(x: HiddenAndTypeArg<any>) { return x; }
 `
 	t.Run("public properties default skips private and protected", func(t *testing.T) {
 		result := runClosureRule(t, tsSource, `import { dl, rule } from "@lintai/sdk";
@@ -212,8 +223,10 @@ export default rule("t.type-reaches-public").version(1).program(dl`+"`"+`
 		if len(result.Warnings) != 0 {
 			t.Fatalf("expected no warnings, got %v", result.Warnings)
 		}
-		if len(result.Diagnostics) != 1 || result.Diagnostics[0].Message != "publicFn" {
-			t.Fatalf("expected only publicFn violation, got %+v", result.Diagnostics)
+		got := collectViolationMessages(t, result)
+		want := []string{"hiddenAndPublicPropFn", "hiddenAndTypeArgFn", "publicFn"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("public mode got %v, want %v", got, want)
 		}
 	})
 
@@ -231,11 +244,10 @@ export default rule("t.type-reaches-all").version(1).program(dl`+"`"+`
 		if len(result.Warnings) != 0 {
 			t.Fatalf("expected no warnings, got %v", result.Warnings)
 		}
-		if len(result.Diagnostics) != 3 ||
-			result.Diagnostics[0].Message != "privateFn" ||
-			result.Diagnostics[1].Message != "protectedFn" ||
-			result.Diagnostics[2].Message != "publicFn" {
-			t.Fatalf("expected [privateFn protectedFn publicFn] violations, got %+v", result.Diagnostics)
+		got := collectViolationMessages(t, result)
+		want := []string{"hiddenAndPublicPropFn", "hiddenAndTypeArgFn", "privateFn", "protectedFn", "publicFn"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("all mode got %v, want %v", got, want)
 		}
 	})
 }

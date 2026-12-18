@@ -300,3 +300,10 @@ export function rule<Env = Record<string, JsonValue>>(id: string): RuleDefinitio
 	}
 	return new RuleDefinition<Env>({ id });
 }
+
+export {
+	type ReachesFromOptions,
+	type ReachesTargetOptions,
+	reachesFrom,
+	reachesTarget,
+} from "./reach.js";

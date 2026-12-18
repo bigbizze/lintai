@@ -288,9 +288,59 @@ export default rule("arch.no-writer-write")
 
 The [examples](examples.md#18-forbid-a-declared-capability-member) show the same policy with its expected results. A rule written by hand for the same job can differ from the helpers in two ways. `resolveExportedDecl` checks "missing export" for each entry, while a hand-written rule with one flag for all entries can miss a missing entry when another entry resolves. The last two reasons of `resolveExportedDecl` say "declaration" where a hand-written rule for owners may say "owner".
 
+### Reachability helpers
+
+`@lintai/sdk` exports `reachesFrom(options)` and `reachesTarget(options)` so rules can write root-seeded or target-propagated reachability over any binary edge predicate without building an all-pairs closure. Both helpers take one options object and return a frozen `Fragment`. Output predicate names (`out`) must match `^[a-z][a-z0-9_]*$` without `__`. Input predicate names (`root`, `seed`, `edge`) may be qualified (`^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)?$`) without `__`. `out` must not match an input predicate name. Any invalid option throws a `TypeError` naming the option.
+
+#### `reachesFrom(options)`
+
+Generates root-seeded forward reachability over `edge(From, To)`.
+
+| Option | Required | Value |
+|---|---|---|
+| `root` | yes | Predicate whose first argument is a root node, followed by any columns named in `carry`. |
+| `edge` | yes | Binary edge predicate `edge(From, To)`, for example `"ts.calls"`. |
+| `out` | yes | Name of the predicate to define: `<out>(Root, Node, ...carry)` when `keepRoot` is `true`, or `<out>(Node, ...carry)` when `keepRoot` is `false`. |
+| `includeRoot` | no | Boolean, `false` by default. When `false`, seeds via a first edge so strict 1+ step reachability still reaches a root on a nonempty cycle; when `true`, includes 0-step root rows. |
+| `keepRoot` | no | Boolean, `true` by default. Keeps the `Root` column in `<out>` when `true`, or projects to reachable nodes when `false`. |
+| `carry` | no | Array of extra column names carried from `root` to `out`. Defaults to `[]`. Each name must match `^[A-Z][A-Za-z0-9_]*$`, must not repeat, and must not be `"Root"`, `"Node"`, or `"Type"`. |
+
+```ts
+import { dl, reachesFrom, rule } from "@lintai/sdk";
+
+const fromEntry = reachesFrom({
+	root: "entry",
+	edge: "ts.calls",
+	out: "from_entry",
+});
+```
+
+#### `reachesTarget(options)`
+
+Generates target-propagated backward reachability over `edge(Parent, Child)`.
+
+| Option | Required | Value |
+|---|---|---|
+| `seed` | yes | Predicate whose first argument is a target node, followed by any columns named in `carry`. |
+| `edge` | yes | Binary edge predicate `edge(Parent, Child)`, for example `"ts.type_child"` or `"ts.calls"`. |
+| `out` | yes | Name of the predicate to define: `<out>(Node, ...carry)`. |
+| `includeSeed` | no | Boolean, `true` by default. When `true`, includes 0-step seed rows; when `false`, seeds via a first incoming edge so strict 1+ step reachability still reaches a seed on a nonempty cycle. |
+| `carry` | no | Array of extra column names carried from `seed` to `out`. Defaults to `[]`. Each name must match `^[A-Z][A-Za-z0-9_]*$`, must not repeat, and must not be `"Root"`, `"Node"`, or `"Type"`. |
+
+```ts
+import { reachesTarget } from "@lintai/sdk";
+
+const callsBad = reachesTarget({
+	seed: "bad_fn",
+	edge: "ts.calls",
+	out: "calls_bad",
+	includeSeed: false,
+});
+```
+
 ### Type propagation helper
 
-`@lintai/sdk/ts` also exports `typeReaches(options)` so rules can check whether a TypeScript type reaches a target type without building an all-pairs `ts.type_contains` closure. It follows the same naming and validation rules as the fail-closed helpers: pass one options object, use lowercase predicate names without `__`, declare the input `seed` predicate yourself, and expect a `TypeError` naming the option when any value is invalid.
+`@lintai/sdk/ts` also exports `typeReaches(options)` as a thin TypeScript-specific wrapper over `reachesTarget` so rules can check whether a TypeScript type reaches a target type without building an all-pairs `ts.type_contains` closure. It uses the same validation rules as `reachesTarget`: `out` must match `^[a-z][a-z0-9_]*$` without `__`, `seed` may be qualified without `__`, `out` must not match `seed`, and invalid options throw a `TypeError` naming the option.
 
 #### `typeReaches(options)`
 
@@ -301,7 +351,7 @@ Propagates a target `seed` predicate backward through the TypeScript type graph 
 | `seed` | yes | Your predicate whose first argument is a type, followed by any columns named in `carry`. |
 | `out` | yes | Name of the predicate to define: `<out>(Type, ...carry)`. |
 | `properties` | no | `"public"` (default) or `"all"`. `"public"` traverses type arguments, union/intersection members, function-type parameters and returns, and properties without `ts.type_prop_visibility` (skipping `/private` and `/protected` class properties). `"all"` traverses `ts.type_child`, including non-public class properties. |
-| `carry` | no | Array of extra column names carried from `seed` to `out`, for example `["Reason"]` or `["Capability", "App"]`. Defaults to `[]` for unary `<out>(Type)`. Each name must match `^[A-Z][A-Za-z0-9_]*$`, must not be `"Type"`, and must not repeat. |
+| `carry` | no | Array of extra column names carried from `seed` to `out`, for example `["Reason"]` or `["Capability", "App"]`. Defaults to `[]` for unary `<out>(Type)`. Each name must match `^[A-Z][A-Za-z0-9_]*$`, must not be `"Root"`, `"Node"`, or `"Type"`, and must not repeat. |
 
 The helper defines `<out>(Type, ...carry)`. When `properties` is `"public"`, it also defines `<out>__hidden_prop(Type, Name)` and `<out>__child(Type, Child)` for its own use. Cyclic types terminate at the Datalog fixpoint, and multiple seed rows on the same or different descendant types propagate all matching carried values to enclosing types.
 
