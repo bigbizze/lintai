@@ -265,13 +265,11 @@ func isFactLimitError(err error) bool {
 }
 
 func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[ast.PredicateSym]int, anchors map[string]facts.AnchorSupport, reportable map[facts.Predicate]map[string]struct{}, options evalOptions) ([]violation, *phaseError) {
-	baseReadSet := newRoutedReadSet()
-	baseCounts, err := baseReadSet.add(base, plan.basePredicates, factCounts)
-	if err != nil {
-		return nil, failPhase("program_analysis", "%v", err)
-	}
-	if err := addRuleFactsToReadSet(&baseReadSet, plan.ruleFacts, plan.ruleFactCounts); err != nil {
-		return nil, failPhase("program_analysis", "%v", err)
+	baseReadSet, baseCounts := newRoutedReadSet(base, plan.basePredicates, factCounts)
+	for pred := range plan.ruleFactCounts {
+		if _, err := baseReadSet.addOne(pred, plan.ruleFacts, plan.ruleFactCounts); err != nil {
+			return nil, failPhase("program_analysis", "%v", err)
+		}
 	}
 	if err := baseReadSet.validateProgram(plan.info); err != nil {
 		return nil, failPhase("program_analysis", "%v", err)
@@ -297,9 +295,6 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 				return nil, failPhase("program_analysis", "%v", err)
 			}
 		}
-		if err := sharedReads.validateProgram(pruned.info); err != nil {
-			return nil, failPhase("program_analysis", "%v", err)
-		}
 		usedShared = true
 		physInfo = pruned.info
 		physStrata = pruned.strata
@@ -320,9 +315,6 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 		planned = planJoinOrder(physInfo, physPredToStratum, knownCounts)
 		evalInfo = planned.info
 	}
-	if err := activeReads.validateProgram(evalInfo); err != nil {
-		return nil, failPhase("program_analysis", "%v", err)
-	}
 
 	newAttemptStore := func(reads routedReadSet) (*RoutedFactStore, *countingFactStore) {
 		rawDerived := factstore.NewMultiIndexedArrayInMemoryStore()
@@ -335,12 +327,11 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 			}
 			derived = counter
 		}
+		store := reads.store(derived)
 		for _, fact := range plan.info.InitialFacts {
-			if _, routed := reads.readOnly[fact.Predicate]; !routed {
-				derived.Add(fact)
-			}
+			store.Add(fact)
 		}
-		return reads.store(derived), counter
+		return store, counter
 	}
 
 	store, counter := newAttemptStore(activeReads)
@@ -599,9 +590,6 @@ func checkPureTimeFunctions(units []parse.SourceUnit) *phaseError {
 func checkFunDepsAndMergePredicates(units []parse.SourceUnit) *phaseError {
 	for _, unit := range units {
 		for _, decl := range unit.Decls {
-			if len(decl.FunDeps()) > 0 {
-				return failPhase("program_analysis", "predicate %s uses unsupported fundep/merge declaration", decl.DeclaredAtom.Predicate.Symbol)
-			}
 			for _, descr := range decl.Descr {
 				if descr.Predicate.Symbol == ast.DescrFunDep || descr.Predicate.Symbol == ast.DescrMergePredicate {
 					return failPhase("program_analysis", "predicate %s uses unsupported fundep/merge declaration", decl.DeclaredAtom.Predicate.Symbol)

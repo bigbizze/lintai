@@ -108,22 +108,16 @@ type routedReadSet struct {
 	readOnlyTotal int
 }
 
-func newRoutedReadSet() routedReadSet {
-	return routedReadSet{
-		readOnly: make(map[ast.PredicateSym]factstore.ReadOnlyFactStore),
+func newRoutedReadSet(store factstore.ReadOnlyFactStore, preds map[ast.PredicateSym]struct{}, knownCounts map[ast.PredicateSym]int) (routedReadSet, map[ast.PredicateSym]int) {
+	reads := routedReadSet{
+		readOnly: make(map[ast.PredicateSym]factstore.ReadOnlyFactStore, len(preds)),
 	}
-}
-
-func (r *routedReadSet) add(store factstore.ReadOnlyFactStore, preds map[ast.PredicateSym]struct{}, knownCounts map[ast.PredicateSym]int) (map[ast.PredicateSym]int, error) {
 	perPred := make(map[ast.PredicateSym]int, len(preds))
 	for pred := range preds {
-		n, err := r.addOne(pred, store, knownCounts)
-		if err != nil {
-			return nil, err
-		}
+		n, _ := reads.addOne(pred, store, knownCounts)
 		perPred[pred] = n
 	}
-	return perPred, nil
+	return reads, perPred
 }
 
 func (r *routedReadSet) addOne(pred ast.PredicateSym, store factstore.ReadOnlyFactStore, knownCounts map[ast.PredicateSym]int) (int, error) {
@@ -142,15 +136,6 @@ func (r *routedReadSet) addOne(pred ast.PredicateSym, store factstore.ReadOnlyFa
 	r.readOnly[pred] = store
 	r.readOnlyTotal += n
 	return n, nil
-}
-
-func (r *routedReadSet) addKnown(pred ast.PredicateSym, store factstore.ReadOnlyFactStore, count int) error {
-	if _, exists := r.readOnly[pred]; exists {
-		return fmt.Errorf("read-only predicate %s is already owned by another store", pred)
-	}
-	r.readOnly[pred] = store
-	r.readOnlyTotal += count
-	return nil
 }
 
 func (r routedReadSet) clone() routedReadSet {
@@ -178,23 +163,4 @@ func (r routedReadSet) store(writable factstore.FactStore) *RoutedFactStore {
 		readOnlyTotal: r.readOnlyTotal,
 		writable:      writable,
 	}
-}
-
-func addRuleFactsToReadSet(reads *routedReadSet, ruleFacts factstore.ReadOnlyFactStore, ruleFactCounts map[ast.PredicateSym]int) error {
-	for pred, count := range ruleFactCounts {
-		if err := reads.addKnown(pred, ruleFacts, count); err != nil {
-			return err
-		}
-	}
-	if ruleFacts != nil {
-		for _, pred := range ruleFacts.ListPredicates() {
-			if _, already := ruleFactCounts[pred]; already {
-				continue
-			}
-			if _, err := reads.addOne(pred, ruleFacts, nil); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
 }

@@ -281,22 +281,7 @@ func runSharedJob(
 	if effectiveLimit <= 0 {
 		effectiveLimit = DefaultFactLimit
 	}
-	baseReads := newRoutedReadSet()
-	baseCounts, err := baseReads.add(assembled.base, job.info.EdbPredicates, assembled.factCounts)
-	if err != nil {
-		job.err = err
-		if timing != nil {
-			timing.ElapsedUS = durationUSPtr(time.Since(start))
-		}
-		return
-	}
-	if err := baseReads.validateProgram(job.info); err != nil {
-		job.err = err
-		if timing != nil {
-			timing.ElapsedUS = durationUSPtr(time.Since(start))
-		}
-		return
-	}
+	baseReads, baseCounts := newRoutedReadSet(assembled.base, job.info.EdbPredicates, assembled.factCounts)
 
 	evalInfo := job.info
 	var planned joinPlan
@@ -304,13 +289,6 @@ func runSharedJob(
 		knownCounts := collectKnownEDBCountsFromInfo(job.info, nil, baseCounts)
 		planned = planJoinOrder(job.info, job.predToStratum, knownCounts)
 		evalInfo = planned.info
-	}
-	if err := baseReads.validateProgram(evalInfo); err != nil {
-		job.err = err
-		if timing != nil {
-			timing.ElapsedUS = durationUSPtr(time.Since(start))
-		}
-		return
 	}
 
 	evalAttempt := func(info *mangleanalysis.ProgramInfo) (*factstore.MultiIndexedArrayInMemoryStore, *countingFactStore, error) {

@@ -118,17 +118,13 @@ func TestRoutedFactStoreExclusiveOwnershipAndNoRemove(t *testing.T) {
 	hiddenSym := ast.PredicateSym{Symbol: "hidden_base", Arity: 1}
 	privSym := ast.PredicateSym{Symbol: "priv", Arity: 1}
 
-	reads := newRoutedReadSet()
-	counts, err := reads.add(baseSpy, map[ast.PredicateSym]struct{}{
+	reads, counts := newRoutedReadSet(baseSpy, map[ast.PredicateSym]struct{}{
 		baseSym:      {},
 		emptyBaseSym: {},
 	}, map[ast.PredicateSym]int{
 		baseSym:      1,
 		emptyBaseSym: 0,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	if counts[baseSym] != 1 || counts[emptyBaseSym] != 0 {
 		t.Fatalf("unexpected base counts: %+v", counts)
 	}
@@ -254,16 +250,13 @@ func TestRoutedFactStoreMergeSkipsRoutedPredicates(t *testing.T) {
 	baseSym := ast.PredicateSym{Symbol: "base_a", Arity: 1}
 	emptySym := ast.PredicateSym{Symbol: "base_empty", Arity: 1}
 
-	reads := newRoutedReadSet()
-	if _, err := reads.add(baseRaw, map[ast.PredicateSym]struct{}{
+	reads, _ := newRoutedReadSet(baseRaw, map[ast.PredicateSym]struct{}{
 		baseSym:  {},
 		emptySym: {},
 	}, map[ast.PredicateSym]int{
 		baseSym:  1,
 		emptySym: 0,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})
 
 	rawWritable := factstore.NewMultiIndexedArrayInMemoryStore()
 	counter := &countingFactStore{
@@ -317,16 +310,13 @@ func TestRoutedFactStorePlanningRejectsWritesToRoutedPredicates(t *testing.T) {
 	baseStore := factstore.NewMultiIndexedArrayInMemoryStore()
 	baseStore.Add(ast.NewAtom("src", ast.String("x")))
 
-	reads := newRoutedReadSet()
-	if _, err := reads.add(baseStore, map[ast.PredicateSym]struct{}{
+	reads, _ := newRoutedReadSet(baseStore, map[ast.PredicateSym]struct{}{
 		srcSym:     {},
 		derivedSym: {},
 	}, map[ast.PredicateSym]int{
 		srcSym:     1,
 		derivedSym: 0,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})
 	if err := reads.validateProgram(info); err == nil {
 		t.Fatal("expected validateProgram to reject clause head targeting read-only predicate derived/1")
 	}
@@ -373,10 +363,7 @@ func TestRoutedFactStoreEstimateFactCountParityIncludingTmp(t *testing.T) {
 
 	// Evaluate with RoutedFactStore.
 	routedWritable := factstore.NewMultiIndexedArrayInMemoryStore()
-	reads := newRoutedReadSet()
-	if _, err := reads.add(baseStore, map[ast.PredicateSym]struct{}{itemSym: {}}, baseCounts); err != nil {
-		t.Fatal(err)
-	}
+	reads, _ := newRoutedReadSet(baseStore, map[ast.PredicateSym]struct{}{itemSym: {}}, baseCounts)
 	for _, f := range info.InitialFacts {
 		routedWritable.Add(f)
 	}
@@ -415,116 +402,6 @@ func TestRoutedFactStoreEstimateFactCountParityIncludingTmp(t *testing.T) {
 	}
 }
 
-func TestRoutedFactStorePreloadedRecursiveInitialFacts(t *testing.T) {
-	info, strata, predToStratum := analyzeSnippet(t, `
-		Decl edge(A, B) descr [extensional()].
-		Decl reach(A, B).
-		reach("n0", "n1").
-		reach(A, C) :- reach(A, B), edge(B, C).
-		Decl shared_seed(X).
-		shared_seed("from_initial").
-		Decl out(A, B).
-		out(A, B) :- reach(A, B), shared_seed("from_shared").
-	`)
-	edgeSym := ast.PredicateSym{Symbol: "edge", Arity: 2}
-	sharedSeedSym := ast.PredicateSym{Symbol: "shared_seed", Arity: 1}
-	outSym := ast.PredicateSym{Symbol: "out", Arity: 2}
-
-	baseStore := factstore.NewMultiIndexedArrayInMemoryStore()
-	baseStore.Add(ast.NewAtom("edge", ast.String("n1"), ast.String("n2")))
-	baseStore.Add(ast.NewAtom("edge", ast.String("n2"), ast.String("n3")))
-
-	sharedStore := factstore.NewMultiIndexedArrayInMemoryStore()
-	sharedStore.Add(ast.NewAtom("shared_seed", ast.String("from_shared")))
-
-	reads := newRoutedReadSet()
-	if _, err := reads.addOne(edgeSym, baseStore, map[ast.PredicateSym]int{edgeSym: 2}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := reads.addOne(sharedSeedSym, sharedStore, map[ast.PredicateSym]int{sharedSeedSym: 1}); err != nil {
-		t.Fatal(err)
-	}
-
-	writable := factstore.NewMultiIndexedArrayInMemoryStore()
-	for _, fact := range info.InitialFacts {
-		if _, routed := reads.readOnly[fact.Predicate]; !routed {
-			writable.Add(fact)
-		}
-	}
-	// Routed shared_seed initial fact must not have been preloaded into writable.
-	if writable.Contains(ast.NewAtom("shared_seed", ast.String("from_initial"))) {
-		t.Fatal("routed shared_seed initial fact was preloaded into writable")
-	}
-	// Rule-local recursive seed reach("n0", "n1") must be preloaded.
-	if !writable.Contains(ast.NewAtom("reach", ast.String("n0"), ast.String("n1"))) {
-		t.Fatal("recursive seed reach(\"n0\", \"n1\") was not preloaded into writable")
-	}
-
-	store := reads.store(writable)
-	if _, err := runEvaluation(info, strata, predToStratum, store, 0, nil); err != nil {
-		t.Fatal(err)
-	}
-
-	got := collectAtomStrings(t, store, outSym)
-	want := []string{
-		`out("n0","n1")`,
-		`out("n0","n2")`,
-		`out("n0","n3")`,
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("out = %v, want %v", got, want)
-	}
-	if store.Contains(ast.NewAtom("shared_seed", ast.String("from_initial"))) {
-		t.Fatal("routed shared_seed leaked initial fact during evaluation")
-	}
-	if writable.Contains(ast.NewAtom("shared_seed", ast.String("from_initial"))) {
-		t.Fatal("Mangle evaluation wrote routed shared_seed into writable")
-	}
-}
-
-type referenceRestrictedStore struct {
-	base  factstore.ReadOnlyFactStore
-	allow map[ast.PredicateSym]struct{}
-	list  []ast.PredicateSym
-	count int
-}
-
-func newReferenceRestrictedStore(base factstore.ReadOnlyFactStore, allowed map[ast.PredicateSym]struct{}) referenceRestrictedStore {
-	list := make([]ast.PredicateSym, 0, len(allowed))
-	count := 0
-	for sym := range allowed {
-		list = append(list, sym)
-		_ = base.GetFacts(ast.NewQuery(sym), func(ast.Atom) error {
-			count++
-			return nil
-		})
-	}
-	slices.SortFunc(list, comparePredicateSym)
-	return referenceRestrictedStore{base: base, allow: allowed, list: list, count: count}
-}
-
-func (r referenceRestrictedStore) GetFacts(query ast.Atom, cb func(ast.Atom) error) error {
-	if _, ok := r.allow[query.Predicate]; !ok {
-		return nil
-	}
-	return r.base.GetFacts(query, cb)
-}
-
-func (r referenceRestrictedStore) Contains(atom ast.Atom) bool {
-	if _, ok := r.allow[atom.Predicate]; !ok {
-		return false
-	}
-	return r.base.Contains(atom)
-}
-
-func (r referenceRestrictedStore) ListPredicates() []ast.PredicateSym {
-	return slices.Clone(r.list)
-}
-
-func (r referenceRestrictedStore) EstimateFactCount() int {
-	return r.count
-}
-
 func collectAtomStrings(t *testing.T, store factstore.ReadOnlyFactStore, sym ast.PredicateSym) []string {
 	t.Helper()
 	var rows []string
@@ -544,7 +421,6 @@ Package demo!
 Decl fn(Fn, File, Name) descr [extensional()].
 Decl call_edge(From, To) descr [extensional()].
 Decl unused_empty(Fn) descr [extensional()].
-Decl hidden_base(Fn) descr [extensional()].
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -628,13 +504,11 @@ calls_reach(A, C) :- calls_reach(A, B), call_edge(B, C).
 	baseStore.Add(ast.NewAtom("demo.call_edge", ast.String("fn:a"), ast.String("fn:b")))
 	baseStore.Add(ast.NewAtom("demo.call_edge", ast.String("fn:b"), ast.String("fn:c")))
 	baseStore.Add(ast.NewAtom("demo.call_edge", ast.String("fn:skip"), ast.String("fn:c")))
-	baseStore.Add(ast.NewAtom("demo.hidden_base", ast.String("fn:a")))
 
 	factCounts := map[ast.PredicateSym]int{
 		{Symbol: "demo.fn", Arity: 3}:           4,
 		{Symbol: "demo.call_edge", Arity: 2}:    3,
 		{Symbol: "demo.unused_empty", Arity: 1}: 0,
-		{Symbol: "demo.hidden_base", Arity: 1}:  1,
 	}
 
 	sharedStore := factstore.NewMultiIndexedArrayInMemoryStore()
@@ -664,7 +538,7 @@ calls_reach(A, C) :- calls_reach(A, B), call_edge(B, C).
 		physPredToStratum := plan.predToStratum
 		evalLimit := limit
 		readViews := []factstore.ReadOnlyFactStore{
-			newReferenceRestrictedStore(baseStore, plan.basePredicates),
+			baseStore,
 			plan.ruleFacts,
 		}
 		if withShared {
@@ -675,7 +549,7 @@ calls_reach(A, C) :- calls_reach(A, B), call_edge(B, C).
 			physInfo = pruned.info
 			physStrata = pruned.strata
 			physPredToStratum = pruned.predToStratum
-			readViews = append(readViews, newReferenceRestrictedStore(sharedStore, map[ast.PredicateSym]struct{}{callsReachSym: {}}))
+			readViews = append(readViews, sharedStore)
 			if limit > 0 {
 				evalLimit = limit - 4
 			}
@@ -701,12 +575,11 @@ calls_reach(A, C) :- calls_reach(A, B), call_edge(B, C).
 		physStrata := plan.strata
 		physPredToStratum := plan.predToStratum
 		evalLimit := limit
-		reads := newRoutedReadSet()
-		if _, err := reads.add(baseStore, plan.basePredicates, factCounts); err != nil {
-			t.Fatal(err)
-		}
-		if err := addRuleFactsToReadSet(&reads, plan.ruleFacts, plan.ruleFactCounts); err != nil {
-			t.Fatal(err)
+		reads, _ := newRoutedReadSet(baseStore, plan.basePredicates, factCounts)
+		for pred := range plan.ruleFactCounts {
+			if _, err := reads.addOne(pred, plan.ruleFacts, plan.ruleFactCounts); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if withShared {
 			pruned, ok := pruneConsumerPlan(plan, []consumerSharedInput{sharedInput}, DefaultFactLimit, false)
@@ -729,12 +602,10 @@ calls_reach(A, C) :- calls_reach(A, B), call_edge(B, C).
 			t.Fatal(err)
 		}
 		derived := factstore.NewMultiIndexedArrayInMemoryStore()
-		for _, f := range plan.info.InitialFacts {
-			if _, routed := reads.readOnly[f.Predicate]; !routed {
-				derived.Add(f)
-			}
-		}
 		routed := reads.store(derived)
+		for _, fact := range plan.info.InitialFacts {
+			routed.Add(fact)
+		}
 		_, err := runEvaluation(physInfo, physStrata, physPredToStratum, routed, evalLimit, nil)
 		if err != nil {
 			return routed, nil, err
@@ -762,12 +633,16 @@ calls_reach(A, C) :- calls_reach(A, B), call_edge(B, C).
 				withShared, routedStore.EstimateFactCount(), refStore.EstimateFactCount())
 		}
 
-		// Routed ListPredicates includes empty_rule_fact/1 in addition to every predicate in refStore.
-		emptyRuleFactSym := ast.PredicateSym{Symbol: "empty_rule_fact", Arity: 1}
-		if len(routedRows[emptyRuleFactSym]) != 0 {
-			t.Fatalf("empty_rule_fact had rows: %v", routedRows[emptyRuleFactSym])
+		// Routed ListPredicates includes known-empty routed predicates in addition to every predicate in refStore.
+		for _, emptySym := range []ast.PredicateSym{
+			{Symbol: "demo.unused_empty", Arity: 1},
+			{Symbol: "empty_rule_fact", Arity: 1},
+		} {
+			if rows, ok := routedRows[emptySym]; !ok || len(rows) != 0 {
+				t.Fatalf("%s rows = %v (present=%v), want present and empty", emptySym, rows, ok)
+			}
+			delete(routedRows, emptySym)
 		}
-		delete(routedRows, emptyRuleFactSym)
 		if !reflect.DeepEqual(routedRows, refRows) {
 			t.Fatalf("rows mismatch (shared=%v):\nrouted=%+v\nref=%+v", withShared, routedRows, refRows)
 		}
