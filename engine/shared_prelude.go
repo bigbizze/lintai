@@ -55,7 +55,7 @@ type prunedConsumerPlan struct {
 	info          *mangleanalysis.ProgramInfo
 	strata        []mangleanalysis.Nodeset
 	predToStratum map[ast.PredicateSym]int
-	readViews     []factstore.ReadOnlyFactStore
+	sharedStores  map[ast.PredicateSym]factstore.ReadOnlyFactStore
 	remaining     int
 	stratumMeta   []mergedStratumMeta
 	sharedCounts  map[ast.PredicateSym]int
@@ -82,6 +82,9 @@ func buildSharedJob(
 ) (*sharedJob, bool) {
 	catalogView, _ := catalogForRule(producers.sources, parse.SourceUnit{}, []string{root.Symbol})
 	if perr := checkPureTimeFunctions(catalogView); perr != nil {
+		return nil, false
+	}
+	if perr := checkFunDepsAndMergePredicates(catalogView); perr != nil {
 		return nil, false
 	}
 	info, err := mangleanalysis.Analyze(catalogView, nil)
@@ -278,7 +281,7 @@ func runSharedJob(
 	if effectiveLimit <= 0 {
 		effectiveLimit = DefaultFactLimit
 	}
-	baseView, baseCounts := newRestrictedFactStore(assembled.base, job.info.EdbPredicates, assembled.factCounts)
+	baseReads, baseCounts := newRoutedReadSet(assembled.base, job.info.EdbPredicates, assembled.factCounts)
 
 	evalInfo := job.info
 	var planned joinPlan
@@ -291,7 +294,7 @@ func runSharedJob(
 	evalAttempt := func(info *mangleanalysis.ProgramInfo) (*factstore.MultiIndexedArrayInMemoryStore, *countingFactStore, error) {
 		rawDerived := factstore.NewMultiIndexedArrayInMemoryStore()
 		counter := &countingFactStore{MultiIndexedArrayInMemoryStore: rawDerived, counts: make(map[ast.PredicateSym]int)}
-		store := factstore.NewMergedStore([]factstore.ReadOnlyFactStore{baseView}, counter)
+		store := baseReads.store(counter)
 		_, err := runEvaluation(info, job.strata, job.predToStratum, store, effectiveLimit, nil)
 		return rawDerived, counter, err
 	}
@@ -342,14 +345,13 @@ func pruneConsumerPlan(plan *rulePlan, inputs []consumerSharedInput, effectiveLi
 	sharedPreds := make(map[ast.PredicateSym]struct{})
 	predToSharedID := make(map[ast.PredicateSym]string)
 	predCounts := make(map[ast.PredicateSym]int)
-	readViews := make([]factstore.ReadOnlyFactStore, 0, len(inputs))
+	sharedStores := make(map[ast.PredicateSym]factstore.ReadOnlyFactStore)
 	sharedRows := 0
 
 	for _, input := range inputs {
 		if input.store == nil {
 			continue
 		}
-		assigned := make(map[ast.PredicateSym]struct{})
 		for sym := range input.predicates {
 			if _, needed := plan.info.IdbPredicates[sym]; !needed {
 				continue
@@ -358,16 +360,12 @@ func pruneConsumerPlan(plan *rulePlan, inputs []consumerSharedInput, effectiveLi
 				continue
 			}
 			sharedPreds[sym] = struct{}{}
-			assigned[sym] = struct{}{}
+			sharedStores[sym] = input.store
 			predToSharedID[sym] = input.id
 			if n, ok := input.counts[sym]; ok {
 				predCounts[sym] = n
 				sharedRows += n
 			}
-		}
-		if len(assigned) > 0 {
-			view, _ := newRestrictedFactStore(input.store, assigned, input.counts)
-			readViews = append(readViews, view)
 		}
 	}
 
@@ -466,7 +464,7 @@ func pruneConsumerPlan(plan *rulePlan, inputs []consumerSharedInput, effectiveLi
 		info:          &copied,
 		strata:        physStrata,
 		predToStratum: physPredToStratum,
-		readViews:     readViews,
+		sharedStores:  sharedStores,
 		remaining:     remaining,
 		stratumMeta:   stratumMeta,
 		sharedCounts:  predCounts,
