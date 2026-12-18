@@ -488,3 +488,307 @@ export default rule(%q).version(1).program(dl`+"`"+`
 		t.Fatalf("warning for test.calls-reach-one changed under sharing:\nshared: %v\nsingle: %q", sharedResult.Warnings, singleResult.Warnings[0])
 	}
 }
+
+func collectViolationMessages(t *testing.T, result Result) []string {
+	t.Helper()
+	got := make([]string, 0, len(result.Diagnostics))
+	for _, item := range result.Diagnostics {
+		if item.DiagnosticKind != diagnostics.KindArchitectureViolation {
+			t.Fatalf("unexpected non-violation diagnostic: %+v", item)
+		}
+		got = append(got, item.Message)
+	}
+	slices.Sort(got)
+	return got
+}
+
+func TestClosureWarningSingleFunctionFixture(t *testing.T) {
+	const oneFnSource = "export function only() {}\n"
+
+	result := runClosureRule(t, oneFnSource, `import { dl, rule } from "@lintai/sdk";
+export default rule("test.single-fn-warning").version(1).program(dl`+"`"+`
+	Decl target(Fn).
+	target(Fn) :- ts.fn(Fn, _, "only").
+
+	Decl violation(Fn).
+	violation(Fn) :- ts.calls_reach(Fn, Target), target(Target).
+`+"`"+`).report("violation").message(() => "reaches only");
+`)
+	if len(result.Diagnostics) != 0 {
+		t.Fatalf("expected zero diagnostics on 1-function fixture, got %+v", result.Diagnostics)
+	}
+	assertClosureWarning(t, result.Warnings, "test.single-fn-warning", "ts.calls_reach")
+}
+
+func TestClosureWarningReachesFromNoFalseWarning(t *testing.T) {
+	const tsSource = `export function cycA() { cycB(); }
+export function cycB() { cycA(); }
+export function selfLoop() { selfLoop(); }
+export function isolated() {}
+export function leaf() {}
+export function shared() { leaf(); }
+export function rootOne() { shared(); }
+export function rootTwo() { shared(); }
+`
+
+	t.Run("keepRoot true strict 1+ step with one-sided use emits no warning", func(t *testing.T) {
+		result := runClosureRule(t, tsSource, `import { dl, reachesFrom, rule } from "@lintai/sdk";
+export default rule("test.reaches-from-keep-root-strict").version(1).program(dl`+"`"+`
+	Decl entry(Fn).
+	entry(Fn) :- ts.fn(Fn, _, "rootOne").
+	entry(Fn) :- ts.fn(Fn, _, "isolated").
+	${reachesFrom({ root: "entry", edge: "ts.calls", out: "from_entry" })}
+	Decl violation(Fn).
+	violation(Fn) :- from_entry(Fn, Callee), ts.fn(Callee, _, "leaf").
+`+"`"+`).report("violation").message(() => "reaches leaf");
+`)
+		if len(result.Warnings) != 0 {
+			t.Fatalf("reachesFrom with keepRoot: true must not emit a closure warning, got %v", result.Warnings)
+		}
+		if len(result.Diagnostics) != 1 {
+			t.Fatalf("expected 1 violation for rootOne, got %+v", result.Diagnostics)
+		}
+	})
+
+	t.Run("keepRoot true includeRoot true with one-sided projection emits no warning", func(t *testing.T) {
+		result := runClosureRule(t, tsSource, `import { dl, reachesFrom, rule } from "@lintai/sdk";
+export default rule("test.reaches-from-keep-root-inclusive").version(1).program(dl`+"`"+`
+	Decl entry(Fn).
+	entry(Fn) :- ts.fn(Fn, _, "isolated").
+	entry(Fn) :- ts.fn(Fn, _, "rootOne").
+	${reachesFrom({ root: "entry", edge: "ts.calls", out: "from_entry", includeRoot: true, keepRoot: true })}
+	Decl violation(Fn, Name).
+	violation(Fn, Name) :- from_entry(_, Fn), ts.fn(Fn, _, Name).
+`+"`"+`).report("violation").message((row) => String(row.Name));
+`)
+		if len(result.Warnings) != 0 {
+			t.Fatalf("reachesFrom with keepRoot: true, includeRoot: true must not emit a closure warning, got %v", result.Warnings)
+		}
+		got := collectViolationMessages(t, result)
+		want := []string{"isolated", "leaf", "rootOne", "shared"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("keepRoot true strict 1+ step covers cycles, self-loops, isolated, and multiple roots", func(t *testing.T) {
+		result := runClosureRule(t, tsSource, `import { dl, reachesFrom, rule } from "@lintai/sdk";
+export default rule("test.reaches-from-graph").version(1).program(dl`+"`"+`
+	Decl entry(Fn).
+	entry(Fn) :- ts.fn(Fn, _, "cycA").
+	entry(Fn) :- ts.fn(Fn, _, "selfLoop").
+	entry(Fn) :- ts.fn(Fn, _, "isolated").
+	entry(Fn) :- ts.fn(Fn, _, "rootOne").
+	entry(Fn) :- ts.fn(Fn, _, "rootTwo").
+	${reachesFrom({ root: "entry", edge: "ts.calls", out: "from_entry" })}
+	Decl violation(Fn, RootName, NodeName).
+	violation(R, RootName, NodeName) :-
+		from_entry(R, N),
+		ts.fn(R, _, RootName),
+		ts.fn(N, _, NodeName).
+`+"`"+`).report("violation").message((row) => `+"`${row.RootName}->${row.NodeName}`"+`);
+`)
+		if len(result.Warnings) != 0 {
+			t.Fatalf("expected no warnings, got %v", result.Warnings)
+		}
+		got := collectViolationMessages(t, result)
+		want := []string{
+			"cycA->cycA",
+			"cycA->cycB",
+			"rootOne->leaf",
+			"rootOne->shared",
+			"rootTwo->leaf",
+			"rootTwo->shared",
+			"selfLoop->selfLoop",
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("keepRoot false with carry preserves strict 1+ step cycle reachability", func(t *testing.T) {
+		result := runClosureRule(t, tsSource, `import { dl, reachesFrom, rule } from "@lintai/sdk";
+export default rule("test.reaches-from-drop-root-carry").version(1).program(dl`+"`"+`
+	Decl entry(Fn, Tag).
+	entry(Fn, "cyc") :- ts.fn(Fn, _, "cycA").
+	entry(Fn, "self") :- ts.fn(Fn, _, "selfLoop").
+	entry(Fn, "iso") :- ts.fn(Fn, _, "isolated").
+	entry(Fn, "r1") :- ts.fn(Fn, _, "rootOne").
+	entry(Fn, "r2") :- ts.fn(Fn, _, "rootTwo").
+	${reachesFrom({ root: "entry", edge: "ts.calls", out: "reachable", keepRoot: false, carry: ["Tag"] })}
+	Decl violation(Fn, Name, Tag).
+	violation(N, Name, Tag) :- reachable(N, Tag), ts.fn(N, _, Name).
+`+"`"+`).report("violation").message((row) => `+"`${row.Tag}:${row.Name}`"+`);
+`)
+		if len(result.Warnings) != 0 {
+			t.Fatalf("expected no warnings, got %v", result.Warnings)
+		}
+		got := collectViolationMessages(t, result)
+		want := []string{
+			"cyc:cycA",
+			"cyc:cycB",
+			"r1:leaf",
+			"r1:shared",
+			"r2:leaf",
+			"r2:shared",
+			"self:selfLoop",
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+}
+
+func TestClosureWarningReachesTargetAndTypeReaches(t *testing.T) {
+	const callGraphSource = `export function cycA() { cycB(); }
+export function cycB() { cycA(); }
+export function selfLoop() { selfLoop(); }
+export function isolated() {}
+export function leaf() {}
+export function shared() { leaf(); }
+export function rootOne() { shared(); }
+export function rootTwo() { shared(); }
+`
+
+	t.Run("reachesTarget strict 1+ step covers cycles, self-loops, isolated seeds, and chains", func(t *testing.T) {
+		result := runClosureRule(t, callGraphSource, `import { dl, reachesTarget, rule } from "@lintai/sdk";
+export default rule("test.reaches-target-strict").version(1).program(dl`+"`"+`
+	Decl seed(Fn).
+	seed(Fn) :- ts.fn(Fn, _, "cycA").
+	seed(Fn) :- ts.fn(Fn, _, "selfLoop").
+	seed(Fn) :- ts.fn(Fn, _, "isolated").
+	seed(Fn) :- ts.fn(Fn, _, "leaf").
+	${reachesTarget({ seed: "seed", edge: "ts.calls", out: "calls_seed", includeSeed: false })}
+	Decl violation(Fn, Name).
+	violation(Fn, Name) :- calls_seed(Fn), ts.fn(Fn, _, Name).
+`+"`"+`).report("violation").message((row) => String(row.Name));
+`)
+		if len(result.Warnings) != 0 {
+			t.Fatalf("expected no warnings, got %v", result.Warnings)
+		}
+		got := collectViolationMessages(t, result)
+		want := []string{"cycA", "cycB", "rootOne", "rootTwo", "selfLoop", "shared"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("reachesTarget inclusive with carry and isolated seed", func(t *testing.T) {
+		result := runClosureRule(t, callGraphSource, `import { dl, reachesTarget, rule } from "@lintai/sdk";
+export default rule("test.reaches-target-inclusive-carry").version(1).program(dl`+"`"+`
+	Decl seed(Fn, Reason).
+	seed(Fn, "iso") :- ts.fn(Fn, _, "isolated").
+	seed(Fn, "leaf") :- ts.fn(Fn, _, "leaf").
+	${reachesTarget({ seed: "seed", edge: "ts.calls", out: "reaches_seed", carry: ["Reason"] })}
+	Decl violation(Fn, Name, Reason).
+	violation(Fn, Name, R) :- reaches_seed(Fn, R), ts.fn(Fn, _, Name).
+`+"`"+`).report("violation").message((row) => `+"`${row.Name}:${row.Reason}`"+`);
+`)
+		if len(result.Warnings) != 0 {
+			t.Fatalf("expected no warnings, got %v", result.Warnings)
+		}
+		got := collectViolationMessages(t, result)
+		want := []string{"isolated:iso", "leaf:leaf", "rootOne:leaf", "rootTwo:leaf", "shared:leaf"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("reachesTarget accepts qualified ts.type_child edge", func(t *testing.T) {
+		result := runClosureRule(t, `export interface Inner { leak: any; }
+export interface Outer { inner: Inner; }
+export interface Clean { ok: string; }
+export function dirtyFn(x: Outer) { return x; }
+export function cleanFn(x: Clean) { return x; }
+`, `import { dl, reachesTarget, rule } from "@lintai/sdk";
+export default rule("test.reaches-target-type-child").version(1).program(dl`+"`"+`
+	Decl is_any(Type).
+	is_any(T) :- ts.type_kind(T, /any).
+	${reachesTarget({ seed: "is_any", edge: "ts.type_child", out: "reaches_any" })}
+	Decl violation(Fn, Name).
+	violation(Fn, Name) :-
+		ts.fn(Fn, _, Name),
+		ts.fn_signature(Fn, Sig),
+		ts.signature_param(Sig, _, T),
+		reaches_any(T).
+`+"`"+`).report("violation").message((row) => String(row.Name));
+`)
+		if len(result.Warnings) != 0 {
+			t.Fatalf("expected no warnings, got %v", result.Warnings)
+		}
+		got := collectViolationMessages(t, result)
+		want := []string{"dirtyFn"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("typeReaches public vs hidden properties keeps dual-path public children visible", func(t *testing.T) {
+		const visibilitySource = `export class PrivateOnly {
+	private secret: any;
+	public ok: string = "";
+}
+export class ProtectedOnly {
+	protected internal: any;
+	public ok: string = "";
+}
+export class HiddenAndPublicProp {
+	private secret: any;
+	public exposed: any;
+}
+export class HiddenAndTypeArg<T> {
+	private secret: T;
+	constructor(x: T) { this.secret = x; }
+}
+export function privateOnlyFn(x: PrivateOnly) { return x; }
+export function protectedOnlyFn(x: ProtectedOnly) { return x; }
+export function hiddenAndPublicPropFn(x: HiddenAndPublicProp) { return x; }
+export function hiddenAndTypeArgFn(x: HiddenAndTypeArg<any>) { return x; }
+`
+		publicResult := runClosureRule(t, visibilitySource, `import { dl, rule } from "@lintai/sdk";
+import { typeReaches } from "@lintai/sdk/ts";
+export default rule("test.type-reaches-dual-path-public").version(1).program(dl`+"`"+`
+	Decl is_any(Type).
+	is_any(T) :- ts.type_kind(T, /any).
+	${typeReaches({ seed: "is_any", out: "reaches_any" })}
+	Decl violation(Fn, Name).
+	violation(Fn, Name) :-
+		ts.fn(Fn, _, Name),
+		ts.fn_signature(Fn, Sig),
+		ts.signature_param(Sig, _, T),
+		reaches_any(T).
+`+"`"+`).report("violation").message((row) => String(row.Name));
+`)
+		if len(publicResult.Warnings) != 0 {
+			t.Fatalf("expected no warnings, got %v", publicResult.Warnings)
+		}
+		gotPublic := collectViolationMessages(t, publicResult)
+		wantPublic := []string{"hiddenAndPublicPropFn", "hiddenAndTypeArgFn"}
+		if !slices.Equal(gotPublic, wantPublic) {
+			t.Fatalf("public mode got %v, want %v", gotPublic, wantPublic)
+		}
+
+		allResult := runClosureRule(t, visibilitySource, `import { dl, rule } from "@lintai/sdk";
+import { typeReaches } from "@lintai/sdk/ts";
+export default rule("test.type-reaches-dual-path-all").version(1).program(dl`+"`"+`
+	Decl is_any(Type).
+	is_any(T) :- ts.type_kind(T, /any).
+	${typeReaches({ seed: "is_any", out: "reaches_any", properties: "all" })}
+	Decl violation(Fn, Name).
+	violation(Fn, Name) :-
+		ts.fn(Fn, _, Name),
+		ts.fn_signature(Fn, Sig),
+		ts.signature_param(Sig, _, T),
+		reaches_any(T).
+`+"`"+`).report("violation").message((row) => String(row.Name));
+`)
+		if len(allResult.Warnings) != 0 {
+			t.Fatalf("expected no warnings, got %v", allResult.Warnings)
+		}
+		gotAll := collectViolationMessages(t, allResult)
+		wantAll := []string{"hiddenAndPublicPropFn", "hiddenAndTypeArgFn", "privateOnlyFn", "protectedOnlyFn"}
+		if !slices.Equal(gotAll, wantAll) {
+			t.Fatalf("all mode got %v, want %v", gotAll, wantAll)
+		}
+	})
+}
