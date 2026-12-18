@@ -35,13 +35,6 @@ func (e *extractor) callSourceFor(node *ast.Node, currentFunction *functionState
 	return callSource{key: relative, name: relative, path: relative, module: true}
 }
 
-func (source callSource) siteKey() string {
-	if source.reason != "" {
-		return source.path + "::unsupported"
-	}
-	return source.key
-}
-
 // collectCall records one fact for a call or new expression: a call edge to
 // a collected function, an external call, or an unresolved call.
 func (e *extractor) collectCall(source callSource, node *ast.Node, origin observationOrigin, fileState *fileWalkState) {
@@ -85,7 +78,7 @@ func (e *extractor) recordRuntimeCall(source callSource, node *ast.Node, fileSta
 					return e.recordUnresolvedCall(source, node)
 				}
 				e.externalCalls = append(e.externalCalls, external)
-				e.collectEscapingCallbacks(source, file, node)
+				e.collectEscapingCallbacks(source, node)
 				return external.SemanticKey
 			}
 		}
@@ -134,7 +127,7 @@ func (e *extractor) invokesFunctionValue(node *ast.Node, external ExternalCall) 
 }
 
 // collectEscapingCallbacks records only positive direct transfer evidence.
-func (e *extractor) collectEscapingCallbacks(source callSource, file *ast.SourceFile, node *ast.Node) {
+func (e *extractor) collectEscapingCallbacks(source callSource, node *ast.Node) {
 	if ast.IsTaggedTemplateExpression(node) {
 		return
 	}
@@ -170,11 +163,6 @@ func (e *extractor) collectEscapingCallbacks(source callSource, file *ast.Source
 			e.recordParameterEscape(source, value, site)
 		}
 	}
-}
-
-// isPlainValue reports a literal, which is never a function.
-func isPlainValue(node *ast.Node) bool {
-	return isLiteralValue(node) || ast.IsObjectLiteralExpression(node) || ast.IsArrayLiteralExpression(node)
 }
 
 // isLiteralValue reports a literal that runs no code.
@@ -232,7 +220,7 @@ func (e *extractor) recordUnresolvedCall(source callSource, node *ast.Node) stri
 	if e.demand.has(DemandParameterUses) {
 		e.recordParameterCall(source, node, semanticKey)
 	}
-	e.collectEscapingCallbacks(source, file, node)
+	e.collectEscapingCallbacks(source, node)
 	return semanticKey
 }
 
@@ -429,14 +417,6 @@ func calleeOf(node *ast.Node) *ast.Node {
 	return node.Expression()
 }
 
-func calleeNameNode(node *ast.Node) *ast.Node {
-	callee := ast.SkipParentheses(calleeOf(node))
-	if ast.IsPropertyAccessExpression(callee) {
-		return callee.Name().AsNode()
-	}
-	return callee
-}
-
 // resolveCallTarget uses the value being called, not the signature alone, to
 // identify a workspace function. A signature can describe a mutable binding
 // or just one branch of a conditional expression.
@@ -532,18 +512,11 @@ func (e *extractor) externalCallFor(source callSource, callee *ast.Symbol, decl 
 	}, true
 }
 
-// externalModuleName names the module that declares an external
-// declaration: the name of an enclosing declare module "x" block, "lib" for
+// externalModule returns the origin kind and module name of an external
+// declaration (the name of an enclosing declare module "x" block, "lib" for
 // the default library, the package name for node_modules, or the
-// workspace-relative path of a declaration file. It returns "" for
-// declarations in workspace source files.
-func (e *extractor) externalModuleName(decl *ast.Node) string {
-	_, name := e.externalModule(decl)
-	return name
-}
-
-// externalModule returns the origin kind and the externalModuleName of a
-// declaration, or "" and "" for a declaration in a workspace source file.
+// workspace-relative path of a declaration file), or "" and "" for a
+// declaration in a workspace source file.
 func (e *extractor) externalModule(decl *ast.Node) (string, string) {
 	for parent := decl.Parent; parent != nil; parent = parent.Parent {
 		if ast.IsModuleDeclaration(parent) && ast.IsStringLiteral(parent.Name()) {

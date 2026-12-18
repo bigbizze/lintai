@@ -107,7 +107,7 @@ function exercise(cap: Capabilities, other: Other, inline: Inline, getter: Gette
 	}
 	owner := plan.programs[0]
 	partial, err := buildSnapshotForGroup(context.Background(), host, root, files,
-		owner.group, owner.prepared, nil, nil, configs, nil, nil, timing,
+		owner.group, owner.prepared, nil, nil, nil, nil, timing,
 		demandForRelations(nil), nil, ProgramExtractionState{plan: plan, owner: owner})
 	if err != nil {
 		t.Fatal(err)

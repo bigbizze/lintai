@@ -47,7 +47,7 @@ func TestEmptyNonNilDemandStillCollectsModulesDirectivesParseErrorsAndCompilerIn
 	var visits semanticOperationVisits
 	attempt, err := buildSnapshotAttempt(context.Background(), BuildSnapshotRequest{
 		WorkspaceRoot: root, Files: files, RequestedRelations: []string{},
-	}, &snapshotExtraction{}, &visits)
+	}, nil, &visits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +92,7 @@ export function run() {
 		var visits semanticOperationVisits
 		snap, err := buildSnapshotAttempt(context.Background(), BuildSnapshotRequest{
 			WorkspaceRoot: root, Files: files, RequestedRelations: relations,
-		}, &snapshotExtraction{}, &visits)
+		}, nil, &visits)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -148,7 +148,7 @@ export const memoized = memo((value: number) => value);`})
 		var visits semanticOperationVisits
 		snapshot, err := buildSnapshotAttempt(context.Background(), BuildSnapshotRequest{
 			WorkspaceRoot: root, Files: files, RequestedRelations: relations, AmbientMatchers: testAmbientMatchers(),
-		}, &snapshotExtraction{}, &visits)
+		}, nil, &visits)
 		if err != nil {
 			t.Fatal(err)
 		}

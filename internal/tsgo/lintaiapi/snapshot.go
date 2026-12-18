@@ -105,7 +105,7 @@ type extractor struct {
 // auxiliary extractors.
 type SharedExtractionState struct {
 	sourceDigests    map[string]string
-	extraction       *snapshotExtraction
+	file             string
 	trackingCache    map[string]TrackingSupport
 	trackingPrevious map[string]TrackingSupport
 }
@@ -115,7 +115,12 @@ func (s *SharedExtractionState) withFile(file string, extract func()) {
 		extract()
 		return
 	}
-	s.extraction.withFile(file, extract)
+	previous := s.file
+	s.file = file
+	extract()
+	// Leave the current file in place when extract panics, for the recovery
+	// boundary to report. Restore it on a normal return, including nesting.
+	s.file = previous
 }
 
 // ProgramExtractionState holds state owned by one ordinary program and is never
@@ -139,25 +144,6 @@ type semanticOperationVisits struct {
 	parameterIndex, argumentBindings                                         int
 
 	parameterBindings, declarationInitializers int
-}
-
-// snapshotExtraction belongs to one BuildSnapshot call, so concurrent
-// extractions cannot overwrite each other's panic context.
-type snapshotExtraction struct {
-	file string
-}
-
-func (s *snapshotExtraction) withFile(file string, extract func()) {
-	if s == nil {
-		extract()
-		return
-	}
-	previous := s.file
-	s.file = file
-	extract()
-	// Leave the current file in place when extract panics, for the recovery
-	// boundary to report. Restore it on a normal return, including nesting.
-	s.file = previous
 }
 
 type observationOrigin struct {
@@ -203,8 +189,8 @@ var ErrExtractionPanic = errors.New("TypeScript extraction panic")
 // BuildSnapshot performs one compiler extraction and returns detached evidence
 // for the inputs it observed. The producer validates that evidence before reuse.
 func BuildSnapshot(ctx context.Context, req BuildSnapshotRequest) (*Snapshot, error) {
-	snapshot, err := runSnapshotAttempt(func(extraction *snapshotExtraction) (*Snapshot, error) {
-		return buildSnapshotAttempt(ctx, req, extraction, nil)
+	snapshot, err := runSnapshotAttempt(func(shared *SharedExtractionState) (*Snapshot, error) {
+		return buildSnapshotAttempt(ctx, req, shared, nil)
 	})
 	if err != nil {
 		return nil, err
@@ -233,22 +219,22 @@ func BuildSnapshot(ctx context.Context, req BuildSnapshotRequest) (*Snapshot, er
 	return snapshot, nil
 }
 
-func runSnapshotAttempt(attempt func(*snapshotExtraction) (*Snapshot, error)) (snapshot *Snapshot, err error) {
-	extraction := &snapshotExtraction{}
+func runSnapshotAttempt(attempt func(*SharedExtractionState) (*Snapshot, error)) (snapshot *Snapshot, err error) {
+	shared := &SharedExtractionState{}
 	defer func() {
 		if value := recover(); value != nil {
 			snapshot = nil
-			if extraction.file != "" {
-				err = fmt.Errorf("%w in %q: %v", ErrExtractionPanic, extraction.file, value)
+			if shared.file != "" {
+				err = fmt.Errorf("%w in %q: %v", ErrExtractionPanic, shared.file, value)
 			} else {
 				err = fmt.Errorf("%w: %v", ErrExtractionPanic, value)
 			}
 		}
 	}()
-	return attempt(extraction)
+	return attempt(shared)
 }
 
-func buildSnapshotAttempt(ctx context.Context, req BuildSnapshotRequest, extraction *snapshotExtraction, visits *semanticOperationVisits) (*Snapshot, error) {
+func buildSnapshotAttempt(ctx context.Context, req BuildSnapshotRequest, shared *SharedExtractionState, visits *semanticOperationVisits) (*Snapshot, error) {
 	started := time.Now()
 	timing := &extractTiming{}
 	workspaceRoot, err := normalizeAbsPath(req.WorkspaceRoot)
@@ -308,19 +294,19 @@ func buildSnapshotAttempt(ctx context.Context, req BuildSnapshotRequest, extract
 	demand := demandForRelations(req.RequestedRelations)
 	merged.SourceDigests = make(map[string]string)
 	merged.trackingCache = req.trackingCache
-	shared := &SharedExtractionState{
-		sourceDigests:    merged.SourceDigests,
-		extraction:       extraction,
-		trackingCache:    req.trackingCache,
-		trackingPrevious: req.trackingPrevious,
+	if shared == nil {
+		shared = &SharedExtractionState{}
 	}
+	shared.sourceDigests = merged.SourceDigests
+	shared.trackingCache = req.trackingCache
+	shared.trackingPrevious = req.trackingPrevious
 	for _, owner := range plan.programs {
 		programState := ProgramExtractionState{
 			plan:   plan,
 			owner:  owner,
 			visits: visits,
 		}
-		partial, err := buildSnapshotForGroup(ctx, host, workspaceRoot, files, owner.group, owner.prepared, req.AmbientMatchers, sourceEntries, configs, auxiliary, entryResolutions, timing, demand, shared, programState)
+		partial, err := buildSnapshotForGroup(ctx, host, workspaceRoot, files, owner.group, owner.prepared, req.AmbientMatchers, sourceEntries, auxiliary, entryResolutions, timing, demand, shared, programState)
 		if err != nil {
 			return nil, err
 		}
@@ -338,7 +324,7 @@ func buildSnapshotAttempt(ctx context.Context, req BuildSnapshotRequest, extract
 	return merged, nil
 }
 
-func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, workspaceRoot string, requestedFiles []string, group configGroup, prepared groupProgram, ambientMatchers []AmbientMatcher, sourceEntries []configuredSourceEntry, configs *configCache, auxiliary *auxiliarySourcePrograms, resolutions *sourceEntryResolutions, timing *extractTiming, demand DemandMask, shared *SharedExtractionState, programState ProgramExtractionState) (*validatedContribution, error) {
+func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, workspaceRoot string, requestedFiles []string, group configGroup, prepared groupProgram, ambientMatchers []AmbientMatcher, sourceEntries []configuredSourceEntry, auxiliary *auxiliarySourcePrograms, resolutions *sourceEntryResolutions, timing *extractTiming, demand DemandMask, shared *SharedExtractionState, programState ProgramExtractionState) (*validatedContribution, error) {
 	program, resolver := prepared.program, prepared.resolver
 	checkerStarted := time.Now()
 	typeChecker, done := program.GetTypeChecker(ctx)

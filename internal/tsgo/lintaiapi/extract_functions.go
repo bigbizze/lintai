@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/bigbizze/lintai/internal/tsgo/internal/ast"
-	"github.com/bigbizze/lintai/internal/tsgo/internal/checker"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/scanner"
 )
 
@@ -342,18 +341,6 @@ func (e *extractor) functionTypes(node *ast.Node, origin observationOrigin) (str
 		parameterTypes = append(parameterTypes, e.emitFunctionType(e.checker.GetTypeAtLocation(parameter.AsNode()), origin))
 	}
 	return returnType, parameterTypes
-}
-
-func (e *extractor) renderTypeText(t *checker.Type, enclosing *ast.Node) string {
-	if t == nil {
-		return ""
-	}
-	return e.checker.TypeToStringEx(
-		t,
-		enclosing,
-		checker.TypeFormatFlagsNoTruncation|checker.TypeFormatFlagsUseAliasDefinedOutsideCurrentScope,
-		nil,
-	)
 }
 
 func functionMetaForNode(node *ast.Node) *functionMeta {
