@@ -25,7 +25,6 @@ func (e *extractor) partialSnapshot(modules []Module, directives []ModuleDirecti
 		siteConflict:                e.siteConflict,
 		Tracking:                    e.tracking,
 		trackingKeyBuilds:           e.trackingKeyBuilds,
-		trackingConflict:            e.trackingConflict,
 		typeStructureVisits:         e.typeStructureVisits,
 		callDeclarationObservations: e.callDeclarationObservations,
 		Modules:                     modules,
@@ -209,9 +208,6 @@ func mergeSnapshot(into *Snapshot, contribution *validatedContribution) error {
 	partial := contribution.Snapshot
 	if partial.siteConflict != "" {
 		into.siteConflict = partial.siteConflict
-	}
-	if partial.trackingConflict != "" {
-		into.trackingConflict = partial.trackingConflict
 	}
 	siteIndex := make(map[string]SourceSite, len(into.Sites))
 	for _, site := range into.Sites {

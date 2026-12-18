@@ -23,7 +23,6 @@ type extractor struct {
 	siteConflict                string
 	tracking                    map[string]TrackingSupport
 	trackingKeyBuilds           int
-	trackingConflict            string
 	sourceFileDigests           map[*ast.SourceFile]string
 	sourceFilePaths             map[*ast.SourceFile]*sourceFilePath
 	callDeclarationObservations []callDeclarationObservation
