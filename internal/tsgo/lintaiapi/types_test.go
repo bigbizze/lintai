@@ -15,6 +15,7 @@ import (
 	"github.com/bigbizze/lintai/internal/tsgo/internal/compiler"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/tspath"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/vfs/osvfs"
+	"github.com/bigbizze/lintai/observe"
 )
 
 type typeIndex struct {
@@ -206,7 +207,7 @@ calculate({ value: "ok", nested: { count: 1 } });
 		t.Fatalf("metadata differs: full=%v metadata=%v", metadataFields(full), metadataFields(metadata))
 	}
 	hasMapInput := func(snapshot *Snapshot) bool {
-		return slices.ContainsFunc(snapshot.CompilerInputs, func(input CompilerObservation) bool {
+		return slices.ContainsFunc(snapshot.CompilerInputs, func(input observe.Record) bool {
 			return strings.HasSuffix(input.Path, "/dist/generated.d.ts.map")
 		})
 	}
