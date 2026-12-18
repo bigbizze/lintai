@@ -58,19 +58,6 @@ export type ReachesTargetOptions = {
 	readonly carry?: readonly string[];
 };
 
-export type InternalReachesTargetOptions = {
-	readonly helper: string;
-	readonly seed: unknown;
-	readonly edge: unknown;
-	readonly out: unknown;
-	readonly includeSeed?: unknown;
-	readonly carry?: unknown;
-	readonly nodeColumn?: "Node" | "Type";
-	readonly parentVar?: string;
-	readonly childVar?: string;
-	readonly allowInternalEdge?: boolean;
-};
-
 export function show(value: unknown): string {
 	if (typeof value === "string") return JSON.stringify(value);
 	if (value === null) return "null";
@@ -103,22 +90,18 @@ export function inputPredicateName(helper: string, option: string, value: unknow
 	return value;
 }
 
-function internalEdgePredicateName(helper: string, option: string, value: unknown): string {
-	if (typeof value !== "string" || !inputPredicatePattern.test(value)) {
-		throw new TypeError(
-			`${helper}: option ${option} must be a predicate name that matches ${inputPredicatePattern}, got ${show(value)}`,
-		);
-	}
-	return value;
-}
-
 function booleanOption(helper: string, option: string, value: unknown, fallback: boolean): boolean {
 	if (value === undefined) return fallback;
 	if (typeof value === "boolean") return value;
 	throw new TypeError(`${helper}: option ${option} must be a boolean, got ${show(value)}`);
 }
 
-function rejectOutputAlias(helper: string, out: string, inputOption: string, input: string): void {
+export function rejectOutputAlias(
+	helper: string,
+	out: string,
+	inputOption: string,
+	input: string,
+): void {
 	if (out === input) {
 		throw new TypeError(
 			`${helper}: option out must not match option ${inputOption} (${JSON.stringify(out)})`,
@@ -193,28 +176,23 @@ export function reachesFrom(options: ReachesFromOptions): Fragment {
 	return fragment([`Decl ${out}(${declArgs.join(", ")}).`, baseClause, recClause]);
 }
 
-export function buildReachesTarget(options: InternalReachesTargetOptions): Fragment {
-	const helper = options.helper;
-	const seed = inputPredicateName(helper, "seed", options.seed);
-	const edge = options.allowInternalEdge
-		? internalEdgePredicateName(helper, "edge", options.edge)
-		: inputPredicateName(helper, "edge", options.edge);
-	const out = outputPredicateName(helper, "out", options.out);
-	rejectOutputAlias(helper, out, "seed", seed);
-	rejectOutputAlias(helper, out, "edge", edge);
-	const includeSeed = booleanOption(helper, "includeSeed", options.includeSeed, true);
-	const carry = carryColumns(helper, options.carry);
-	const nodeColumn = options.nodeColumn ?? "Node";
-	const parentVar = options.parentVar ?? "P";
-	const childVar = options.childVar ?? "C";
+export function buildReachesTarget(
+	seed: string,
+	edge: string,
+	out: string,
+	includeSeed: boolean,
+	carry: readonly string[],
+	nodeColumn = "Node",
+	parentVar = "P",
+): Fragment {
 	const clauseVars = carry.map((_, index) => `V${index + 1}`);
 	const declArgs = [nodeColumn, ...carry].join(", ");
 	const parentArgs = [parentVar, ...clauseVars].join(", ");
-	const childArgs = [childVar, ...clauseVars].join(", ");
+	const childArgs = ["C", ...clauseVars].join(", ");
 	const baseClause = includeSeed
 		? `${out}(${parentArgs}) :- ${seed}(${parentArgs}).`
-		: `${out}(${parentArgs}) :- ${seed}(${childArgs}), ${edge}(${parentVar}, ${childVar}).`;
-	const recClause = `${out}(${parentArgs}) :- ${out}(${childArgs}), ${edge}(${parentVar}, ${childVar}).`;
+		: `${out}(${parentArgs}) :- ${seed}(${childArgs}), ${edge}(${parentVar}, C).`;
+	const recClause = `${out}(${parentArgs}) :- ${out}(${childArgs}), ${edge}(${parentVar}, C).`;
 	return fragment([`Decl ${out}(${declArgs}).`, baseClause, recClause]);
 }
 
@@ -225,12 +203,12 @@ export function buildReachesTarget(options: InternalReachesTargetOptions): Fragm
 export function reachesTarget(options: ReachesTargetOptions): Fragment {
 	const helper = "reachesTarget";
 	const given = readOptions(helper, options);
-	return buildReachesTarget({
-		helper,
-		seed: given.seed,
-		edge: given.edge,
-		out: given.out,
-		includeSeed: given.includeSeed,
-		carry: given.carry,
-	});
+	const seed = inputPredicateName(helper, "seed", given.seed);
+	const edge = inputPredicateName(helper, "edge", given.edge);
+	const out = outputPredicateName(helper, "out", given.out);
+	rejectOutputAlias(helper, out, "seed", seed);
+	rejectOutputAlias(helper, out, "edge", edge);
+	const includeSeed = booleanOption(helper, "includeSeed", given.includeSeed, true);
+	const carry = carryColumns(helper, given.carry);
+	return buildReachesTarget(seed, edge, out, includeSeed, carry);
 }

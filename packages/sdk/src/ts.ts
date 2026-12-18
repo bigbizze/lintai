@@ -1,10 +1,12 @@
 import { type Fragment, type Name, dl } from "./index.js";
 import {
 	buildReachesTarget,
+	carryColumns,
 	fragment,
 	inputPredicateName,
 	outputPredicateName,
 	readOptions,
+	rejectOutputAlias,
 	show,
 } from "./reach.js";
 
@@ -210,19 +212,10 @@ export function typeReaches(options: TypeReachesOptions): Fragment {
 	const seed = inputPredicateName(helper, "seed", given.seed);
 	const out = outputPredicateName(helper, "out", given.out);
 	const properties = typePropertiesMode(helper, given.properties);
+	rejectOutputAlias(helper, out, "seed", seed);
+	const carry = carryColumns(helper, given.carry);
 	const edge = properties === "all" ? "ts.type_child" : `${out}__child`;
-	const target = buildReachesTarget({
-		helper,
-		seed,
-		edge,
-		out,
-		includeSeed: true,
-		carry: given.carry,
-		nodeColumn: "Type",
-		parentVar: "T",
-		childVar: "C",
-		allowInternalEdge: properties === "public",
-	});
+	const target = buildReachesTarget(seed, edge, out, true, carry, "Type", "T");
 	if (properties === "all") {
 		return target;
 	}

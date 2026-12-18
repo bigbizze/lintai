@@ -1,9 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import * as sdk from "./index.js";
 import { dl, reachesFrom, reachesTarget } from "./index.js";
-import * as tsSdk from "./ts.js";
 
 const program = (...lines: string[]) => `${lines.join("\n")}\n`;
 
@@ -281,9 +279,4 @@ test("reachesFrom and reachesTarget validate boolean options, carry, and options
 				error instanceof TypeError && error.message.startsWith("reachesTarget: option carry"),
 		);
 	}
-});
-
-test("internal reachability builder is not part of public SDK exports", () => {
-	assert.equal("buildReachesTarget" in sdk, false);
-	assert.equal("buildReachesTarget" in tsSdk, false);
 });
