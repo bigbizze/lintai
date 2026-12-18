@@ -500,7 +500,7 @@ func pickNextCandidate(positives []posCandidate, used []bool, bound map[ast.Vari
 		if m.tier < bestTier {
 			bestTier = m.tier
 			best = m
-		} else if m.tier == bestTier && m.hasCount == best.hasCount && (bestTier != 3 || best.hasCount) && compareStepMetrics(m, best) < 0 {
+		} else if m.tier == bestTier && (m.hasCount == best.hasCount || bestTier == 1) && (bestTier != 3 || best.hasCount) && compareStepMetrics(m, best) < 0 {
 			best = m
 		}
 	}

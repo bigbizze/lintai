@@ -282,27 +282,41 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 	physInfo := plan.info
 	physStrata := plan.strata
 	physPredToStratum := plan.predToStratum
-	evalLimit := options.factLimit
 	activeReads := baseReadSet
 	usedShared := false
+	catalogRows := 0
 	var stratumMeta []mergedStratumMeta
 	var sharedCounts map[ast.PredicateSym]int
 
-	if pruned, ok := pruneConsumerPlan(plan, options.shared, effectiveLimit, options.timing != nil); ok {
+	if pruned, ok := pruneConsumerPlan(plan, options.shared, options.timing != nil); ok {
 		sharedReads := baseReadSet.clone()
 		for sym, readStore := range pruned.sharedStores {
 			if _, err := sharedReads.addOne(sym, readStore, pruned.sharedCounts); err != nil {
 				return nil, failPhase("program_analysis", "%v", err)
 			}
 		}
+		if err := sharedReads.validateProgram(pruned.info); err != nil {
+			return nil, failPhase("program_analysis", "%v", err)
+		}
 		usedShared = true
 		physInfo = pruned.info
 		physStrata = pruned.strata
 		physPredToStratum = pruned.predToStratum
-		evalLimit = pruned.remaining
+		catalogRows = pruned.catalogRows
 		activeReads = sharedReads
 		stratumMeta = pruned.stratumMeta
 		sharedCounts = pruned.sharedCounts
+	}
+
+	var evalStart time.Time
+	if options.timing != nil {
+		evalStart = time.Now()
+	}
+	if catalogRows > effectiveLimit {
+		if options.timing != nil {
+			options.timing.EvaluationUS = durationUSPtr(time.Since(evalStart))
+		}
+		return nil, failPhase("evaluation", "fact size limit reached %d > %d", catalogRows, effectiveLimit)
 	}
 
 	evalInfo := physInfo
@@ -316,7 +330,7 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 		evalInfo = planned.info
 	}
 
-	newAttemptStore := func(reads routedReadSet) (*RoutedFactStore, *countingFactStore) {
+	newAttemptStore := func(reads routedReadSet) (*RoutedFactStore, *factstore.MultiIndexedArrayInMemoryStore, int, *countingFactStore) {
 		rawDerived := factstore.NewMultiIndexedArrayInMemoryStore()
 		var derived factstore.FactStore = rawDerived
 		var counter *countingFactStore
@@ -331,41 +345,47 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 		for _, fact := range plan.info.InitialFacts {
 			store.Add(fact)
 		}
-		return store, counter
+		return store, rawDerived, rawDerived.EstimateFactCount(), counter
 	}
 
-	store, counter := newAttemptStore(activeReads)
-	var evalStart time.Time
+	store, rawDerived, initialWritableRows, counter := newAttemptStore(activeReads)
 	if options.timing != nil {
 		evalStart = time.Now()
 	}
-	stats, evaluationErr := runEvaluation(evalInfo, physStrata, physPredToStratum, store, evalLimit, options.beforeEvaluation)
+	stats, evaluationErr := runEvaluation(evalInfo, physStrata, physPredToStratum, store, effectiveLimit, options.beforeEvaluation)
 	usedReordered := planned.reorderedStrata
-	finalShared := usedShared
 	var fallbackDuration *time.Duration
-	if evaluationErr != nil && (planned.changed || usedShared) && isFactLimitError(evaluationErr) {
-		store, counter = newAttemptStore(baseReadSet)
+	if evaluationErr != nil && planned.changed && isFactLimitError(evaluationErr) {
+		store, rawDerived, initialWritableRows, counter = newAttemptStore(activeReads)
 		var fallbackStart time.Time
 		if options.timing != nil {
 			fallbackStart = time.Now()
 		}
-		stats, evaluationErr = runEvaluation(plan.info, plan.strata, plan.predToStratum, store, options.factLimit, nil)
+		stats, evaluationErr = runEvaluation(physInfo, physStrata, physPredToStratum, store, effectiveLimit, nil)
 		if options.timing != nil {
 			d := time.Since(fallbackStart)
 			fallbackDuration = &d
 		}
 		usedReordered = nil
-		finalShared = false
+	}
+	if evaluationErr == nil {
+		privateDerivedRows := rawDerived.EstimateFactCount() - initialWritableRows
+		if totalRows := catalogRows + privateDerivedRows; totalRows > effectiveLimit {
+			evaluationErr = fmt.Errorf("fact size limit reached %d > %d", totalRows, effectiveLimit)
+		}
 	}
 	if options.timing != nil {
 		options.timing.EvaluationUS = durationUSPtr(time.Since(evalStart))
 		if fallbackDuration != nil {
 			options.timing.FallbackUS = durationUSPtr(*fallbackDuration)
 		}
-		if evaluationErr == nil && finalShared {
-			options.timing.Strata = buildMergedStrataTimings(stratumMeta, stats, counter.counts, usedReordered)
-		} else if evaluationErr == nil {
-			options.timing.Strata = buildStrataTimings(stats, counter.counts, usedReordered)
+		if evaluationErr == nil {
+			recursiveStrata := computeRecursiveStrata(physInfo, physStrata, physPredToStratum)
+			if usedShared {
+				options.timing.Strata = buildMergedStrataTimings(stratumMeta, stats, counter.counts, usedReordered, recursiveStrata)
+			} else {
+				options.timing.Strata = buildStrataTimings(stats, counter.counts, usedReordered, recursiveStrata)
+			}
 		}
 	}
 	if evaluationErr != nil {
@@ -500,18 +520,30 @@ func runEvaluation(info *mangleanalysis.ProgramInfo, strata []mangleanalysis.Nod
 	return stats, err
 }
 
+var forbiddenTimeFunctions = map[string]struct{}{
+	"fn:time:now": {}, "fn:time:parse_civil": {}, "fn:time:format_civil": {},
+	"fn:time:trunc_civil": {}, "fn:time:add_civil": {}, "fn:time:weekday_civil": {},
+}
+
 func checkPureTimeFunctions(units []parse.SourceUnit) *phaseError {
-	forbidden := map[string]struct{}{
-		"fn:time:now": {}, "fn:time:parse_civil": {}, "fn:time:format_civil": {},
-		"fn:time:trunc_civil": {}, "fn:time:add_civil": {}, "fn:time:weekday_civil": {},
+	for _, unit := range units {
+		for _, clause := range unit.Clauses {
+			if perr := checkClausePureTimeFunctions(clause); perr != nil {
+				return perr
+			}
+		}
 	}
+	return nil
+}
+
+func checkClausePureTimeFunctions(clause ast.Clause) *phaseError {
 	var visitTerm func(ast.BaseTerm) *phaseError
 	visitTerm = func(term ast.BaseTerm) *phaseError {
 		call, ok := term.(ast.ApplyFn)
 		if !ok {
 			return nil
 		}
-		if _, denied := forbidden[call.Function.Symbol]; denied {
+		if _, denied := forbiddenTimeFunctions[call.Function.Symbol]; denied {
 			return failPhase("program_analysis", "%s is unavailable in the pure runtime; supply time as explicit data", call.Function.Symbol)
 		}
 		for _, argument := range call.Args {
@@ -532,7 +564,7 @@ func checkPureTimeFunctions(units []parse.SourceUnit) *phaseError {
 	var visitTransform func(*ast.Transform) *phaseError
 	visitTransform = func(transform *ast.Transform) *phaseError {
 		for _, statement := range transform.Statements {
-			if _, denied := forbidden[statement.Fn.Function.Symbol]; denied {
+			if _, denied := forbiddenTimeFunctions[statement.Fn.Function.Symbol]; denied {
 				return failPhase("program_analysis", "%s is unavailable in the pure runtime; supply time as explicit data", statement.Fn.Function.Symbol)
 			}
 			for _, argument := range statement.Fn.Args {
@@ -546,42 +578,38 @@ func checkPureTimeFunctions(units []parse.SourceUnit) *phaseError {
 		}
 		return nil
 	}
-	for _, unit := range units {
-		for _, clause := range unit.Clauses {
-			if perr := visitAtom(clause.Head); perr != nil {
+	if perr := visitAtom(clause.Head); perr != nil {
+		return perr
+	}
+	for _, premise := range clause.Premises {
+		switch typed := premise.(type) {
+		case ast.Atom:
+			if perr := visitAtom(typed); perr != nil {
 				return perr
 			}
-			for _, premise := range clause.Premises {
-				switch typed := premise.(type) {
-				case ast.Atom:
-					if perr := visitAtom(typed); perr != nil {
-						return perr
-					}
-				case ast.NegAtom:
-					if perr := visitAtom(typed.Atom); perr != nil {
-						return perr
-					}
-				case ast.Eq:
-					if perr := visitTerm(typed.Left); perr != nil {
-						return perr
-					}
-					if perr := visitTerm(typed.Right); perr != nil {
-						return perr
-					}
-				case ast.Ineq:
-					if perr := visitTerm(typed.Left); perr != nil {
-						return perr
-					}
-					if perr := visitTerm(typed.Right); perr != nil {
-						return perr
-					}
-				}
+		case ast.NegAtom:
+			if perr := visitAtom(typed.Atom); perr != nil {
+				return perr
 			}
-			if clause.Transform != nil {
-				if perr := visitTransform(clause.Transform); perr != nil {
-					return perr
-				}
+		case ast.Eq:
+			if perr := visitTerm(typed.Left); perr != nil {
+				return perr
 			}
+			if perr := visitTerm(typed.Right); perr != nil {
+				return perr
+			}
+		case ast.Ineq:
+			if perr := visitTerm(typed.Left); perr != nil {
+				return perr
+			}
+			if perr := visitTerm(typed.Right); perr != nil {
+				return perr
+			}
+		}
+	}
+	if clause.Transform != nil {
+		if perr := visitTransform(clause.Transform); perr != nil {
+			return perr
 		}
 	}
 	return nil

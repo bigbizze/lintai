@@ -542,7 +542,7 @@ calls_reach(A, C) :- calls_reach(A, B), call_edge(B, C).
 			plan.ruleFacts,
 		}
 		if withShared {
-			pruned, ok := pruneConsumerPlan(plan, []consumerSharedInput{sharedInput}, DefaultFactLimit, false)
+			pruned, ok := pruneConsumerPlan(plan, []consumerSharedInput{sharedInput}, false)
 			if !ok {
 				t.Fatal("pruneConsumerPlan failed")
 			}
@@ -582,7 +582,7 @@ calls_reach(A, C) :- calls_reach(A, B), call_edge(B, C).
 			}
 		}
 		if withShared {
-			pruned, ok := pruneConsumerPlan(plan, []consumerSharedInput{sharedInput}, DefaultFactLimit, false)
+			pruned, ok := pruneConsumerPlan(plan, []consumerSharedInput{sharedInput}, false)
 			if !ok {
 				t.Fatal("pruneConsumerPlan failed")
 			}
