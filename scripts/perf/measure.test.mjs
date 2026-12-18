@@ -4,16 +4,13 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { generateWorkload, normalizeWorkload } from "../../testdata/perf/generate.mjs";
+import { fileURLToPath } from "node:url";
+import { generateWorkload } from "../../testdata/perf/generate.mjs";
 import {
-	buildAlternatingSchedule,
 	buildTimeArgs,
 	computeDeltas,
 	detectTimeFormat,
 	parseArgs,
-	parseGnuElapsed,
-	parseTimeBsd,
-	parseTimeGnu,
 	parseTimeOutput,
 	runTwoBinaryComparison,
 	summarizeGroup,
@@ -44,99 +41,93 @@ const SAMPLE_GNU_STDERR = `
 	Exit status: 1
 `;
 
-test("parseTimeBsd parses macOS /usr/bin/time -l bytes to bytes and MiB", () => {
-	const parsed = parseTimeBsd(SAMPLE_BSD_STDERR);
-	assert.equal(parsed.time_format, "bsd");
-	assert.equal(parsed.real_s, 1.42);
-	assert.equal(parsed.user_s, 3.1);
-	assert.equal(parsed.sys_s, 0.45);
-	assert.equal(parsed.cpu_s, 3.55);
-	assert.equal(parsed.max_rss_bytes, 157286400);
-	assert.equal(parsed.peak_footprint_bytes, 134217728);
-	assert.equal(parsed.page_reclaims, 41234);
-	assert.equal(parsed.instructions_retired, 12345678900);
-	assert.equal(parsed.cycles_elapsed, 4567890123);
+function makeRun(
+	spec,
+	{
+		real = 1,
+		wall = Number((real + 0.02).toFixed(4)),
+		user = 1,
+		sys = 0,
+		rssMiB = 1,
+		stdout = "diag line 1\ndiag line 2\n",
+	} = {},
+) {
+	const buf = Buffer.from(stdout, "utf8");
+	return {
+		label: spec.label,
+		binary: spec.binary,
+		exit_code: 1,
+		stdout_bytes: buf.length,
+		stdout_sha256: createHash("sha256").update(buf).digest("hex"),
+		wall_hr_s: wall,
+		real_s: real,
+		user_s: user,
+		sys_s: sys,
+		cpu_s: Number((user + sys).toFixed(4)),
+		max_rss_bytes: rssMiB * 1024 * 1024,
+		peak_footprint_bytes: null,
+	};
+}
 
-	const summary = summarizeGroup([{ ...parsed, wall_hr_s: 1.43 }]);
-	assert.equal(summary.median_max_rss_bytes, 157286400);
-	assert.equal(summary.median_max_rss_mib, 150.0);
-	assert.equal(summary.median_peak_footprint_mib, 128.0);
-});
+test("parseTimeOutput parses BSD and GNU fixtures and rejects malformed stderr", () => {
+	const bsd = parseTimeOutput(SAMPLE_BSD_STDERR, "bsd");
+	assert.equal(bsd.time_format, "bsd");
+	assert.equal(bsd.real_s, 1.42);
+	assert.equal(bsd.user_s, 3.1);
+	assert.equal(bsd.sys_s, 0.45);
+	assert.equal(bsd.cpu_s, 3.55);
+	assert.equal(bsd.max_rss_bytes, 157286400);
+	assert.equal(bsd.peak_footprint_bytes, 134217728);
+	assert.equal(bsd.page_reclaims, 41234);
+	assert.equal(bsd.instructions_retired, 12345678900);
+	assert.equal(bsd.cycles_elapsed, 4567890123);
 
-test("parseTimeGnu parses Linux /usr/bin/time -v kbytes to bytes and MiB", () => {
-	const parsed = parseTimeGnu(SAMPLE_GNU_STDERR);
-	assert.equal(parsed.time_format, "gnu");
-	assert.equal(parsed.real_s, 1.45);
-	assert.equal(parsed.user_s, 3.15);
-	assert.equal(parsed.sys_s, 0.4);
-	assert.equal(parsed.cpu_s, 3.55);
-	assert.equal(parsed.max_rss_bytes, 153600 * 1024);
-	assert.equal(parsed.peak_footprint_bytes, null);
-	assert.equal(parsed.page_reclaims, 39812);
-	assert.equal(parsed.major_page_faults, 2);
-	assert.equal(parsed.cpu_pct, 245);
+	const bsdSummary = summarizeGroup([{ ...bsd, wall_hr_s: 1.43 }]);
+	assert.equal(bsdSummary.median_max_rss_bytes, 157286400);
+	assert.equal(bsdSummary.median_max_rss_mib, 150.0);
+	assert.equal(bsdSummary.median_peak_footprint_mib, 128.0);
 
-	const summary = summarizeGroup([{ ...parsed, wall_hr_s: 1.46 }]);
-	assert.equal(summary.median_max_rss_bytes, 157286400);
-	assert.equal(summary.median_max_rss_mib, 150.0);
-	assert.equal(summary.median_peak_footprint_mib, null);
-});
+	const gnu = parseTimeOutput(SAMPLE_GNU_STDERR, "gnu");
+	assert.equal(gnu.time_format, "gnu");
+	assert.equal(gnu.real_s, 1.45);
+	assert.equal(gnu.user_s, 3.15);
+	assert.equal(gnu.sys_s, 0.4);
+	assert.equal(gnu.cpu_s, 3.55);
+	assert.equal(gnu.max_rss_bytes, 153600 * 1024);
+	assert.equal(gnu.peak_footprint_bytes, null);
+	assert.equal(gnu.page_reclaims, 39812);
 
-test("parseGnuElapsed handles m:ss.ss, h:mm:ss, and raw seconds", () => {
-	assert.equal(parseGnuElapsed("0:01.45"), 1.45);
-	assert.equal(parseGnuElapsed("2:05.50"), 125.5);
-	assert.equal(parseGnuElapsed("1:02:03"), 3723);
-	assert.equal(parseGnuElapsed("1:02:03.25"), 3723.25);
-	assert.equal(parseGnuElapsed("42.5"), 42.5);
-	assert.throws(() => parseGnuElapsed("not-a-time"), /Invalid GNU elapsed time/);
-});
+	const gnuHours = parseTimeOutput(SAMPLE_GNU_STDERR.replace("0:01.45", "1:02:03.25"), "gnu");
+	assert.equal(gnuHours.real_s, 3723.25);
 
-test("parseTimeOutput dispatches and rejects malformed stderr", () => {
-	assert.equal(parseTimeOutput(SAMPLE_BSD_STDERR, "bsd").max_rss_bytes, 157286400);
-	assert.equal(parseTimeOutput(SAMPLE_GNU_STDERR, "gnu").max_rss_bytes, 157286400);
+	const gnuSummary = summarizeGroup([{ ...gnu, wall_hr_s: 1.46 }]);
+	assert.equal(gnuSummary.median_max_rss_bytes, 157286400);
+	assert.equal(gnuSummary.median_max_rss_mib, 150.0);
+	assert.equal(gnuSummary.median_peak_footprint_mib, null);
+
 	assert.throws(() => parseTimeOutput("garbage", "bsd"), /Failed to parse BSD/);
 	assert.throws(() => parseTimeOutput("garbage", "gnu"), /Failed to parse GNU/);
 });
 
-test("detectTimeFormat and buildTimeArgs handle darwin, linux, overrides, and unsupported OS", () => {
-	assert.equal(detectTimeFormat("darwin", "auto"), "bsd");
-	assert.equal(detectTimeFormat("linux", "auto"), "gnu");
-	assert.equal(detectTimeFormat("darwin", "gnu"), "gnu");
-	assert.equal(detectTimeFormat("linux", "bsd"), "bsd");
-	assert.throws(() => detectTimeFormat("win32", "auto"), /Unsupported platform/);
+test("detectTimeFormat and buildTimeArgs handle darwin, linux, and unsupported OS", () => {
+	assert.equal(detectTimeFormat("darwin"), "bsd");
+	assert.equal(detectTimeFormat("linux"), "gnu");
+	assert.throws(() => detectTimeFormat("win32"), /Unsupported platform/);
 	assert.deepEqual(buildTimeArgs("bsd", "/bin/lintai", ["check"]), ["-l", "/bin/lintai", "check"]);
 	assert.deepEqual(buildTimeArgs("gnu", "/bin/lintai", ["check"]), ["-v", "/bin/lintai", "check"]);
 });
 
-test("buildAlternatingSchedule runs warmups then alternates AB / BA pairs", () => {
-	const schedule = buildAlternatingSchedule(5, 1);
-	assert.equal(schedule.length, 6);
-	assert.deepEqual(schedule[0], { phase: "warmup", index: 1, order: ["baseline", "candidate"] });
-	assert.deepEqual(schedule[1], { phase: "measured", index: 1, order: ["baseline", "candidate"] });
-	assert.deepEqual(schedule[2], { phase: "measured", index: 2, order: ["candidate", "baseline"] });
-	assert.deepEqual(schedule[3], { phase: "measured", index: 3, order: ["baseline", "candidate"] });
-	assert.deepEqual(schedule[4], { phase: "measured", index: 4, order: ["candidate", "baseline"] });
-	assert.deepEqual(schedule[5], { phase: "measured", index: 5, order: ["baseline", "candidate"] });
-});
-
 test("runTwoBinaryComparison executes alternating pairs, verifies byte identity, and computes deltas", () => {
 	const observedOrder = [];
-	const stdoutBuf = Buffer.from("diag line 1\ndiag line 2\n", "utf8");
-	const sha = createHash("sha256").update(stdoutBuf).digest("hex");
-
 	const baselineMetrics = [
-		{ real_s: 2.0, wall_hr_s: 2.02, user_s: 3.0, sys_s: 1.0, max_rss_bytes: 200 * 1024 * 1024 },
-		{ real_s: 2.2, wall_hr_s: 2.22, user_s: 3.2, sys_s: 1.0, max_rss_bytes: 210 * 1024 * 1024 },
-		{ real_s: 1.8, wall_hr_s: 1.82, user_s: 2.8, sys_s: 1.0, max_rss_bytes: 190 * 1024 * 1024 },
-		{ real_s: 2.0, wall_hr_s: 2.02, user_s: 3.0, sys_s: 1.0, max_rss_bytes: 200 * 1024 * 1024 },
-		{ real_s: 2.1, wall_hr_s: 2.12, user_s: 3.1, sys_s: 1.0, max_rss_bytes: 205 * 1024 * 1024 },
+		{ real: 2.0, user: 3.0, sys: 1.0, rssMiB: 200 },
+		{ real: 2.2, user: 3.2, sys: 1.0, rssMiB: 210 },
+		{ real: 1.8, user: 2.8, sys: 1.0, rssMiB: 190 },
 	];
 	const candidateMetrics = [
-		{ real_s: 1.5, wall_hr_s: 1.52, user_s: 2.2, sys_s: 0.8, max_rss_bytes: 150 * 1024 * 1024 },
-		{ real_s: 1.6, wall_hr_s: 1.62, user_s: 2.3, sys_s: 0.8, max_rss_bytes: 160 * 1024 * 1024 },
-		{ real_s: 1.4, wall_hr_s: 1.42, user_s: 2.1, sys_s: 0.8, max_rss_bytes: 140 * 1024 * 1024 },
-		{ real_s: 1.5, wall_hr_s: 1.52, user_s: 2.2, sys_s: 0.8, max_rss_bytes: 150 * 1024 * 1024 },
-		{ real_s: 1.55, wall_hr_s: 1.57, user_s: 2.25, sys_s: 0.8, max_rss_bytes: 155 * 1024 * 1024 },
+		{ real: 1.5, user: 2.2, sys: 0.8, rssMiB: 150 },
+		{ real: 1.6, user: 2.3, sys: 0.8, rssMiB: 160 },
+		{ real: 1.4, user: 2.1, sys: 0.8, rssMiB: 140 },
 	];
 	let bIdx = 0;
 	let cIdx = 0;
@@ -144,42 +135,19 @@ test("runTwoBinaryComparison executes alternating pairs, verifies byte identity,
 	const mockRunner = (_opts, spec) => {
 		observedOrder.push(spec.label);
 		const isWarmup = spec.label.startsWith("warmup");
-		const isBase = spec.binary === "/bin/base";
-		const m = isWarmup
-			? { real_s: 3.0, wall_hr_s: 3.01, user_s: 4.0, sys_s: 1.0, max_rss_bytes: 220 * 1024 * 1024 }
-			: isBase
+		const metrics = isWarmup
+			? { real: 3.0, user: 4.0, sys: 1.0, rssMiB: 220 }
+			: spec.binary === "/bin/base"
 				? baselineMetrics[bIdx++]
 				: candidateMetrics[cIdx++];
-		return {
-			label: spec.label,
-			binary: spec.binary,
-			gogc: "default",
-			timings: false,
-			gctrace: false,
-			exit_code: 1,
-			diagnostic_lines: 2,
-			stdout_bytes: stdoutBuf.length,
-			stdout_sha256: sha,
-			stdout_sha256_16: sha.slice(0, 16),
-			stdout_buf: Buffer.from(stdoutBuf),
-			wall_hr_s: m.wall_hr_s,
-			time_format: "gnu",
-			real_s: m.real_s,
-			user_s: m.user_s,
-			sys_s: m.sys_s,
-			cpu_s: Number((m.user_s + m.sys_s).toFixed(4)),
-			max_rss_bytes: m.max_rss_bytes,
-			peak_footprint_bytes: null,
-			timing_report: null,
-			gc_trace: null,
-		};
+		return makeRun(spec, metrics);
 	};
 
 	const result = runTwoBinaryComparison(
 		{
 			baselineBin: "/bin/base",
 			candidateBin: "/bin/cand",
-			pairs: 5,
+			pairs: 3,
 			warmups: 1,
 			gogc: null,
 			timings: false,
@@ -198,10 +166,6 @@ test("runTwoBinaryComparison executes alternating pairs, verifies byte identity,
 		"measured2:baseline",
 		"measured3:baseline",
 		"measured3:candidate",
-		"measured4:candidate",
-		"measured4:baseline",
-		"measured5:baseline",
-		"measured5:candidate",
 	]);
 	assert.equal(result.stdout_identical, true);
 	assert.equal(result.summary_baseline.median_real_s, 2.0);
@@ -210,30 +174,11 @@ test("runTwoBinaryComparison executes alternating pairs, verifies byte identity,
 	assert.equal(result.deltas.cpu_s_pct, -25.0);
 	assert.equal(result.deltas.max_rss_bytes_pct, -25.0);
 	assert.equal(result.deltas.max_rss_mib_delta, -50.0);
-	assert.equal("stdout_buf" in result.runs_baseline[0], false);
 });
 
 test("runTwoBinaryComparison throws on stdout byte mismatch", () => {
-	const mockRunner = (_opts, spec) => {
-		const buf = Buffer.from(spec.binary === "/bin/base" ? "out-a\n" : "out-b\n", "utf8");
-		const sha = createHash("sha256").update(buf).digest("hex");
-		return {
-			label: spec.label,
-			binary: spec.binary,
-			exit_code: 1,
-			stdout_bytes: buf.length,
-			stdout_sha256: sha,
-			stdout_sha256_16: sha.slice(0, 16),
-			stdout_buf: buf,
-			wall_hr_s: 1,
-			real_s: 1,
-			user_s: 1,
-			sys_s: 0,
-			cpu_s: 1,
-			max_rss_bytes: 1024 * 1024,
-			peak_footprint_bytes: null,
-		};
-	};
+	const mockRunner = (_opts, spec) =>
+		makeRun(spec, { stdout: spec.binary === "/bin/base" ? "out-a\n" : "out-b\n" });
 
 	assert.throws(
 		() =>
@@ -254,8 +199,8 @@ test("runTwoBinaryComparison throws on stdout byte mismatch", () => {
 	);
 });
 
-test("parseArgs validates two-binary, single-binary, aliases, and errors", () => {
-	const compareOpts = parseArgs([
+test("parseArgs validates required options, defaults, and error partitions", () => {
+	const opts = parseArgs([
 		"--baseline-bin",
 		"/tmp/base",
 		"--candidate-bin",
@@ -263,76 +208,36 @@ test("parseArgs validates two-binary, single-binary, aliases, and errors", () =>
 		"--out-dir",
 		"/tmp/out",
 		"--workload",
-		"many-helpers",
+		"many-small-catalog-helper",
 		"--gogc",
 		"200",
-		"--time-format",
-		"gnu",
 		"--timings",
 	]);
-	assert.equal(compareOpts.mode, "compare");
-	assert.equal(compareOpts.pairs, 5);
-	assert.equal(compareOpts.warmups, 1);
-	assert.equal(compareOpts.gomaxprocs, 4);
-	assert.equal(compareOpts.ruleWorkers, 4);
-	assert.equal(compareOpts.gogc, 200);
-	assert.equal(compareOpts.workload, "many-small-catalog-helper");
-	assert.equal(compareOpts.timeFormat, "gnu");
-	assert.equal(compareOpts.timings, true);
-
-	const singleAlias = parseArgs(["--bin", "/tmp/lintai", "--out-dir", "/tmp/out"]);
-	assert.equal(singleAlias.mode, "single");
-	assert.equal(singleAlias.binary, "/tmp/lintai");
-	assert.equal(singleAlias.workload, "default");
+	assert.equal(opts.baselineBin, "/tmp/base");
+	assert.equal(opts.candidateBin, "/tmp/cand");
+	assert.equal(opts.pairs, 5);
+	assert.equal(opts.warmups, 1);
+	assert.equal(opts.gomaxprocs, 4);
+	assert.equal(opts.ruleWorkers, 4);
+	assert.equal(opts.gogc, 200);
+	assert.equal(opts.workload, "many-small-catalog-helper");
+	assert.equal(opts.timings, true);
 
 	assert.equal(parseArgs(["--help"]).help, true);
 
+	const base = ["--baseline-bin", "/tmp/base", "--candidate-bin", "/tmp/cand", "--out-dir", "/tmp/out"];
 	assert.throws(
 		() => parseArgs(["--baseline-bin", "/tmp/base", "--out-dir", "/tmp/out"]),
-		/Both --baseline-bin and --candidate-bin/,
+		/Both --baseline-bin and --candidate-bin are required/,
 	);
 	assert.throws(
-		() =>
-			parseArgs([
-				"--binary",
-				"/tmp/a",
-				"--baseline-bin",
-				"/tmp/b",
-				"--candidate-bin",
-				"/tmp/c",
-				"--out-dir",
-				"/tmp/out",
-			]),
-		/Cannot combine/,
-	);
-	assert.throws(
-		() => parseArgs(["--out-dir", "/tmp/out"]),
-		/Specify either --baseline-bin and --candidate-bin, or --binary/,
-	);
-	assert.throws(
-		() => parseArgs(["--binary", "/tmp/a"]),
+		() => parseArgs(["--baseline-bin", "/tmp/base", "--candidate-bin", "/tmp/cand"]),
 		/--out-dir is required/,
 	);
-	assert.throws(
-		() => parseArgs(["--binary", "/tmp/a", "--out-dir", "/tmp/out", "--pairs", "0"]),
-		/--pairs must be a positive integer/,
-	);
-	assert.throws(
-		() => parseArgs(["--binary", "/tmp/a", "--out-dir", "/tmp/out", "--gogc", "abc"]),
-		/--gogc must be/,
-	);
-	assert.throws(
-		() => parseArgs(["--binary", "/tmp/a", "--out-dir", "/tmp/out", "--time-format", "other"]),
-		/--time-format must be/,
-	);
-	assert.throws(
-		() => parseArgs(["--binary", "/tmp/a", "--out-dir", "/tmp/out", "--workload", "nope"]),
-		/Unknown workload/,
-	);
-	assert.throws(
-		() => parseArgs(["--unknown-flag"]),
-		/Unknown argument/,
-	);
+	assert.throws(() => parseArgs([...base, "--pairs", "0"]), /--pairs must be an integer >= 1/);
+	assert.throws(() => parseArgs([...base, "--gogc", "abc"]), /--gogc must be/);
+	assert.throws(() => parseArgs([...base, "--workload", "nope"]), /Unknown workload/);
+	assert.throws(() => parseArgs(["--unknown-flag"]), /Unknown argument/);
 });
 
 test("computeDeltas returns null percentage when baseline is zero", () => {
@@ -362,10 +267,12 @@ test("computeDeltas returns null percentage when baseline is zero", () => {
 	assert.equal(d.max_rss_bytes_pct, 10);
 });
 
-test("generateWorkload creates small and many-small-catalog-helper workloads", () => {
-	assert.equal(normalizeWorkload("testdata/perf"), "default");
-	assert.equal(normalizeWorkload("small-workspace"), "small");
-	assert.equal(normalizeWorkload("many-helpers"), "many-small-catalog-helper");
+test("generateWorkload creates small and many-small-catalog-helper workloads and guards templateRoot", () => {
+	const templatePerfDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../testdata/perf");
+	assert.throws(
+		() => generateWorkload(templatePerfDir, "many-small-catalog-helper"),
+		/Refusing to generate/,
+	);
 
 	const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "lintai-perf-test-"));
 	try {

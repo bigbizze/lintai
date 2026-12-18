@@ -12,21 +12,10 @@ export const WORKLOADS = Object.freeze([
 	"many-small-catalog-helper",
 ]);
 
-const WORKLOAD_ALIASES = new Map([
-	["default", "default"],
-	["perf", "default"],
-	["testdata/perf", "default"],
-	["small", "small"],
-	["small-workspace", "small"],
-	["many-small-catalog-helper", "many-small-catalog-helper"],
-	["many-helpers", "many-small-catalog-helper"],
-	["catalog-helpers", "many-small-catalog-helper"],
-]);
-
 export function normalizeWorkload(name) {
 	if (name === undefined || name === null || name === "") return "default";
-	const canonical = WORKLOAD_ALIASES.get(String(name));
-	if (!canonical) {
+	const canonical = String(name);
+	if (!WORKLOADS.includes(canonical)) {
 		throw new Error(
 			`Unknown workload "${name}". Expected one of: ${WORKLOADS.join(", ")}`,
 		);
@@ -302,101 +291,67 @@ function copyLayeredStaticInputs(outRoot) {
 
 const MANY_HELPER_RULES = [
 	{
-		file: "helper-no-await-in-domain.ts",
-		content: `import { dl, rule } from "@lintai/sdk";
-
-export default rule("perf.helper-no-await-in-domain")
-	.version(1)
-	.program(dl\`
+		name: "helper-no-await-in-domain",
+		program: `
 		Decl violation(Fn, File, Name).
 		violation(Fn, File, Name) :-
 			ts.fn(Fn, File, Name),
 			lintai.glob(File, "src/domain/**"),
 			ts.fn_awaits(Fn),
 			ts.fn_suspends(Fn).
-	\`)
-	.report("violation")
-	.message((row) => \`Domain function \${row.File}:\${row.Name} awaits\`);
-`,
+	`,
+		message: "Domain function ${row.File}:${row.Name} awaits",
 	},
 	{
-		file: "helper-module-suspension.ts",
-		content: `import { dl, rule } from "@lintai/sdk";
-
-export default rule("perf.helper-module-suspension")
-	.version(1)
-	.program(dl\`
+		name: "helper-module-suspension",
+		program: `
 		Decl violation(Mod, File).
 		violation(Mod, File) :-
 			ts.module_path(Mod, File),
 			lintai.glob(File, "src/domain/**"),
 			ts.module_has_suspension(File).
-	\`)
-	.report("violation")
-	.message((row) => \`Domain module \${row.File} contains a suspension site\`);
-`,
+	`,
+		message: "Domain module ${row.File} contains a suspension site",
 	},
 	{
-		file: "helper-no-module-sites.ts",
-		content: `import { dl, rule } from "@lintai/sdk";
-
-export default rule("perf.helper-no-module-sites")
-	.version(1)
-	.program(dl\`
+		name: "helper-no-module-sites",
+		program: `
 		Decl violation(Site, File).
 		violation(Site, File) :-
 			ts.site_at_module(Site, Mod),
 			ts.module_path(Mod, File),
 			lintai.glob(File, "src/service/**"),
 			ts.call_edge(Site, _).
-	\`)
-	.report("violation")
-	.message((row) => \`Top-level module call in \${row.File}\`);
-`,
+	`,
+		message: "Top-level module call in ${row.File}",
 	},
 	{
-		file: "helper-site-within-domain.ts",
-		content: `import { dl, rule } from "@lintai/sdk";
-
-export default rule("perf.helper-site-within-domain")
-	.version(1)
-	.program(dl\`
+		name: "helper-site-within-domain",
+		program: `
 		Decl violation(Site, File, Name).
 		violation(Site, File, Name) :-
 			ts.fn(Outer, File, Name),
 			lintai.glob(File, "src/domain/**"),
 			ts.site_within_fn(Site, Outer),
 			ts.ambient_use(Site, /env, _).
-	\`)
-	.report("violation")
-	.message((row) => \`Domain function \${row.File}:\${row.Name} reads env inside nested site\`);
-`,
+	`,
+		message: "Domain function ${row.File}:${row.Name} reads env inside nested site",
 	},
 	{
-		file: "helper-site-in-fn-ambient.ts",
-		content: `import { dl, rule } from "@lintai/sdk";
-
-export default rule("perf.helper-site-in-fn-ambient")
-	.version(1)
-	.program(dl\`
+		name: "helper-site-in-fn-ambient",
+		program: `
 		Decl violation(Site, File, Name).
 		violation(Site, File, Name) :-
 			ts.site_in_fn(Site, Fn),
 			ts.fn(Fn, File, Name),
 			lintai.glob(File, "src/service/**"),
 			ts.ambient_use(Site, /env, _).
-	\`)
-	.report("violation")
-	.message((row) => \`Service function \${row.File}:\${row.Name} directly reads env\`);
-`,
+	`,
+		message: "Service function ${row.File}:${row.Name} directly reads env",
 	},
 	{
-		file: "helper-import-runtime.ts",
-		content: `import { dl, rule } from "@lintai/sdk";
-
-export default rule("perf.helper-import-runtime")
-	.version(1)
-	.program(dl\`
+		name: "helper-import-runtime",
+		program: `
 		Decl violation(Imp, From, To).
 		violation(Imp, From, To) :-
 			ts.import_runtime(Imp),
@@ -405,71 +360,47 @@ export default rule("perf.helper-import-runtime")
 			ts.module_imports(From, To),
 			lintai.glob(From, "src/api/**"),
 			lintai.glob(To, "src/util/**").
-	\`)
-	.report("violation")
-	.message((row) => \`API module \${row.From} directly imports util \${row.To}\`);
-`,
+	`,
+		message: "API module ${row.From} directly imports util ${row.To}",
 	},
 	{
-		file: "helper-reexports.ts",
-		content: `import { dl, rule } from "@lintai/sdk";
-
-export default rule("perf.helper-reexports")
-	.version(1)
-	.program(dl\`
+		name: "helper-reexports",
+		program: `
 		Decl violation(Site, File, SourceMod, Name).
 		violation(Site, File, SourceMod, Name) :-
 			ts.export_from(Site, SourceMod, Name),
 			ts.site(Site, File),
 			lintai.glob(File, "src/api/**").
-	\`)
-	.report("violation")
-	.message((row) => \`API module \${row.File} re-exports \${row.Name} from \${row.SourceMod}\`);
-`,
+	`,
+		message: "API module ${row.File} re-exports ${row.Name} from ${row.SourceMod}",
 	},
 	{
-		file: "helper-owner-ambient.ts",
-		content: `import { dl, rule } from "@lintai/sdk";
-
-export default rule("perf.helper-owner-ambient")
-	.version(1)
-	.program(dl\`
+		name: "helper-owner-ambient",
+		program: `
 		Decl violation(Fn, File, Name, Source).
 		violation(Fn, File, Name, Source) :-
 			ts.fn(Fn, File, Name),
 			lintai.glob(File, "src/domain/**"),
 			ts.owner_reaches_ambient(Fn, Source),
 			Source != /clock.
-	\`)
-	.report("violation")
-	.message((row) => \`Domain function \${row.File}:\${row.Name} reaches ambient \${row.Source}\`);
-`,
+	`,
+		message: "Domain function ${row.File}:${row.Name} reaches ambient ${row.Source}",
 	},
 	{
-		file: "helper-module-ambient.ts",
-		content: `import { dl, rule } from "@lintai/sdk";
-
-export default rule("perf.helper-module-ambient")
-	.version(1)
-	.program(dl\`
+		name: "helper-module-ambient",
+		program: `
 		Decl violation(Mod, File, Source).
 		violation(Mod, File, Source) :-
 			ts.module_path(Mod, File),
 			lintai.glob(File, "src/api/**"),
 			ts.module_reaches_ambient(File, Source),
 			Source != /clock.
-	\`)
-	.report("violation")
-	.message((row) => \`API module \${row.File} reaches ambient \${row.Source}\`);
-`,
+	`,
+		message: "API module ${row.File} reaches ambient ${row.Source}",
 	},
 	{
-		file: "helper-calls-or-refs.ts",
-		content: `import { dl, rule } from "@lintai/sdk";
-
-export default rule("perf.helper-calls-or-refs")
-	.version(1)
-	.program(dl\`
+		name: "helper-calls-or-refs",
+		program: `
 		Decl violation(Caller, CallerFile, CalleeFile).
 		violation(Caller, CallerFile, CalleeFile) :-
 			ts.fn(Caller, CallerFile, _),
@@ -477,49 +408,40 @@ export default rule("perf.helper-calls-or-refs")
 			ts.calls_or_refs_reach(Caller, Callee),
 			ts.fn(Callee, CalleeFile, _),
 			lintai.glob(CalleeFile, "src/api/**").
-	\`)
-	.report("violation")
-	.message((row) => \`Domain \${row.CallerFile} calls or references API \${row.CalleeFile}\`);
-`,
+	`,
+		message: "Domain ${row.CallerFile} calls or references API ${row.CalleeFile}",
 	},
 	{
-		file: "helper-unresolved-calls.ts",
-		content: `import { dl, rule } from "@lintai/sdk";
-
-export default rule("perf.helper-unresolved-calls")
-	.version(1)
-	.program(dl\`
+		name: "helper-unresolved-calls",
+		program: `
 		Decl violation(Fn, File, Name).
 		violation(Fn, File, Name) :-
 			ts.fn(Fn, File, Name),
 			lintai.glob(File, "src/service/**"),
 			ts.owner_reaches_unresolved(Fn),
 			ts.module_has_unresolved_call(File).
-	\`)
-	.report("violation")
-	.message((row) => \`Service function \${row.File}:\${row.Name} reaches unresolved call\`);
-`,
+	`,
+		message: "Service function ${row.File}:${row.Name} reaches unresolved call",
 	},
 	{
-		file: "helper-type-casts.ts",
-		content: `import { dl, rule } from "@lintai/sdk";
-
-export default rule("perf.helper-type-casts")
-	.version(1)
-	.program(dl\`
+		name: "helper-type-casts",
+		program: `
 		Decl violation(Site, File).
 		violation(Site, File) :-
 			ts.type_assertion_cast(Site),
 			ts.site(Site, File),
 			lintai.glob(File, "src/domain/**").
-	\`)
-	.report("violation")
-	.message((row) => \`Disallowed type cast in \${row.File}\`);
-`,
+	`,
+		message: "Disallowed type cast in ${row.File}",
 	},
 ];
 
 function generateManySmallCatalogHelperWorkload(outRoot) {
+	if (outRoot === templateRoot) {
+		throw new Error(
+			`Refusing to generate "many-small-catalog-helper" workload directly into ${templateRoot} because it would delete tracked rules and overwrite lintai.toml`,
+		);
+	}
 	const srcDir = path.join(outRoot, "src");
 	rmSync(srcDir, { recursive: true, force: true });
 	mkdirSync(srcDir, { recursive: true });
@@ -675,11 +597,19 @@ export interface CleanModel {
 	rmSync(outRulesDir, { recursive: true, force: true });
 	mkdirSync(outRulesDir, { recursive: true });
 	for (const r of MANY_HELPER_RULES) {
-		writeRel(outRulesDir, r.file, r.content);
+		const content = `import { dl, rule } from "@lintai/sdk";
+
+export default rule("perf.${r.name}")
+	.version(1)
+	.program(dl\`${r.program}\`)
+	.report("violation")
+	.message((row) => \`${r.message}\`);
+`;
+		writeRel(outRulesDir, `${r.name}.ts`, content);
 	}
 	copySdk(outRoot);
 
-	const entries = MANY_HELPER_RULES.map((r) => `\t"rules/${r.file}",`).join("\n");
+	const entries = MANY_HELPER_RULES.map((r) => `\t"rules/${r.name}.ts",`).join("\n");
 	writeFileSync(
 		path.join(outRoot, "lintai.toml"),
 		`[rules]\nentries = [\n${entries}\n]\n\n[producers.ts]\nfiles = "tsconfig"\n`,
