@@ -759,6 +759,82 @@ func TestJoinOrderRequiredOrders(t *testing.T) {
 			wantOrder:   []string{"closure(A,B)", "tiny(B)"},
 			wantChanged: false,
 		},
+		{
+			name: "sized_prelude_cycle_checks_reverse_reach_before_unsized_source",
+			prog: `
+				Decl raw_src(A) descr [extensional()].
+				Decl imports_reach(A, B) descr [extensional()].
+				Decl source(A).
+				source(A) :- raw_src(A).
+				Decl out(A, B).
+				out(A, B) :- source(A), source(B), A != B, imports_reach(A, B), imports_reach(B, A).
+			`,
+			counts: map[ast.PredicateSym]int{
+				{Symbol: "imports_reach", Arity: 2}: 5000,
+			},
+			wantOrder:   []string{"source(A)", "imports_reach(A,B)", "A != B", "imports_reach(B,A)", "source(B)"},
+			wantChanged: true,
+		},
+		{
+			name: "sized_prelude_large_contains_reorders_after_const_bound_kind",
+			prog: `
+				Decl type_contains(T, Inner) descr [extensional()].
+				Decl type_kind(Inner, Kind) descr [extensional()].
+				Decl out(T, Inner).
+				out(T, Inner) :- type_contains(T, Inner), type_kind(Inner, /any).
+			`,
+			counts: map[ast.PredicateSym]int{
+				{Symbol: "type_contains", Arity: 2}: 50000,
+				{Symbol: "type_kind", Arity: 2}:     60000,
+			},
+			wantOrder:   []string{"type_kind(Inner,/any)", "type_contains(T,Inner)"},
+			wantChanged: true,
+		},
+		{
+			name: "sized_prelude_tiny_contains_stays_before_const_bound_kind",
+			prog: `
+				Decl type_contains(T, Inner) descr [extensional()].
+				Decl type_kind(Inner, Kind) descr [extensional()].
+				Decl out(T, Inner).
+				out(T, Inner) :- type_contains(T, Inner), type_kind(Inner, /any).
+			`,
+			counts: map[ast.PredicateSym]int{
+				{Symbol: "type_contains", Arity: 2}: 100,
+				{Symbol: "type_kind", Arity: 2}:     60000,
+			},
+			wantOrder:   []string{"type_contains(T,Inner)", "type_kind(Inner,/any)"},
+			wantChanged: false,
+		},
+		{
+			name: "sized_prelude_site_in_fn_reorders_after_smaller_base",
+			prog: `
+				Decl site_in_fn(Site, Fn) descr [extensional()].
+				Decl ambient_use(Site, Source, Kind) descr [extensional()].
+				Decl out(Site, Fn, Source).
+				out(Site, Fn, Source) :- site_in_fn(Site, Fn), ambient_use(Site, Source, _).
+			`,
+			counts: map[ast.PredicateSym]int{
+				{Symbol: "site_in_fn", Arity: 2}:  4000,
+				{Symbol: "ambient_use", Arity: 3}: 12,
+			},
+			wantOrder:   []string{"ambient_use(Site,Source,_)", "site_in_fn(Site,Fn)"},
+			wantChanged: true,
+		},
+		{
+			name: "sized_prelude_module_imports_reorders_after_smaller_facts",
+			prog: `
+				Decl module_imports(From, To) descr [extensional()].
+				Decl banned(To) descr [extensional()].
+				Decl out(From, To).
+				out(From, To) :- module_imports(From, To), banned(To).
+			`,
+			counts: map[ast.PredicateSym]int{
+				{Symbol: "module_imports", Arity: 2}: 1200,
+				{Symbol: "banned", Arity: 1}:         3,
+			},
+			wantOrder:   []string{"banned(To)", "module_imports(From,To)"},
+			wantChanged: true,
+		},
 	}
 
 	for _, tc := range cases {
