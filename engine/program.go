@@ -89,6 +89,7 @@ type rulePlan struct {
 	strata           []mangleanalysis.Nodeset
 	predToStratum    map[ast.PredicateSym]int
 	ruleFacts        factstore.ReadOnlyFactStore
+	ruleFactCounts   map[ast.PredicateSym]int
 	basePredicates   map[ast.PredicateSym]struct{}
 	reportDecls      []ast.Decl
 	expectSyms       []ast.PredicateSym
@@ -99,63 +100,6 @@ type rulePlan struct {
 	// allPairsClosures lists unrestricted binary closure predicates whose
 	// external uses all filter or project one side.
 	allPairsClosures []string
-}
-
-type restrictedFactStore struct {
-	base  factstore.ReadOnlyFactStore
-	allow map[ast.PredicateSym]struct{}
-	list  []ast.PredicateSym
-	count int
-}
-
-func newRestrictedFactStore(base factstore.ReadOnlyFactStore, allowed map[ast.PredicateSym]struct{}, counts map[ast.PredicateSym]int) (restrictedFactStore, map[ast.PredicateSym]int) {
-	list := make([]ast.PredicateSym, 0, len(allowed))
-	perPred := make(map[ast.PredicateSym]int, len(allowed))
-	count := 0
-	for predicate := range allowed {
-		list = append(list, predicate)
-		if value, known := counts[predicate]; known {
-			perPred[predicate] = value
-			count += value
-			continue
-		}
-		n := 0
-		_ = base.GetFacts(ast.NewQuery(predicate), func(ast.Atom) error {
-			n++
-			return nil
-		})
-		perPred[predicate] = n
-		count += n
-	}
-	sort.Slice(list, func(i, j int) bool {
-		if list[i].Symbol != list[j].Symbol {
-			return list[i].Symbol < list[j].Symbol
-		}
-		return list[i].Arity < list[j].Arity
-	})
-	return restrictedFactStore{base: base, allow: allowed, list: list, count: count}, perPred
-}
-
-func (view restrictedFactStore) GetFacts(query ast.Atom, callback func(ast.Atom) error) error {
-	if _, allowed := view.allow[query.Predicate]; !allowed {
-		return nil
-	}
-	return view.base.GetFacts(query, callback)
-}
-
-func (view restrictedFactStore) Contains(atom ast.Atom) bool {
-	if _, allowed := view.allow[atom.Predicate]; !allowed {
-		return false
-	}
-	return view.base.Contains(atom)
-}
-
-func (view restrictedFactStore) ListPredicates() []ast.PredicateSym {
-	return slices.Clone(view.list)
-}
-
-func (view restrictedFactStore) EstimateFactCount() int {
-	return view.count
 }
 
 func evaluateProgram(base factstore.ReadOnlyFactStore, catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym]ast.Decl, anchors map[string]facts.AnchorSupport, reportable map[facts.Predicate]map[string]struct{}, namespaces []string, output runtime.ProgramOutput, report, expectNonEmpty []string, options evalOptions) ([]violation, *phaseError) {
@@ -180,7 +124,7 @@ func prepareProgram(catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym
 	if perr := checkReservedPredicates(unit, schemaDecls); perr != nil {
 		return nil, perr
 	}
-	ruleFacts, perr := ruleFactStore(unit, output.Facts)
+	ruleFacts, ruleFactCounts, perr := ruleFactStore(unit, output.Facts)
 	if perr != nil {
 		return nil, perr
 	}
@@ -194,6 +138,9 @@ func prepareProgram(catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym
 	catalogView, requiredPredicates := catalogForRule(catalog, unit, append(slices.Clone(report), expectNonEmpty...))
 	program := append(catalogView, unit)
 	if perr := checkPureTimeFunctions(program); perr != nil {
+		return nil, perr
+	}
+	if perr := checkFunDepsAndMergePredicates(program); perr != nil {
 		return nil, perr
 	}
 	info, err := mangleanalysis.Analyze(program, nil)
@@ -246,11 +193,20 @@ func prepareProgram(catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym
 			}
 		}
 	}
+	for _, clause := range info.Rules {
+		head := clause.Head.Predicate
+		if _, isBase := basePredicates[head]; isBase {
+			return nil, failPhase("program_analysis", "clause head %s targets read-only base predicate", head)
+		}
+		if _, isRuleFact := ruleFactCounts[head]; isRuleFact {
+			return nil, failPhase("program_analysis", "clause head %s targets read-only facts() predicate", head)
+		}
+	}
 	allPairsClosures := analyzeAllPairsClosures(info, strata, predToStratum, reportDecls, expectSyms)
 	return &rulePlan{
 		info: info, strata: strata, predToStratum: predToStratum, ruleFacts: ruleFacts,
-		basePredicates: basePredicates, reportDecls: reportDecls, expectSyms: expectSyms,
-		suppressionRules: policies, configSyms: configSyms, allPairsClosures: allPairsClosures,
+		ruleFactCounts: ruleFactCounts, basePredicates: basePredicates, reportDecls: reportDecls,
+		expectSyms: expectSyms, suppressionRules: policies, configSyms: configSyms, allPairsClosures: allPairsClosures,
 	}, nil
 }
 
@@ -309,7 +265,15 @@ func isFactLimitError(err error) bool {
 }
 
 func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[ast.PredicateSym]int, anchors map[string]facts.AnchorSupport, reportable map[facts.Predicate]map[string]struct{}, options evalOptions) ([]violation, *phaseError) {
-	baseView, baseCounts := newRestrictedFactStore(base, plan.basePredicates, factCounts)
+	baseReadSet, baseCounts := newRoutedReadSet(base, plan.basePredicates, factCounts)
+	for pred := range plan.ruleFactCounts {
+		if _, err := baseReadSet.addOne(pred, plan.ruleFacts, plan.ruleFactCounts); err != nil {
+			return nil, failPhase("program_analysis", "%v", err)
+		}
+	}
+	if err := baseReadSet.validateProgram(plan.info); err != nil {
+		return nil, failPhase("program_analysis", "%v", err)
+	}
 	effectiveLimit := options.factLimit
 	if effectiveLimit <= 0 {
 		effectiveLimit = DefaultFactLimit
@@ -319,18 +283,24 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 	physStrata := plan.strata
 	physPredToStratum := plan.predToStratum
 	evalLimit := options.factLimit
-	readStores := []factstore.ReadOnlyFactStore{baseView, plan.ruleFacts}
+	activeReads := baseReadSet
 	usedShared := false
 	var stratumMeta []mergedStratumMeta
 	var sharedCounts map[ast.PredicateSym]int
 
 	if pruned, ok := pruneConsumerPlan(plan, options.shared, effectiveLimit, options.timing != nil); ok {
+		sharedReads := baseReadSet.clone()
+		for sym, readStore := range pruned.sharedStores {
+			if _, err := sharedReads.addOne(sym, readStore, pruned.sharedCounts); err != nil {
+				return nil, failPhase("program_analysis", "%v", err)
+			}
+		}
 		usedShared = true
 		physInfo = pruned.info
 		physStrata = pruned.strata
 		physPredToStratum = pruned.predToStratum
 		evalLimit = pruned.remaining
-		readStores = append(readStores, pruned.readViews...)
+		activeReads = sharedReads
 		stratumMeta = pruned.stratumMeta
 		sharedCounts = pruned.sharedCounts
 	}
@@ -346,7 +316,7 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 		evalInfo = planned.info
 	}
 
-	newAttemptStore := func(reads []factstore.ReadOnlyFactStore) (factstore.FactStore, *countingFactStore) {
+	newAttemptStore := func(reads routedReadSet) (*RoutedFactStore, *countingFactStore) {
 		rawDerived := factstore.NewMultiIndexedArrayInMemoryStore()
 		var derived factstore.FactStore = rawDerived
 		var counter *countingFactStore
@@ -357,13 +327,14 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 			}
 			derived = counter
 		}
+		store := reads.store(derived)
 		for _, fact := range plan.info.InitialFacts {
-			derived.Add(fact)
+			store.Add(fact)
 		}
-		return factstore.NewMergedStore(reads, derived), counter
+		return store, counter
 	}
 
-	store, counter := newAttemptStore(readStores)
+	store, counter := newAttemptStore(activeReads)
 	var evalStart time.Time
 	if options.timing != nil {
 		evalStart = time.Now()
@@ -373,7 +344,7 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 	finalShared := usedShared
 	var fallbackDuration *time.Duration
 	if evaluationErr != nil && (planned.changed || usedShared) && isFactLimitError(evaluationErr) {
-		store, counter = newAttemptStore([]factstore.ReadOnlyFactStore{baseView, plan.ruleFacts})
+		store, counter = newAttemptStore(baseReadSet)
 		var fallbackStart time.Time
 		if options.timing != nil {
 			fallbackStart = time.Now()
@@ -609,6 +580,19 @@ func checkPureTimeFunctions(units []parse.SourceUnit) *phaseError {
 			if clause.Transform != nil {
 				if perr := visitTransform(clause.Transform); perr != nil {
 					return perr
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func checkFunDepsAndMergePredicates(units []parse.SourceUnit) *phaseError {
+	for _, unit := range units {
+		for _, decl := range unit.Decls {
+			for _, descr := range decl.Descr {
+				if descr.Predicate.Symbol == ast.DescrFunDep || descr.Predicate.Symbol == ast.DescrMergePredicate {
+					return failPhase("program_analysis", "predicate %s uses unsupported fundep/merge declaration", decl.DeclaredAtom.Predicate.Symbol)
 				}
 			}
 		}
@@ -1045,8 +1029,9 @@ func checkNegatedWildcards(unit parse.SourceUnit) *phaseError {
 	return nil
 }
 
-func ruleFactStore(unit parse.SourceUnit, relations map[string][][]any) (factstore.ReadOnlyFactStore, *phaseError) {
+func ruleFactStore(unit parse.SourceUnit, relations map[string][][]any) (factstore.ReadOnlyFactStore, map[ast.PredicateSym]int, *phaseError) {
 	store := factstore.NewMultiIndexedArrayInMemoryStore()
+	counts := make(map[ast.PredicateSym]int, len(relations))
 	names := make([]string, 0, len(relations))
 	for name := range relations {
 		names = append(names, name)
@@ -1055,25 +1040,30 @@ func ruleFactStore(unit parse.SourceUnit, relations map[string][][]any) (factsto
 	for _, name := range names {
 		decl, ok := findDecl(unit.Decls, name)
 		if !ok || !decl.IsExtensional() {
-			return nil, failPhase("program_analysis", "facts() relation %q must be declared in the program with descr [extensional()]", name)
+			return nil, nil, failPhase("program_analysis", "facts() relation %q must be declared in the program with descr [extensional()]", name)
 		}
-		arity := decl.DeclaredAtom.Predicate.Arity
+		sym := decl.DeclaredAtom.Predicate
+		arity := sym.Arity
+		count := 0
 		for rowIndex, row := range relations[name] {
 			if len(row) != arity {
-				return nil, failPhase("program_analysis", "facts() relation %s has arity %d, but row %d has %d values", name, arity, rowIndex, len(row))
+				return nil, nil, failPhase("program_analysis", "facts() relation %s has arity %d, but row %d has %d values", name, arity, rowIndex, len(row))
 			}
 			args := make([]ast.BaseTerm, 0, arity)
 			for _, cell := range row {
 				constant, err := encodeCell(cell)
 				if err != nil {
-					return nil, failPhase("program_analysis", "facts() relation %s row %d: %v", name, rowIndex, err)
+					return nil, nil, failPhase("program_analysis", "facts() relation %s row %d: %v", name, rowIndex, err)
 				}
 				args = append(args, constant)
 			}
-			store.Add(ast.NewAtom(name, args...))
+			if store.Add(ast.NewAtom(name, args...)) {
+				count++
+			}
 		}
+		counts[sym] = count
 	}
-	return store, nil
+	return store, counts, nil
 }
 
 func encodeCell(cell any) (ast.Constant, error) {

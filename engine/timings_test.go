@@ -130,8 +130,8 @@ func TestTimingTransformDerivedCountsExcludeTmpAndIncludeZeroBase(t *testing.T) 
 	}
 	rawDerived := factstore.NewMultiIndexedArrayInMemoryStore()
 	counter := &countingFactStore{MultiIndexedArrayInMemoryStore: rawDerived, counts: make(map[ast.PredicateSym]int)}
-	baseView, _ := newRestrictedFactStore(session.currentFacts.base, plan.basePredicates, session.currentFacts.factCounts)
-	store := factstore.NewMergedStore([]factstore.ReadOnlyFactStore{baseView, plan.ruleFacts}, counter)
+	reads, _ := newRoutedReadSet(session.currentFacts.base, plan.basePredicates, session.currentFacts.factCounts)
+	store := reads.store(counter)
 	stats, err := runEvaluation(plan.info, plan.strata, plan.predToStratum, store, 0, nil)
 	if err != nil {
 		t.Fatal(err)
