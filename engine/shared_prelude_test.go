@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"codeberg.org/TauCeti/mangle-go/ast"
+	"codeberg.org/TauCeti/mangle-go/factstore"
 	"github.com/bigbizze/lintai/backend"
 	"github.com/bigbizze/lintai/backend/typescript"
 	"github.com/bigbizze/lintai/diagnostics"
@@ -883,4 +885,201 @@ func assertFactLimitFailure(t *testing.T, items []diagnostics.Diagnostic, ruleID
 	if len(items) != 1 || items[0].DiagnosticKind != diagnostics.KindRuleExecutionError || items[0].Phase != "evaluation" || !strings.Contains(items[0].Message, "fact size limit") {
 		t.Fatalf("%s expected evaluation fact size limit error, got %+v", ruleID, items)
 	}
+}
+
+func TestSharedPreludeJoinOrderUsesSharedCounts(t *testing.T) {
+	t.Run("shared_closure_reorders_after_tiny_and_populates_counts_without_timing", func(t *testing.T) {
+		info, strata, predToStratum := analyzeSnippet(t, `
+			Decl edge(A, B) descr [extensional()].
+			Decl tiny(B) descr [extensional()].
+			Decl reach(A, B).
+			reach(A, B) :- edge(A, B).
+			reach(A, C) :- edge(A, B), reach(B, C).
+			Decl out(A, B).
+			out(A, B) :- reach(A, B), tiny(B).
+		`)
+		edgeSym := ast.PredicateSym{Symbol: "edge", Arity: 2}
+		tinySym := ast.PredicateSym{Symbol: "tiny", Arity: 1}
+		reachSym := ast.PredicateSym{Symbol: "reach", Arity: 2}
+		plan := &rulePlan{
+			info:          info,
+			strata:        strata,
+			predToStratum: predToStratum,
+			ruleFacts:     factstore.NewMultiIndexedArrayInMemoryStore(),
+			basePredicates: map[ast.PredicateSym]struct{}{
+				edgeSym: {},
+				tinySym: {},
+			},
+		}
+		baseCounts := map[ast.PredicateSym]int{
+			edgeSym: 50,
+			tinySym: 5,
+		}
+
+		// Without a shared input, reach is unsized so the order stays unchanged.
+		privateCounts := collectKnownEDBCounts(plan, baseCounts)
+		privatePlan := planJoinOrder(plan.info, plan.predToStratum, privateCounts)
+		if privatePlan.changed {
+			t.Fatalf("expected private plan without shared input to keep original order, got %v",
+				clausePremiseStrings(findRuleClause(t, privatePlan.info, "out")))
+		}
+		if got := clausePremiseStrings(findRuleClause(t, privatePlan.info, "out")); !reflect.DeepEqual(got, []string{"reach(A,B)", "tiny(B)"}) {
+			t.Fatalf("private premises = %v, want [reach(A,B) tiny(B)]", got)
+		}
+
+		sharedStore := factstore.NewMultiIndexedArrayInMemoryStore()
+		for i := range 500 {
+			sharedStore.Add(ast.NewAtom("reach", ast.String(fmt.Sprintf("a%d", i)), ast.String(fmt.Sprintf("b%d", i))))
+		}
+		baseStore := factstore.NewMultiIndexedArrayInMemoryStore()
+		for i := range 5 {
+			baseStore.Add(ast.NewAtom("tiny", ast.String(fmt.Sprintf("b%d", i))))
+		}
+		countingBase := newCountingReadStore(baseStore)
+		countingShared := newCountingReadStore(sharedStore)
+		sharedInput := consumerSharedInput{
+			id:         "reach/2",
+			store:      countingShared,
+			predicates: map[ast.PredicateSym]struct{}{reachSym: {}},
+			counts:     map[ast.PredicateSym]int{reachSym: 500},
+		}
+		if _, perr := plan.evaluate(countingBase, baseCounts, nil, nil, evalOptions{
+			shared: []consumerSharedInput{sharedInput},
+		}); perr != nil {
+			t.Fatalf("plan.evaluate with shared input failed: %v", perr)
+		}
+		if len(countingBase.queries) != 1 || countingBase.queries[0].predicate != "tiny" || countingBase.queries[0].boundMask[0] {
+			t.Fatalf("expected 1 unindexed scan of tiny, got %+v", countingBase.queries)
+		}
+		if len(countingShared.queries) != 5 {
+			t.Fatalf("expected 5 indexed probes of shared reach, got %d (%+v)", len(countingShared.queries), countingShared.queries)
+		}
+		for i, q := range countingShared.queries {
+			if q.predicate != "reach" || !reflect.DeepEqual(q.boundMask, []bool{false, true}) {
+				t.Fatalf("reach query %d = %+v, want boundMask [false true]", i, q)
+			}
+		}
+	})
+
+	t.Run("zero_row_and_missing_shared_counts", func(t *testing.T) {
+		info, strata, predToStratum := analyzeSnippet(t, `
+			Decl edge(A, B) descr [extensional()].
+			Decl scope(A, B) descr [extensional()].
+			Decl reach(A, B).
+			reach(A, B) :- edge(A, B).
+			reach(A, C) :- edge(A, B), reach(B, C).
+			Decl out(A, B).
+			out(A, B) :- scope(A, B), reach(A, B).
+		`)
+		edgeSym := ast.PredicateSym{Symbol: "edge", Arity: 2}
+		scopeSym := ast.PredicateSym{Symbol: "scope", Arity: 2}
+		reachSym := ast.PredicateSym{Symbol: "reach", Arity: 2}
+		plan := &rulePlan{
+			info:          info,
+			strata:        strata,
+			predToStratum: predToStratum,
+			ruleFacts:     factstore.NewMultiIndexedArrayInMemoryStore(),
+			basePredicates: map[ast.PredicateSym]struct{}{
+				edgeSym:  {},
+				scopeSym: {},
+			},
+		}
+		scopeRows := [][2]string{{"a0", "b0"}, {"a1", "b1"}}
+		baseStore := factstore.NewMultiIndexedArrayInMemoryStore()
+		for _, pair := range scopeRows {
+			baseStore.Add(ast.NewAtom("scope", ast.String(pair[0]), ast.String(pair[1])))
+		}
+		baseCounts := map[ast.PredicateSym]int{
+			edgeSym:  10,
+			scopeSym: len(scopeRows),
+		}
+
+		cases := []struct {
+			name             string
+			sharedRows       [][2]string
+			inputCounts      map[ast.PredicateSym]int
+			wantSharedCount  int
+			wantCountPresent bool
+			wantReachFirst   bool
+		}{
+			{
+				name:             "zero_row",
+				inputCounts:      map[ast.PredicateSym]int{reachSym: 0},
+				wantSharedCount:  0,
+				wantCountPresent: true,
+				wantReachFirst:   true,
+			},
+			{
+				name:             "missing_count",
+				sharedRows:       [][2]string{{"a0", "b0"}},
+				inputCounts:      map[ast.PredicateSym]int{},
+				wantCountPresent: false,
+				wantReachFirst:   false,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				sharedStore := factstore.NewMultiIndexedArrayInMemoryStore()
+				for _, pair := range tc.sharedRows {
+					sharedStore.Add(ast.NewAtom("reach", ast.String(pair[0]), ast.String(pair[1])))
+				}
+
+				input := consumerSharedInput{
+					id:         "reach/2",
+					store:      sharedStore,
+					predicates: map[ast.PredicateSym]struct{}{reachSym: {}},
+					counts:     tc.inputCounts,
+				}
+				pruned, ok := pruneConsumerPlan(plan, []consumerSharedInput{input}, DefaultFactLimit, false)
+				if !ok {
+					t.Fatal("expected pruneConsumerPlan to succeed")
+				}
+				gotCount, exists := pruned.sharedCounts[reachSym]
+				if exists != tc.wantCountPresent || (exists && gotCount != tc.wantSharedCount) {
+					t.Fatalf("pruned.sharedCounts[reach/2] = (%d, %v), want (%d, %v)",
+						gotCount, exists, tc.wantSharedCount, tc.wantCountPresent)
+				}
+
+				countingBase := newCountingReadStore(baseStore)
+				countingShared := newCountingReadStore(sharedStore)
+				input.store = countingShared
+				// Reset queries right before Mangle runs so newRestrictedFactStore's
+				// setup count scan on missing_count is excluded from join-order assertions.
+				if _, perr := plan.evaluate(countingBase, baseCounts, nil, nil, evalOptions{
+					shared: []consumerSharedInput{input},
+					beforeEvaluation: func() {
+						countingBase.lookups = 0
+						countingBase.queries = nil
+						countingShared.lookups = 0
+						countingShared.queries = nil
+					},
+				}); perr != nil {
+					t.Fatalf("plan.evaluate failed: %v", perr)
+				}
+
+				if tc.wantReachFirst {
+					if len(countingShared.queries) != 1 || countingShared.queries[0].predicate != "reach" || !reflect.DeepEqual(countingShared.queries[0].boundMask, []bool{false, false}) || countingShared.queries[0].yieldCount != 0 {
+						t.Fatalf("expected 1 empty unindexed scan of reach, got %+v", countingShared.queries)
+					}
+					if len(countingBase.queries) != 0 {
+						t.Fatalf("expected 0 scans of scope after empty reach, got %+v", countingBase.queries)
+					}
+					return
+				}
+
+				if len(countingBase.queries) != 1 || countingBase.queries[0].predicate != "scope" || !reflect.DeepEqual(countingBase.queries[0].boundMask, []bool{false, false}) || countingBase.queries[0].yieldCount != len(scopeRows) {
+					t.Fatalf("expected 1 unindexed scan of scope, got %+v", countingBase.queries)
+				}
+				if len(countingShared.queries) != len(scopeRows) {
+					t.Fatalf("expected %d bound probes of reach after scope, got %+v", len(scopeRows), countingShared.queries)
+				}
+				for i, q := range countingShared.queries {
+					if q.predicate != "reach" || !reflect.DeepEqual(q.boundMask, []bool{true, true}) {
+						t.Fatalf("reach query %d = %+v, want boundMask [true true]", i, q)
+					}
+				}
+			})
+		}
+	})
 }

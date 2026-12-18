@@ -356,7 +356,7 @@ func TestJoinOrderAmbientUseUnrelatedSitesDoNotMultiplyWork(t *testing.T) {
 				return siteLookups, siteYielded, violations, queriedAllowedSite
 			}
 
-			optLookupsSmall, optYieldSmall, vSmall, queriedAllowedSmall := measure(20, false)
+			optLookupsSmall, optYieldSmall, vSmall, queriedAllowedSmall := measure(40, false)
 			optLookupsLarge, optYieldLarge, vLarge, queriedAllowedLarge := measure(400, false)
 			_, origYieldLarge, vOrig, _ := measure(400, true)
 
@@ -493,6 +493,23 @@ func TestJoinOrderNegAtomAndIneqReplacement(t *testing.T) {
 				clausePremiseStrings(findRuleClause(t, planned.info, "out")))
 		}
 
+		// Two unsized atoms of different arity keep original order.
+		infoDiffArity, _, predToStratumDiffArity := analyzeSnippet(t, `
+			Decl raw3(X, File, Layer) descr [extensional()].
+			Decl raw1(X) descr [extensional()].
+			Decl wide(X, File, Layer).
+			Decl narrow(X).
+			wide(X, File, Layer) :- raw3(X, File, Layer).
+			narrow(X) :- raw1(X).
+			Decl out(X, File, Layer).
+			out(X, File, Layer) :- wide(X, File, Layer), narrow(X).
+		`)
+		plannedDiffArity := planJoinOrder(infoDiffArity, predToStratumDiffArity, map[ast.PredicateSym]int{})
+		if plannedDiffArity.changed {
+			t.Fatalf("expected unsized atoms of different arity to keep original order, got %v",
+				clausePremiseStrings(findRuleClause(t, plannedDiffArity.info, "out")))
+		}
+
 		// Tied base counts keep original position.
 		infoTie, _, predToStratumTie := analyzeSnippet(t, `
 			Decl a(X, Y) descr [extensional()].
@@ -587,6 +604,177 @@ func TestJoinOrderNegAtomAndIneqReplacement(t *testing.T) {
 			t.Fatalf("plan info was mutated: got %v, want %v", after, origOrder)
 		}
 	})
+}
+
+func TestJoinOrderRequiredOrders(t *testing.T) {
+	scopeChainProg := `
+		Decl seed_scope(F, File) descr [extensional()].
+		Decl seed_flagged(T) descr [extensional()].
+		Decl link(F, S) descr [extensional()].
+		Decl param(S, T) descr [extensional()].
+		Decl scope(F, File).
+		Decl flagged(T).
+		scope(F, File) :- seed_scope(F, File).
+		flagged(T) :- seed_flagged(T).
+		Decl out(F).
+		out(F) :- scope(F, File), link(F, S), param(S, T), flagged(T).
+	`
+	ambientReachFirstProg := `
+		Decl edge(A, B) descr [extensional()].
+		Decl site(Site, File) descr [extensional()].
+		Decl use(Site, Source, Kind) descr [extensional()].
+		Decl reach(Shell, File).
+		reach(A, B) :- edge(A, B).
+		reach(A, C) :- edge(A, B), reach(B, C).
+		Decl out(Site, Shell, Source).
+		out(Site, Shell, Source) :- reach(Shell, File), site(Site, File), use(Site, Source, _).
+	`
+
+	cases := []struct {
+		name        string
+		prog        string
+		counts      map[ast.PredicateSym]int
+		wantOrder   []string
+		wantChanged bool
+	}{
+		{
+			name: "unsized_first_growing_sized_chain_unchanged",
+			prog: scopeChainProg,
+			counts: map[ast.PredicateSym]int{
+				{Symbol: "link", Arity: 2}:  9000,
+				{Symbol: "param", Arity: 2}: 14000,
+			},
+			wantOrder:   []string{"scope(F,File)", "link(F,S)", "param(S,T)", "flagged(T)"},
+			wantChanged: false,
+		},
+		{
+			name: "unsized_first_below_tenfold_ratio_unchanged",
+			prog: scopeChainProg,
+			counts: map[ast.PredicateSym]int{
+				{Symbol: "link", Arity: 2}:  9000,
+				{Symbol: "param", Arity: 2}: 5000,
+			},
+			wantOrder:   []string{"scope(F,File)", "link(F,S)", "param(S,T)", "flagged(T)"},
+			wantChanged: false,
+		},
+		{
+			name: "unsized_first_at_tenfold_ratio_reordered",
+			prog: scopeChainProg,
+			counts: map[ast.PredicateSym]int{
+				{Symbol: "link", Arity: 2}:  9000,
+				{Symbol: "param", Arity: 2}: 900,
+			},
+			wantOrder:   []string{"param(S,T)", "flagged(T)", "link(F,S)", "scope(F,File)"},
+			wantChanged: true,
+		},
+		{
+			name: "unsized_different_arities_unchanged",
+			prog: `
+				Decl raw3(X, File, Layer) descr [extensional()].
+				Decl raw1(X) descr [extensional()].
+				Decl wide(X, File, Layer).
+				Decl narrow(X).
+				wide(X, File, Layer) :- raw3(X, File, Layer).
+				narrow(X) :- raw1(X).
+				Decl out(X, File, Layer).
+				out(X, File, Layer) :- wide(X, File, Layer), narrow(X).
+			`,
+			counts:      map[ast.PredicateSym]int{},
+			wantOrder:   []string{"wide(X,File,Layer)", "narrow(X)"},
+			wantChanged: false,
+		},
+		{
+			name: "ambient_reach_first_below_tenfold_unchanged",
+			prog: ambientReachFirstProg,
+			counts: map[ast.PredicateSym]int{
+				{Symbol: "site", Arity: 2}: 23,
+				{Symbol: "use", Arity: 3}:  3,
+			},
+			wantOrder:   []string{"reach(Shell,File)", "site(Site,File)", "use(Site,Source,_)"},
+			wantChanged: false,
+		},
+		{
+			name: "unsized_cycle_avoids_cartesian",
+			prog: `
+				Decl raw_src(A) descr [extensional()].
+				Decl edge(A, B) descr [extensional()].
+				Decl source(A).
+				Decl reach(A, B).
+				source(A) :- raw_src(A).
+				reach(A, B) :- edge(A, B).
+				reach(A, C) :- edge(A, B), reach(B, C).
+				Decl out(A, B).
+				out(A, B) :- source(A), source(B), reach(A, B), reach(B, A).
+			`,
+			counts:      map[ast.PredicateSym]int{},
+			wantOrder:   []string{"source(A)", "reach(A,B)", "reach(B,A)", "source(B)"},
+			wantChanged: true,
+		},
+		{
+			name: "empty_sized_moves_before_unsized_first",
+			prog: `
+				Decl raw3(X, File, Layer) descr [extensional()].
+				Decl empty(X) descr [extensional()].
+				Decl wide(X, File, Layer).
+				wide(X, File, Layer) :- raw3(X, File, Layer).
+				Decl out(X, File, Layer).
+				out(X, File, Layer) :- wide(X, File, Layer), empty(X).
+			`,
+			counts: map[ast.PredicateSym]int{
+				{Symbol: "empty", Arity: 1}: 0,
+			},
+			wantOrder:   []string{"empty(X)", "wide(X,File,Layer)"},
+			wantChanged: true,
+		},
+		{
+			name: "derived_then_const_bound_base_unchanged",
+			prog: `
+				Decl raw_contains(T, Inner) descr [extensional()].
+				Decl kind(Inner, Kind) descr [extensional()].
+				Decl contains(T, Inner).
+				contains(T, Inner) :- raw_contains(T, Inner).
+				Decl out(T, Inner).
+				out(T, Inner) :- contains(T, Inner), kind(Inner, /any).
+			`,
+			counts: map[ast.PredicateSym]int{
+				{Symbol: "kind", Arity: 2}: 60000,
+			},
+			wantOrder:   []string{"contains(T,Inner)", "kind(Inner,/any)"},
+			wantChanged: false,
+		},
+		{
+			name: "closure_then_tiny_unchanged",
+			prog: `
+				Decl edge(A, B) descr [extensional()].
+				Decl tiny(B) descr [extensional()].
+				Decl closure(A, B).
+				closure(A, B) :- edge(A, B).
+				closure(A, C) :- edge(A, B), closure(B, C).
+				Decl out(A, B).
+				out(A, B) :- closure(A, B), tiny(B).
+			`,
+			counts: map[ast.PredicateSym]int{
+				{Symbol: "tiny", Arity: 1}: 5,
+			},
+			wantOrder:   []string{"closure(A,B)", "tiny(B)"},
+			wantChanged: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			info, _, predToStratum := analyzeSnippet(t, tc.prog)
+			planned := planJoinOrder(info, predToStratum, tc.counts)
+			if planned.changed != tc.wantChanged {
+				t.Fatalf("changed = %v, want %v (premises = %v)",
+					planned.changed, tc.wantChanged, clausePremiseStrings(findRuleClause(t, planned.info, "out")))
+			}
+			got := clausePremiseStrings(findRuleClause(t, planned.info, "out"))
+			if !reflect.DeepEqual(got, tc.wantOrder) {
+				t.Fatalf("premises = %v, want %v", got, tc.wantOrder)
+			}
+		})
+	}
 }
 
 // TestJoinOrderBarrierPreservation verifies that binding equalities, functions,
