@@ -163,9 +163,43 @@ func TestBuildSnapshotRecoveryReportsActiveFile(t *testing.T) {
 	ctx := &panicDuringFileContext{Context: context.Background(), file: files[1]}
 	snapshot, err := runSnapshotAttempt(func(extraction *snapshotExtraction) (*Snapshot, error) {
 		ctx.extraction = extraction
-		return buildSnapshotAttempt(ctx, BuildSnapshotRequest{WorkspaceRoot: root, Files: files}, extraction)
+		return buildSnapshotAttempt(ctx, BuildSnapshotRequest{WorkspaceRoot: root, Files: files}, extraction, nil)
 	})
 	if snapshot != nil || !errors.Is(err, ErrExtractionPanic) || !strings.Contains(err.Error(), "simulated file processing panic") || !strings.Contains(err.Error(), files[1]) || strings.Contains(err.Error(), files[0]) {
 		t.Fatalf("panic returned snapshot=%+v error=%v, want current file %q", snapshot, err, files[1])
+	}
+}
+
+func TestSharedExtractionStateRetainsPanicFile(t *testing.T) {
+	var nilShared *SharedExtractionState
+	called := false
+	nilShared.withFile("ignored.ts", func() { called = true })
+	if !called {
+		t.Fatal("nil SharedExtractionState.withFile did not invoke callback")
+	}
+
+	snapshot, err := runSnapshotAttempt(func(extraction *snapshotExtraction) (*Snapshot, error) {
+		shared := &SharedExtractionState{extraction: extraction}
+		shared.withFile("outer.ts", func() {
+			shared.withFile("inner.ts", func() {
+				panic("inner failure")
+			})
+		})
+		return nil, nil
+	})
+	if snapshot != nil || !errors.Is(err, ErrExtractionPanic) || !strings.Contains(err.Error(), "inner.ts") || strings.Contains(err.Error(), "outer.ts") {
+		t.Fatalf("nested panic returned snapshot=%+v error=%v, want inner.ts retained", snapshot, err)
+	}
+
+	snapshot, err = runSnapshotAttempt(func(extraction *snapshotExtraction) (*Snapshot, error) {
+		shared := &SharedExtractionState{extraction: extraction}
+		shared.withFile("outer.ts", func() {
+			shared.withFile("completed.ts", func() {})
+			panic("outer failure")
+		})
+		return nil, nil
+	})
+	if snapshot != nil || !errors.Is(err, ErrExtractionPanic) || !strings.Contains(err.Error(), "outer.ts") || strings.Contains(err.Error(), "completed.ts") {
+		t.Fatalf("post-nested panic returned snapshot=%+v error=%v, want outer.ts restored", snapshot, err)
 	}
 }

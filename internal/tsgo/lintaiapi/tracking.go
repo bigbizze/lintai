@@ -246,7 +246,8 @@ func (e *extractor) sourceDigest(file *ast.SourceFile) string {
 	if !ok {
 		digest = fmt.Sprintf("%x", sha256.Sum256([]byte(file.Text())))
 		e.sourceFileDigests[file] = digest
-		if byPath := e.operations.sourceDigests; byPath != nil {
+		if e.shared != nil && e.shared.sourceDigests != nil {
+			byPath := e.shared.sourceDigests
 			path := e.relativePath(file.FileName().AsString())
 			if previous, seen := byPath[path]; seen && previous != digest {
 				// BuildSnapshot rejects a path with conflicting coordinate text.
@@ -260,18 +261,18 @@ func (e *extractor) sourceDigest(file *ast.SourceFile) string {
 }
 
 func (e *extractor) restoreTracking(cacheKey, id string) bool {
-	if cacheKey == "" {
+	if cacheKey == "" || e.shared == nil {
 		return false
 	}
-	support, ok := e.operations.trackingCache[cacheKey]
+	support, ok := e.shared.trackingCache[cacheKey]
 	if !ok {
-		support, ok = e.operations.trackingPrevious[cacheKey]
+		support, ok = e.shared.trackingPrevious[cacheKey]
 	}
 	if !ok {
 		return false
 	}
-	if e.operations.trackingCache != nil {
-		e.operations.trackingCache[cacheKey] = support
+	if e.shared.trackingCache != nil {
+		e.shared.trackingCache[cacheKey] = support
 	}
 	if e.tracking == nil {
 		e.tracking = make(map[string]TrackingSupport)
@@ -281,11 +282,11 @@ func (e *extractor) restoreTracking(cacheKey, id string) bool {
 }
 
 func (e *extractor) rememberTracking(cacheKey, id string) {
-	if cacheKey == "" || e.operations.trackingCache == nil {
+	if cacheKey == "" || e.shared == nil || e.shared.trackingCache == nil {
 		return
 	}
 	if support, ok := e.tracking[id]; ok && support.Data != nil {
-		e.operations.trackingCache[cacheKey] = support
+		e.shared.trackingCache[cacheKey] = support
 	}
 }
 

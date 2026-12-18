@@ -35,7 +35,7 @@ func (e *extractor) collectCallArguments(source callSource, call string, node *a
 		case ast.IsRequireCall(argument, true):
 			e.trackImport(site, argument, ImportFormRequire, argument.Arguments()[0].Text())
 		}
-		if e.operations.parameterBindings {
+		if e.demand.has(DemandParameterBindings) {
 			e.bindArgument(site, argument)
 		}
 	}
@@ -48,8 +48,8 @@ func (e *extractor) bindArgument(site string, argument *ast.Node) {
 	if value == nil || !ast.IsIdentifier(value) {
 		return
 	}
-	if e.operations.visits != nil {
-		e.operations.visits.parameterBindings++
+	if e.programState.visits != nil {
+		e.programState.visits.parameterBindings++
 	}
 	symbol := e.checker.GetSymbolAtLocation(value)
 	if symbol == nil {
@@ -123,11 +123,11 @@ func (e *extractor) classifyDeclarationInitializer(fact *DeclarationFact, node *
 		return
 	}
 	file := ast.GetSourceFileOfNode(node)
-	if _, ok := e.plan.ownedPath(file); !ok {
+	if _, ok := e.programState.plan.ownedPath(file); !ok {
 		return
 	}
-	if e.operations.visits != nil {
-		e.operations.visits.declarationInitializers++
+	if e.programState.visits != nil {
+		e.programState.visits.declarationInitializers++
 	}
 	var value *ast.Node
 	if ast.IsVariableDeclaration(node) && node.Initializer() != nil {

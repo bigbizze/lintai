@@ -106,10 +106,9 @@ function exercise(cap: Capabilities, other: Other, inline: Inline, getter: Gette
 		t.Fatal(err)
 	}
 	owner := plan.programs[0]
-	operations := operationsForRelations(nil)
-	operations.plan, operations.owner = plan, owner
 	partial, err := buildSnapshotForGroup(context.Background(), host, root, files,
-		owner.group, owner.prepared, nil, nil, configs, nil, nil, timing, operations)
+		owner.group, owner.prepared, nil, nil, configs, nil, nil, timing,
+		demandForRelations(nil), nil, ProgramExtractionState{plan: plan, owner: owner})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -404,9 +403,10 @@ func TestObservationOriginValidation(t *testing.T) {
 	}
 	typ := typeChecker.GetReturnTypeOfSignature(signature)
 	ex := &extractor{
-		workspaceRoot: root, host: host, program: a.prepared.program, checker: typeChecker, plan: plan, owner: a,
-		operations: semanticOperations{typeStructure: true},
-		typeFacts:  make(map[string]*TypeFact), typeIDs: make(map[*checker.Type]string),
+		workspaceRoot: root, host: host, program: a.prepared.program, checker: typeChecker,
+		demand:       DemandTypeStructure,
+		programState: ProgramExtractionState{plan: plan, owner: a},
+		typeFacts:    make(map[string]*TypeFact), typeIDs: make(map[*checker.Type]string),
 		typeKeys: make(map[typeKeyAt]typeKeyResult), typeFactSeen: make(map[*checker.Type]struct{}),
 		typeShapes: make(map[*checker.Type]*typeShape), typeTruncated: make(map[*checker.Type]struct{}),
 	}
@@ -432,7 +432,7 @@ func TestObservationOriginValidation(t *testing.T) {
 	if ex.originError == nil || len(ex.accesses) != 0 {
 		t.Fatal("direct source-site collector accepted a foreign node")
 	}
-	synthetic := &extractor{plan: plan, owner: initial, program: initial.prepared.program}
+	synthetic := &extractor{programState: ProgramExtractionState{plan: plan, owner: initial}, program: initial.prepared.program}
 	if synthetic.validateOrigin(observationOrigin{rootFile: path("free.ts"), context: fallback}, "type", nil) || synthetic.originError == nil {
 		t.Fatal("distinct synthetic contexts were conflated")
 	}

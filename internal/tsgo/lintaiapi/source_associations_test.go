@@ -12,6 +12,8 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
+	"github.com/bigbizze/lintai/internal/tsgo/internal/bundled"
+	"github.com/bigbizze/lintai/internal/tsgo/internal/compiler"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/core"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/sourcemap"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/tspath"
@@ -809,4 +811,87 @@ func TestSourceEntriesUseResolvedCheckedIdentity(t *testing.T) {
 			t.Fatalf("a shared resolved file collapsed preserved instances: entries=%+v bindings=%+v", snapshot.SourceEntries, snapshot.SourceBindings)
 		}
 	})
+}
+
+func TestAuxiliaryExtractorIsolation(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeWorkspace(t, root, map[string]string{
+		"tsconfig.json":                                 `{"compilerOptions":{"module":"preserve","moduleResolution":"bundler"},"include":["src/**/*.ts"]}`,
+		"packages/checked/tsconfig.json":                `{"compilerOptions":{"module":"preserve","moduleResolution":"bundler"},"include":["src/**/*.ts"]}`,
+		"packages/checked/src/index.ts":                 `export function widget() { return 1; }`,
+		"node_modules/@fixture/checked/package.json":    `{"name":"@fixture/checked","types":"dist/index.d.ts"}`,
+		"node_modules/@fixture/checked/dist/index.d.ts": `export declare function widget(): number;`,
+		"src/app.ts":        `import { widget } from "@fixture/checked"; export const result = widget();`,
+		"source-links.json": `{"version":1,"entries":[{"checkedEntry":"node_modules/@fixture/checked/dist/index.d.ts","sourceEntry":"packages/checked/src/index.ts","sourceTsconfig":"packages/checked/tsconfig.json"}]}`,
+	})
+	workspaceRoot, err := normalizeAbsPath(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := normalizeFiles([]string{filepath.Join(root, "src/app.ts")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := compiler.NewCompilerHost(bundled.WrapFS(osvfs.FS()), bundled.LibPath(), nil, nil, nil)
+	entries, err := readSourceLinks(workspaceRoot, "source-links.json", host.FS())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 configured source entry, got %d", len(entries))
+	}
+	configs := newConfigCache(host)
+	timing := &extractTiming{}
+	auxiliary := newAuxiliarySourcePrograms(context.Background(), host, workspaceRoot, configs, timing)
+	defer auxiliary.close()
+
+	shared := &SharedExtractionState{
+		sourceDigests:    make(map[string]string),
+		extraction:       &snapshotExtraction{},
+		trackingCache:    make(map[string]TrackingSupport),
+		trackingPrevious: make(map[string]TrackingSupport),
+	}
+	view, outcome := auxiliary.forEntry(entries[0], shared)
+	if outcome != "" || view == nil || view.ex == nil {
+		t.Fatalf("auxiliary.forEntry failed: outcome=%q view=%+v", outcome, view)
+	}
+	if view.ex.shared != shared {
+		t.Fatal("auxiliary extractor did not receive SharedExtractionState")
+	}
+	if view.ex.demand != DemandSourceRecovery {
+		t.Fatalf("auxiliary extractor demand = %#x, want DemandSourceRecovery (%#x)", view.ex.demand, DemandSourceRecovery)
+	}
+	if view.ex.programState != (ProgramExtractionState{}) {
+		t.Fatalf("auxiliary extractor leaked ProgramExtractionState: %+v", view.ex.programState)
+	}
+
+	plan, err := planOrdinary(context.Background(), host, workspaceRoot, files, nil, false, false, configs, timing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var visits semanticOperationVisits
+	owner := plan.programs[0]
+	partial, err := buildSnapshotForGroup(
+		context.Background(), host, workspaceRoot, files,
+		owner.group, owner.prepared, nil, entries, configs, auxiliary, newSourceEntryResolutions(), timing,
+		DemandSourceRecovery, shared, ProgramExtractionState{plan: plan, owner: owner, visits: &visits},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(partial.SourceBindings) == 0 {
+		t.Fatal("expected source bindings from auxiliary extraction")
+	}
+	if visits != (semanticOperationVisits{}) {
+		t.Fatalf("auxiliary extraction bumped ordinary visits: %+v", visits)
+	}
+	if shared.sourceDigests["packages/checked/src/index.ts"] == "" {
+		t.Fatalf("auxiliary extractor did not record source digest into SharedExtractionState: %+v", shared.sourceDigests)
+	}
+	if len(shared.trackingCache) == 0 {
+		t.Fatal("auxiliary extractor did not populate shared trackingCache")
+	}
 }

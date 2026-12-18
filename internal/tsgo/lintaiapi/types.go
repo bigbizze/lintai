@@ -176,7 +176,7 @@ func (e *extractor) emitFunctionType(root *checker.Type, origin observationOrigi
 	if root == nil {
 		return ""
 	}
-	if !e.operations.typeStructure {
+	if !e.demand.has(DemandTypeStructure) {
 		return e.typeID(root)
 	}
 	activeIDs := make(map[string]struct{})

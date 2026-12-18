@@ -9,18 +9,113 @@ import (
 )
 
 // Only the external catalog test sees this test-build accessor.
-func MappedRelationsForTest() []string { return slices.Sorted(maps.Keys(relationOperations)) }
+func MappedRelationsForTest() []string { return slices.Sorted(maps.Keys(relationDemand)) }
 
-func TestUnknownRelationEnablesAllOperations(t *testing.T) {
-	for _, names := range [][]string{nil, {"unknown"}, {"fn", "unknown"}, {"unknown", "module"}} {
-		ops := operationsForRelations(names)
-		if !(ops.functions && ops.imports && ops.calls && ops.callDeclarations && ops.functionRefs &&
-			ops.typeRefs && ops.accesses && ops.ambient && ops.suspensions && ops.exports &&
-			ops.signatures && ops.declarationTypes && ops.typeStructure && ops.sourceRecovery &&
-			ops.arguments && ops.parameterBindings && ops.declarationInitializers &&
-			ops.assertions && ops.parameterUses &&
-			ops.argumentBindings && ops.argumentFunctions) {
-			t.Fatalf("%v did not enable all operations: %+v", names, ops)
+func TestDemandForRelations(t *testing.T) {
+	if got := demandForRelations(nil); got != allDemand {
+		t.Fatalf("demandForRelations(nil) = %#x, want %#x", got, allDemand)
+	}
+	if got := demandForRelations([]string{}); got != 0 {
+		t.Fatalf("demandForRelations([]string{}) = %#x, want 0", got)
+	}
+	for _, unknown := range [][]string{{"unknown"}, {"fn", "unknown"}, {"unknown", "module"}} {
+		if got := demandForRelations(unknown); got != allDemand {
+			t.Fatalf("demandForRelations(%v) = %#x, want %#x", unknown, got, allDemand)
+		}
+	}
+	for _, pair := range [][2]string{
+		{"import_edge", "fn"},          // disjoint
+		{"fn_signature", "call_edge"},  // overlapping
+		{"module", "import_edge"},      // zero + non-zero
+	} {
+		want := demandForRelations([]string{pair[0]}) | demandForRelations([]string{pair[1]})
+		if got := demandForRelations([]string{pair[0], pair[1]}); got != want {
+			t.Fatalf("demandForRelations(%v) = %#x, want %#x", pair, got, want)
+		}
+	}
+	if got := demandForRelations(MappedRelationsForTest()); got != allDemand {
+		t.Fatalf("demandForRelations(MappedRelationsForTest()) = %#x, want %#x", got, allDemand)
+	}
+}
+
+func TestEmptyNonNilDemandStillCollectsModulesDirectivesParseErrorsAndCompilerInputs(t *testing.T) {
+	root := t.TempDir()
+	files := writeWorkspace(t, root, map[string]string{
+		"src/good.ts":   `"use client"; export function helper() { return 1; }`,
+		"src/broken.ts": `export function broken( {`,
+	})
+	var visits semanticOperationVisits
+	attempt, err := buildSnapshotAttempt(context.Background(), BuildSnapshotRequest{
+		WorkspaceRoot: root, Files: files, RequestedRelations: []string{},
+	}, &snapshotExtraction{}, &visits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if visits != (semanticOperationVisits{}) {
+		t.Fatalf("empty demand ran semantic collectors: %+v", visits)
+	}
+	if len(attempt.Modules) != 2 || len(attempt.Directives) == 0 || len(attempt.ParseErrors) == 0 {
+		t.Fatalf("empty demand missed unconditional module data: modules=%d directives=%d parseErrors=%d",
+			len(attempt.Modules), len(attempt.Directives), len(attempt.ParseErrors))
+	}
+	if len(attempt.Functions) != 0 || len(attempt.Exports) != 0 || len(attempt.CallsUnresolved) != 0 {
+		t.Fatalf("empty demand populated semantic facts: functions=%d exports=%d", len(attempt.Functions), len(attempt.Exports))
+	}
+	snap, err := BuildSnapshot(context.Background(), BuildSnapshotRequest{
+		WorkspaceRoot: root, Files: files, RequestedRelations: []string{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.CompilerInputs) == 0 || len(snap.Modules) != 2 || len(snap.Directives) == 0 || len(snap.ParseErrors) == 0 {
+		t.Fatalf("BuildSnapshot with empty demand missed base outputs: inputs=%d modules=%d directives=%d parseErrors=%d",
+			len(snap.CompilerInputs), len(snap.Modules), len(snap.Directives), len(snap.ParseErrors))
+	}
+}
+
+func TestDeclarationFileDoesNotDisableRuntimeFunctionRefs(t *testing.T) {
+	root := t.TempDir()
+	files := writeWorkspace(t, root, map[string]string{
+		"tsconfig.json": `{"compilerOptions":{"module":"preserve","moduleResolution":"bundler","strict":true},"include":["src/**/*.ts"]}`,
+		"src/a_types.d.ts": `export declare function declared(): number;
+export declare const ref: typeof declared;`,
+		"src/b_runtime.ts": `export function helper() { return 1; }
+function apply(fn: () => number) { return fn(); }
+export function run() {
+  const ref = helper;
+  apply(helper);
+  apply(() => 2);
+  return ref;
+}`,
+	})
+	for _, relations := range [][]string{{"fn_ref"}, {"fn_ref", "call_arg_fn"}} {
+		var visits semanticOperationVisits
+		snap, err := buildSnapshotAttempt(context.Background(), BuildSnapshotRequest{
+			WorkspaceRoot: root, Files: files, RequestedRelations: relations,
+		}, &snapshotExtraction{}, &visits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(snap.Modules) != 2 || snap.Modules[0].Path != "src/a_types.d.ts" || snap.Modules[1].Path != "src/b_runtime.ts" {
+			t.Fatalf("expected .d.ts before runtime .ts, got modules=%+v", snap.Modules)
+		}
+		if visits.matchFnRef == 0 {
+			t.Fatalf("relations=%v did not run matchFnRef on runtime file after .d.ts", relations)
+		}
+		runtimeRefs := 0
+		for _, ref := range snap.FnRefs {
+			if ref.FromPath == "src/a_types.d.ts" {
+				t.Fatalf("unexpected fn_ref in declaration file: %+v", ref)
+			}
+			if ref.FromPath == "src/b_runtime.ts" {
+				runtimeRefs++
+			}
+		}
+		if runtimeRefs < 3 {
+			t.Fatalf("relations=%v expected runtime fn_refs after .d.ts, got %d: %+v", relations, runtimeRefs, snap.FnRefs)
+		}
+		if slices.Contains(relations, "call_arg_fn") && len(snap.ArgumentFunctions) != 2 {
+			t.Fatalf("expected 2 argument function bindings in runtime file after .d.ts, got %+v", snap.ArgumentFunctions)
 		}
 	}
 }
@@ -53,7 +148,7 @@ export const memoized = memo((value: number) => value);`})
 		var visits semanticOperationVisits
 		snapshot, err := buildSnapshotAttempt(context.Background(), BuildSnapshotRequest{
 			WorkspaceRoot: root, Files: files, RequestedRelations: relations, AmbientMatchers: testAmbientMatchers(),
-		}, &snapshotExtraction{visits: &visits})
+		}, &snapshotExtraction{}, &visits)
 		if err != nil {
 			t.Fatal(err)
 		}
