@@ -103,7 +103,7 @@ func TestAnalyzeAllPairsClosures(t *testing.T) {
 			want:   []string{"public_prop_contains", "ts.type_contains"},
 		},
 		{
-			name: "wildcard in contract-types shape",
+			name: "wildcard in signature type-contains shape",
 			program: `
 				Decl violation(Fn).
 				violation(Fn) :-
@@ -116,7 +116,7 @@ func TestAnalyzeAllPairsClosures(t *testing.T) {
 			want:   []string{"ts.type_contains"},
 		},
 		{
-			name: "wildcard in shell-ambient shape",
+			name: "wildcard in call-reach ambient-use shape",
 			program: `
 				Decl violation(Fn).
 				violation(Fn) :-
@@ -413,5 +413,116 @@ export function entry() { helper(); }
 	}
 	if len(violating.Diagnostics) != 2 {
 		t.Fatalf("expected 2 violations (entry and helper), got %+v", violating.Diagnostics)
+	}
+}
+
+func TestClosureWarningIndependentOfSharing(t *testing.T) {
+	repoRoot, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const tsSource = `export function bad() {}
+export function otherBad() {}
+export function helper() { bad(); }
+export function entry() { helper(); otherBad(); }
+`
+
+	const ruleOneSource = `import { dl, rule } from "@lintai/sdk";
+export default rule("test.calls-reach-one").version(1).program(dl` + "`" + `
+	Decl target(Fn).
+	target(Fn) :- ts.fn(Fn, _, "bad").
+
+	Decl violation(Fn).
+	violation(Fn) :- ts.calls_reach(Fn, Target), target(Target).
+` + "`" + `).report("violation").message(() => "reaches bad");
+`
+
+	const ruleTwoSource = `import { dl, rule } from "@lintai/sdk";
+export default rule("test.calls-reach-two").version(1).program(dl` + "`" + `
+	Decl target(Fn).
+	target(Fn) :- ts.fn(Fn, _, "otherBad").
+
+	Decl violation(Fn).
+	violation(Fn) :- ts.calls_reach(Fn, Target), target(Target).
+` + "`" + `).report("violation").message(() => "reaches otherBad");
+`
+
+	ruleDir := t.TempDir()
+	ruleOnePath := writeTestFile(t, ruleDir, "one.ts", ruleOneSource)
+	ruleTwoPath := writeTestFile(t, ruleDir, "two.ts", ruleTwoSource)
+
+	singleWorkspace := t.TempDir()
+	writeTestFile(t, singleWorkspace, "src/app.ts", tsSource)
+	singleSession := openTestSession(t, Config{
+		WorkspaceRoot: testpack.Build(t, repoRoot, singleWorkspace, ruleOnePath),
+	}, typescript.New(typescript.Options{Files: typescript.FileScopeWalk}))
+
+	var singleReport *TimingReport
+	singleResult, err := singleSession.Check(WithTimingSink(t.Context(), func(r TimingReport) {
+		singleReport = &r
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if singleReport == nil {
+		t.Fatal("expected timing report for single-rule session")
+	}
+	if len(singleReport.Shared) != 0 {
+		t.Fatalf("expected no shared entries for single rule, got %+v", singleReport.Shared)
+	}
+	if len(singleResult.Warnings) != 1 {
+		t.Fatalf("expected 1 warning in single-rule session, got %v", singleResult.Warnings)
+	}
+	assertClosureWarning(t, singleResult.Warnings, "test.calls-reach-one", "ts.calls_reach")
+
+	sharedWorkspace := t.TempDir()
+	writeTestFile(t, sharedWorkspace, "src/app.ts", tsSource)
+	sharedSession := openTestSession(t, Config{
+		WorkspaceRoot: testpack.Build(t, repoRoot, sharedWorkspace, ruleOnePath, ruleTwoPath),
+	}, typescript.New(typescript.Options{Files: typescript.FileScopeWalk}))
+
+	var sharedReport *TimingReport
+	sharedResult, err := sharedSession.Check(WithTimingSink(t.Context(), func(r TimingReport) {
+		sharedReport = &r
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sharedReport == nil {
+		t.Fatal("expected timing report for two-rule session")
+	}
+	foundShared := false
+	wantConsumers := []string{"test.calls-reach-one", "test.calls-reach-two"}
+	for _, entry := range sharedReport.Shared {
+		if entry.ID == "ts.calls_reach/2" {
+			foundShared = true
+			if entry.Rows == 0 {
+				t.Fatalf("expected non-zero shared rows for ts.calls_reach/2, got %+v", entry)
+			}
+			if !slices.Equal(entry.Consumers, wantConsumers) {
+				t.Fatalf("shared ts.calls_reach/2 consumers = %v, want %v", entry.Consumers, wantConsumers)
+			}
+		}
+	}
+	if !foundShared {
+		t.Fatalf("expected shared timing entry for ts.calls_reach/2, got %+v", sharedReport.Shared)
+	}
+
+	if len(sharedResult.Warnings) != 2 {
+		t.Fatalf("expected 2 warnings in two-rule session, got %v", sharedResult.Warnings)
+	}
+	assertClosureWarning(t, sharedResult.Warnings, "test.calls-reach-one", "ts.calls_reach")
+	assertClosureWarning(t, sharedResult.Warnings, "test.calls-reach-two", "ts.calls_reach")
+
+	var firstRuleWarningInShared string
+	for _, warning := range sharedResult.Warnings {
+		if strings.Contains(warning, "test.calls-reach-one") {
+			firstRuleWarningInShared = warning
+			break
+		}
+	}
+	if firstRuleWarningInShared != singleResult.Warnings[0] {
+		t.Fatalf("warning for test.calls-reach-one changed under sharing:\nshared: %q\nsingle: %q", firstRuleWarningInShared, singleResult.Warnings[0])
 	}
 }

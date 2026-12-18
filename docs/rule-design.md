@@ -160,4 +160,15 @@ Seeding by `shell_root(R)` limits derived rows to `|roots| * reachable` instead 
 
 Use an unrestricted binary closure only when a rule genuinely needs both ends unrestricted, such as cycle detection (`reach(A, B), reach(B, A), A != B`) or reporting arbitrary pairs.
 
-When a rule defines or uses an unrestricted binary closure whose external uses all filter only one side or project out an unrestricted side, lintai emits a warning in `engine.Result.Warnings` naming the rule and predicate. `lintai check` prints warnings to stderr without changing the exit code, `lintai serve` logs them, and `lintai test-rules` reports them separately without failing a passing suite.
+When a rule defines or uses an unrestricted binary closure whose external uses all filter only one side or project out an unrestricted side, lintai emits a warning in `engine.Result.Warnings` naming the rule and predicate. `lintai check` prints warnings to stderr without changing the exit code, `lintai serve` logs them, and `lintai test-rules` reports them separately without failing a passing suite. The warning is the same whether or not lintai shared the closure between rules, because sharing computes the pairs once and propagation does not compute them.
+
+### How lintai orders joins
+
+When you write a non-recursive clause, you can rely on these ordering rules:
+
+- lintai reorders the positive atoms of a non-recursive clause. It never changes results.
+- It does not move atoms across an external predicate such as `lintai.glob`, an equality that calls a function, an aggregate or a transform.
+- If the first atom is a relation that the rule derives, the clause starts there. There are two exceptions: an empty sized relation or a 0-arity relation still moves to the front, and when the order from that start joins a sized relation (base, `facts()` or shared prelude) and later a sized relation with at most one tenth of its estimated cost (row count, divided by 10 per constant argument), the clause starts from the smaller one.
+- If the first atom is a base relation, a `facts()` relation or a shared prelude closure, the clause starts from the smallest such relation in the clause.
+- After the start, lintai follows shared variables and evaluates an atom whose arguments are all bound before one that binds new variables.
+- To choose the start yourself, write a derived relation first. When a base relation with a constant argument is the selective one, write it first, for example `ts.type_kind(Inner, /any), contains(T, Inner)`.
