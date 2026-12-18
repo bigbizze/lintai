@@ -437,7 +437,7 @@ func orderPositives(positives []posCandidate, initialBound map[ast.Variable]stru
 			}
 			m := measureStep(c.posIdx, c, nil)
 			if maxEDBCost >= 0 && m.estCost*startOverrideRatio <= maxEDBCost {
-				if !hasOverride || compareStepMetrics(m, bestOverride, true) < 0 {
+				if !hasOverride || compareStepMetrics(m, bestOverride) < 0 {
 					bestOverride = m
 					hasOverride = true
 				}
@@ -491,7 +491,6 @@ type stepMetrics struct {
 func pickNextCandidate(positives []posCandidate, used []bool, bound map[ast.Variable]struct{}) int {
 	bestTier := math.MaxInt
 	var best stepMetrics
-	preferKnown := false
 
 	for i, c := range positives {
 		if used[i] {
@@ -501,8 +500,7 @@ func pickNextCandidate(positives []posCandidate, used []bool, bound map[ast.Vari
 		if m.tier < bestTier {
 			bestTier = m.tier
 			best = m
-			preferKnown = m.hasCount
-		} else if m.tier == bestTier && (bestTier != 3 || preferKnown) && compareStepMetrics(m, best, preferKnown) < 0 {
+		} else if m.tier == bestTier && m.hasCount == best.hasCount && (bestTier != 3 || best.hasCount) && compareStepMetrics(m, best) < 0 {
 			best = m
 		}
 	}
@@ -570,19 +568,7 @@ func measureStep(idx int, c posCandidate, bound map[ast.Variable]struct{}) stepM
 	}
 }
 
-func compareStepMetrics(a, b stepMetrics, preferKnown bool) int {
-	if a.hasCount != b.hasCount {
-		if preferKnown {
-			if a.hasCount {
-				return -1
-			}
-			return 1
-		}
-		if !a.hasCount {
-			return -1
-		}
-		return 1
-	}
+func compareStepMetrics(a, b stepMetrics) int {
 	if a.hasCount && b.hasCount && a.estCost != b.estCost {
 		if a.estCost < b.estCost {
 			return -1

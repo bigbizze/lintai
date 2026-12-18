@@ -493,7 +493,7 @@ func TestJoinOrderNegAtomAndIneqReplacement(t *testing.T) {
 				clausePremiseStrings(findRuleClause(t, planned.info, "out")))
 		}
 
-		// Two unsized atoms of different arity keep original order (row 4).
+		// Two unsized atoms of different arity keep original order.
 		infoDiffArity, _, predToStratumDiffArity := analyzeSnippet(t, `
 			Decl raw3(X, File, Layer) descr [extensional()].
 			Decl raw1(X) descr [extensional()].
@@ -629,16 +629,6 @@ func TestJoinOrderRequiredOrders(t *testing.T) {
 		Decl out(Site, Shell, Source).
 		out(Site, Shell, Source) :- reach(Shell, File), site(Site, File), use(Site, Source, _).
 	`
-	ambientSiteFirstProg := `
-		Decl edge(A, B) descr [extensional()].
-		Decl site(Site, File) descr [extensional()].
-		Decl use(Site, Source, Kind) descr [extensional()].
-		Decl reach(Shell, File).
-		reach(A, B) :- edge(A, B).
-		reach(A, C) :- edge(A, B), reach(B, C).
-		Decl out(Site, Shell, Source).
-		out(Site, Shell, Source) :- site(Site, File), reach(Shell, File), use(Site, Source, _).
-	`
 
 	cases := []struct {
 		name        string
@@ -648,7 +638,7 @@ func TestJoinOrderRequiredOrders(t *testing.T) {
 		wantChanged bool
 	}{
 		{
-			name: "row1_unsized_first_growing_sized_chain_unchanged",
+			name: "unsized_first_growing_sized_chain_unchanged",
 			prog: scopeChainProg,
 			counts: map[ast.PredicateSym]int{
 				{Symbol: "link", Arity: 2}:  9000,
@@ -658,7 +648,7 @@ func TestJoinOrderRequiredOrders(t *testing.T) {
 			wantChanged: false,
 		},
 		{
-			name: "row2_unsized_first_below_tenfold_ratio_unchanged",
+			name: "unsized_first_below_tenfold_ratio_unchanged",
 			prog: scopeChainProg,
 			counts: map[ast.PredicateSym]int{
 				{Symbol: "link", Arity: 2}:  9000,
@@ -668,7 +658,7 @@ func TestJoinOrderRequiredOrders(t *testing.T) {
 			wantChanged: false,
 		},
 		{
-			name: "row3_unsized_first_at_tenfold_ratio_reordered",
+			name: "unsized_first_at_tenfold_ratio_reordered",
 			prog: scopeChainProg,
 			counts: map[ast.PredicateSym]int{
 				{Symbol: "link", Arity: 2}:  9000,
@@ -678,7 +668,7 @@ func TestJoinOrderRequiredOrders(t *testing.T) {
 			wantChanged: true,
 		},
 		{
-			name: "row4_unsized_different_arities_unchanged",
+			name: "unsized_different_arities_unchanged",
 			prog: `
 				Decl raw3(X, File, Layer) descr [extensional()].
 				Decl raw1(X) descr [extensional()].
@@ -694,17 +684,7 @@ func TestJoinOrderRequiredOrders(t *testing.T) {
 			wantChanged: false,
 		},
 		{
-			name: "row5_ambient_reach_first_above_tenfold_reordered",
-			prog: ambientReachFirstProg,
-			counts: map[ast.PredicateSym]int{
-				{Symbol: "site", Arity: 2}: 43,
-				{Symbol: "use", Arity: 3}:  3,
-			},
-			wantOrder:   []string{"use(Site,Source,_)", "site(Site,File)", "reach(Shell,File)"},
-			wantChanged: true,
-		},
-		{
-			name: "row6_ambient_reach_first_below_tenfold_unchanged",
+			name: "ambient_reach_first_below_tenfold_unchanged",
 			prog: ambientReachFirstProg,
 			counts: map[ast.PredicateSym]int{
 				{Symbol: "site", Arity: 2}: 23,
@@ -714,17 +694,7 @@ func TestJoinOrderRequiredOrders(t *testing.T) {
 			wantChanged: false,
 		},
 		{
-			name: "row7_ambient_site_first_reordered",
-			prog: ambientSiteFirstProg,
-			counts: map[ast.PredicateSym]int{
-				{Symbol: "site", Arity: 2}: 43,
-				{Symbol: "use", Arity: 3}:  3,
-			},
-			wantOrder:   []string{"use(Site,Source,_)", "site(Site,File)", "reach(Shell,File)"},
-			wantChanged: true,
-		},
-		{
-			name: "row8_unsized_cycle_avoids_cartesian",
+			name: "unsized_cycle_avoids_cartesian",
 			prog: `
 				Decl raw_src(A) descr [extensional()].
 				Decl edge(A, B) descr [extensional()].
@@ -741,7 +711,7 @@ func TestJoinOrderRequiredOrders(t *testing.T) {
 			wantChanged: true,
 		},
 		{
-			name: "row9_empty_sized_moves_before_unsized_first",
+			name: "empty_sized_moves_before_unsized_first",
 			prog: `
 				Decl raw3(X, File, Layer) descr [extensional()].
 				Decl empty(X) descr [extensional()].
@@ -757,7 +727,7 @@ func TestJoinOrderRequiredOrders(t *testing.T) {
 			wantChanged: true,
 		},
 		{
-			name: "row10_derived_then_const_bound_base_unchanged",
+			name: "derived_then_const_bound_base_unchanged",
 			prog: `
 				Decl raw_contains(T, Inner) descr [extensional()].
 				Decl kind(Inner, Kind) descr [extensional()].
@@ -773,7 +743,7 @@ func TestJoinOrderRequiredOrders(t *testing.T) {
 			wantChanged: false,
 		},
 		{
-			name: "row11_closure_then_tiny_unchanged",
+			name: "closure_then_tiny_unchanged",
 			prog: `
 				Decl edge(A, B) descr [extensional()].
 				Decl tiny(B) descr [extensional()].

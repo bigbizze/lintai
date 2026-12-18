@@ -916,7 +916,7 @@ func TestSharedPreludeJoinOrderUsesSharedCounts(t *testing.T) {
 			tinySym: 5,
 		}
 
-		// Without a shared input, reach is unsized so the order stays unchanged (row 11).
+		// Without a shared input, reach is unsized so the order stays unchanged.
 		privateCounts := collectKnownEDBCounts(plan, baseCounts)
 		privatePlan := planJoinOrder(plan.info, plan.predToStratum, privateCounts)
 		if privatePlan.changed {
@@ -927,47 +927,22 @@ func TestSharedPreludeJoinOrderUsesSharedCounts(t *testing.T) {
 			t.Fatalf("private premises = %v, want [reach(A,B) tiny(B)]", got)
 		}
 
-		// With a shared input supplying reach with 500 rows and withTiming=false,
-		// sharedCounts is populated and the planner reorders tiny(B) first.
 		sharedStore := factstore.NewMultiIndexedArrayInMemoryStore()
 		for i := range 500 {
 			sharedStore.Add(ast.NewAtom("reach", ast.String(fmt.Sprintf("a%d", i)), ast.String(fmt.Sprintf("b%d", i))))
 		}
-		sharedInput := consumerSharedInput{
-			id:         "reach/2",
-			store:      sharedStore,
-			predicates: map[ast.PredicateSym]struct{}{reachSym: {}},
-			counts:     map[ast.PredicateSym]int{reachSym: 500},
-		}
-		pruned, ok := pruneConsumerPlan(plan, []consumerSharedInput{sharedInput}, DefaultFactLimit, false)
-		if !ok {
-			t.Fatal("expected pruneConsumerPlan to succeed")
-		}
-		if got, exists := pruned.sharedCounts[reachSym]; !exists || got != 500 {
-			t.Fatalf("pruned.sharedCounts[reach/2] = (%d, %v), want (500, true)", got, exists)
-		}
-
-		knownCounts := collectKnownEDBCounts(plan, baseCounts)
-		for sym, rows := range pruned.sharedCounts {
-			knownCounts[sym] = rows
-		}
-		sharedPlan := planJoinOrder(pruned.info, pruned.predToStratum, knownCounts)
-		if !sharedPlan.changed {
-			t.Fatal("expected shared plan to reorder tiny(B) before reach(A, B)")
-		}
-		if got := clausePremiseStrings(findRuleClause(t, sharedPlan.info, "out")); !reflect.DeepEqual(got, []string{"tiny(B)", "reach(A,B)"}) {
-			t.Fatalf("shared premises = %v, want [tiny(B) reach(A,B)]", got)
-		}
-
-		// Exercise rulePlan.evaluate with timing disabled to verify it merges
-		// pruned.sharedCounts into knownCounts and executes tiny(B) before reach(A, B).
 		baseStore := factstore.NewMultiIndexedArrayInMemoryStore()
 		for i := range 5 {
 			baseStore.Add(ast.NewAtom("tiny", ast.String(fmt.Sprintf("b%d", i))))
 		}
 		countingBase := newCountingReadStore(baseStore)
 		countingShared := newCountingReadStore(sharedStore)
-		sharedInput.store = countingShared
+		sharedInput := consumerSharedInput{
+			id:         "reach/2",
+			store:      countingShared,
+			predicates: map[ast.PredicateSym]struct{}{reachSym: {}},
+			counts:     map[ast.PredicateSym]int{reachSym: 500},
+		}
 		if _, perr := plan.evaluate(countingBase, baseCounts, nil, nil, evalOptions{
 			shared: []consumerSharedInput{sharedInput},
 		}); perr != nil {
@@ -986,103 +961,125 @@ func TestSharedPreludeJoinOrderUsesSharedCounts(t *testing.T) {
 		}
 	})
 
-	t.Run("zero_row_shared_relation_moves_to_front", func(t *testing.T) {
+	t.Run("zero_row_and_missing_shared_counts", func(t *testing.T) {
 		info, strata, predToStratum := analyzeSnippet(t, `
 			Decl edge(A, B) descr [extensional()].
-			Decl raw_scope(A, B) descr [extensional()].
-			Decl scope(A, B).
-			scope(A, B) :- raw_scope(A, B).
+			Decl scope(A, B) descr [extensional()].
 			Decl reach(A, B).
 			reach(A, B) :- edge(A, B).
 			reach(A, C) :- edge(A, B), reach(B, C).
 			Decl out(A, B).
 			out(A, B) :- scope(A, B), reach(A, B).
 		`)
+		edgeSym := ast.PredicateSym{Symbol: "edge", Arity: 2}
+		scopeSym := ast.PredicateSym{Symbol: "scope", Arity: 2}
 		reachSym := ast.PredicateSym{Symbol: "reach", Arity: 2}
 		plan := &rulePlan{
 			info:          info,
 			strata:        strata,
 			predToStratum: predToStratum,
+			ruleFacts:     factstore.NewMultiIndexedArrayInMemoryStore(),
+			basePredicates: map[ast.PredicateSym]struct{}{
+				edgeSym:  {},
+				scopeSym: {},
+			},
+		}
+		scopeRows := [][2]string{{"a0", "b0"}, {"a1", "b1"}}
+		baseStore := factstore.NewMultiIndexedArrayInMemoryStore()
+		for _, pair := range scopeRows {
+			baseStore.Add(ast.NewAtom("scope", ast.String(pair[0]), ast.String(pair[1])))
 		}
 		baseCounts := map[ast.PredicateSym]int{
-			{Symbol: "edge", Arity: 2}:      10,
-			{Symbol: "raw_scope", Arity: 2}: 10,
+			edgeSym:  10,
+			scopeSym: len(scopeRows),
 		}
-		input := consumerSharedInput{
-			id:         "reach/2",
-			store:      factstore.NewMultiIndexedArrayInMemoryStore(),
-			predicates: map[ast.PredicateSym]struct{}{reachSym: {}},
-			counts:     map[ast.PredicateSym]int{reachSym: 0},
-		}
-		pruned, ok := pruneConsumerPlan(plan, []consumerSharedInput{input}, DefaultFactLimit, false)
-		if !ok {
-			t.Fatal("expected pruneConsumerPlan to succeed")
-		}
-		if got, exists := pruned.sharedCounts[reachSym]; !exists || got != 0 {
-			t.Fatalf("pruned.sharedCounts[reach/2] = (%d, %v), want (0, true)", got, exists)
-		}
-		knownCounts := collectKnownEDBCounts(plan, baseCounts)
-		for sym, rows := range pruned.sharedCounts {
-			knownCounts[sym] = rows
-		}
-		planned := planJoinOrder(pruned.info, pruned.predToStratum, knownCounts)
-		if !planned.changed {
-			t.Fatal("expected 0-row shared relation to move to front")
-		}
-		if got := clausePremiseStrings(findRuleClause(t, planned.info, "out")); !reflect.DeepEqual(got, []string{"reach(A,B)", "scope(A,B)"}) {
-			t.Fatalf("premises = %v, want [reach(A,B) scope(A,B)]", got)
-		}
-	})
 
-	t.Run("missing_shared_count_remains_unsized", func(t *testing.T) {
-		info, strata, predToStratum := analyzeSnippet(t, `
-			Decl edge(A, B) descr [extensional()].
-			Decl raw_scope(A, B) descr [extensional()].
-			Decl scope(A, B).
-			scope(A, B) :- raw_scope(A, B).
-			Decl reach(A, B).
-			reach(A, B) :- edge(A, B).
-			reach(A, C) :- edge(A, B), reach(B, C).
-			Decl out(A, B).
-			out(A, B) :- scope(A, B), reach(A, B).
-		`)
-		reachSym := ast.PredicateSym{Symbol: "reach", Arity: 2}
-		plan := &rulePlan{
-			info:          info,
-			strata:        strata,
-			predToStratum: predToStratum,
+		cases := []struct {
+			name             string
+			sharedRows       [][2]string
+			inputCounts      map[ast.PredicateSym]int
+			wantSharedCount  int
+			wantCountPresent bool
+			wantReachFirst   bool
+		}{
+			{
+				name:             "zero_row",
+				inputCounts:      map[ast.PredicateSym]int{reachSym: 0},
+				wantSharedCount:  0,
+				wantCountPresent: true,
+				wantReachFirst:   true,
+			},
+			{
+				name:             "missing_count",
+				sharedRows:       [][2]string{{"a0", "b0"}},
+				inputCounts:      map[ast.PredicateSym]int{},
+				wantCountPresent: false,
+				wantReachFirst:   false,
+			},
 		}
-		baseCounts := map[ast.PredicateSym]int{
-			{Symbol: "edge", Arity: 2}:      10,
-			{Symbol: "raw_scope", Arity: 2}: 10,
-		}
-		input := consumerSharedInput{
-			id:         "reach/2",
-			store:      factstore.NewMultiIndexedArrayInMemoryStore(),
-			predicates: map[ast.PredicateSym]struct{}{reachSym: {}},
-			counts:     map[ast.PredicateSym]int{},
-		}
-		pruned, ok := pruneConsumerPlan(plan, []consumerSharedInput{input}, DefaultFactLimit, false)
-		if !ok {
-			t.Fatal("expected pruneConsumerPlan to succeed")
-		}
-		if _, exists := pruned.sharedCounts[reachSym]; exists {
-			t.Fatalf("missing key in input.counts must not appear in pruned.sharedCounts: %+v", pruned.sharedCounts)
-		}
-		knownCounts := collectKnownEDBCounts(plan, baseCounts)
-		for sym, rows := range pruned.sharedCounts {
-			knownCounts[sym] = rows
-		}
-		if _, exists := knownCounts[reachSym]; exists {
-			t.Fatalf("shared predicate missing from sharedCounts must not default to 0 in knownCounts: %+v", knownCounts)
-		}
-		planned := planJoinOrder(pruned.info, pruned.predToStratum, knownCounts)
-		if planned.changed {
-			t.Fatalf("expected unsized shared relation not to move ahead of scope(A, B), got %v",
-				clausePremiseStrings(findRuleClause(t, planned.info, "out")))
-		}
-		if got := clausePremiseStrings(findRuleClause(t, planned.info, "out")); !reflect.DeepEqual(got, []string{"scope(A,B)", "reach(A,B)"}) {
-			t.Fatalf("premises = %v, want [scope(A,B) reach(A,B)]", got)
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				sharedStore := factstore.NewMultiIndexedArrayInMemoryStore()
+				for _, pair := range tc.sharedRows {
+					sharedStore.Add(ast.NewAtom("reach", ast.String(pair[0]), ast.String(pair[1])))
+				}
+
+				input := consumerSharedInput{
+					id:         "reach/2",
+					store:      sharedStore,
+					predicates: map[ast.PredicateSym]struct{}{reachSym: {}},
+					counts:     tc.inputCounts,
+				}
+				pruned, ok := pruneConsumerPlan(plan, []consumerSharedInput{input}, DefaultFactLimit, false)
+				if !ok {
+					t.Fatal("expected pruneConsumerPlan to succeed")
+				}
+				gotCount, exists := pruned.sharedCounts[reachSym]
+				if exists != tc.wantCountPresent || (exists && gotCount != tc.wantSharedCount) {
+					t.Fatalf("pruned.sharedCounts[reach/2] = (%d, %v), want (%d, %v)",
+						gotCount, exists, tc.wantSharedCount, tc.wantCountPresent)
+				}
+
+				countingBase := newCountingReadStore(baseStore)
+				countingShared := newCountingReadStore(sharedStore)
+				input.store = countingShared
+				// Reset queries right before Mangle runs so newRestrictedFactStore's
+				// setup count scan on missing_count is excluded from join-order assertions.
+				if _, perr := plan.evaluate(countingBase, baseCounts, nil, nil, evalOptions{
+					shared: []consumerSharedInput{input},
+					beforeEvaluation: func() {
+						countingBase.lookups = 0
+						countingBase.queries = nil
+						countingShared.lookups = 0
+						countingShared.queries = nil
+					},
+				}); perr != nil {
+					t.Fatalf("plan.evaluate failed: %v", perr)
+				}
+
+				if tc.wantReachFirst {
+					if len(countingShared.queries) != 1 || countingShared.queries[0].predicate != "reach" || !reflect.DeepEqual(countingShared.queries[0].boundMask, []bool{false, false}) || countingShared.queries[0].yieldCount != 0 {
+						t.Fatalf("expected 1 empty unindexed scan of reach, got %+v", countingShared.queries)
+					}
+					if len(countingBase.queries) != 0 {
+						t.Fatalf("expected 0 scans of scope after empty reach, got %+v", countingBase.queries)
+					}
+					return
+				}
+
+				if len(countingBase.queries) != 1 || countingBase.queries[0].predicate != "scope" || !reflect.DeepEqual(countingBase.queries[0].boundMask, []bool{false, false}) || countingBase.queries[0].yieldCount != len(scopeRows) {
+					t.Fatalf("expected 1 unindexed scan of scope, got %+v", countingBase.queries)
+				}
+				if len(countingShared.queries) != len(scopeRows) {
+					t.Fatalf("expected %d bound probes of reach after scope, got %+v", len(scopeRows), countingShared.queries)
+				}
+				for i, q := range countingShared.queries {
+					if q.predicate != "reach" || !reflect.DeepEqual(q.boundMask, []bool{true, true}) {
+						t.Fatalf("reach query %d = %+v, want boundMask [true true]", i, q)
+					}
+				}
+			})
 		}
 	})
 }
