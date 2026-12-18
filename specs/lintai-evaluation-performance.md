@@ -17,14 +17,14 @@ Deliver three engine stages in order, plus author-facing support for recursive r
 
 Keep the expected gains distinct:
 
-- **Unmodified rule pack (engine stages 1–3).** Improves join order (`shell-ambient`, `no-cycles`), prelude recursion order (`backend/typescript/prelude.mg`) and duplicated prelude closures (`ts.calls_reach`, `ts.imports_reach`) with no consumer rule edits.
-- **Consumer rule updates (section 7).** The three type rules (`server-any`, `contract-types`, `total-contracts` — 26.9 of 59.4 CPU seconds in the trial, 23.6 CPU seconds saved) improve only when the consumer repository owner edits those rules to the propagation form, optionally using the `@lintai/sdk/ts` helper.
+- **Unmodified rule pack (engine stages 1–3).** Improves join order (Rule A, Rule B), prelude recursion order (`backend/typescript/prelude.mg`) and duplicated prelude closures (`ts.calls_reach`, `ts.imports_reach`) with no consumer rule edits.
+- **Consumer rule updates (section 7).** The three type rules (Rule C, Rule D, Rule E — 26.9 of 59.4 CPU seconds in the trial, 23.6 CPU seconds saved) improve only when the consumer repository owner edits those rules to the propagation form, optionally using the `@lintai/sdk/ts` helper.
 
 Cross-process caching, incremental evaluation across edits, a general Datalog optimizer, automatic demand-driven recursion and changes to the TypeScript vocabulary are outside this proposal.
 
 ## 2. Evidence and current behavior
 
-The installed 0.11.3 binary came from `b7e9a43`. Only documentation changed between that commit and the baseline. A temporary Go build overlay added CPU profile labels, evaluation statistics and a pass to count derived rows. The locked Kyrograph check at consumer revision `84d3bc98` analyzed 661 files with 27 rules. It took 51.54 s elapsed and peaked at 2,599,192 KiB RSS under concurrent machine load.
+The installed 0.11.3 binary came from `b7e9a43`. Only documentation changed between that commit and the baseline. A temporary Go build overlay added CPU profile labels, evaluation statistics and a pass to count derived rows. The locked check on a private consumer workspace analyzed 661 files with 27 rules. It took 51.54 s elapsed and peaked at 2,599,192 KiB RSS under concurrent machine load.
 
 | Profile measurement | Sampled CPU seconds |
 | --- | ---: |
@@ -40,11 +40,11 @@ The following experiment changed five rules in a temporary copy. Original and tr
 
 | Rule | Original CPU s | Trial CPU s | Change tested |
 | --- | ---: | ---: | --- |
-| shell-ambient | 25.66 | 7.52 | Start at shell scopes and join ambient uses first |
-| no-cycles | 6.80 | 1.75 | Start with reachable pairs before testing the reverse edge |
-| server-any | 9.80 | 0.99 | Propagate the presence of `any` to parent types |
-| contract-types | 7.33 | 1.71 | Propagate forbidden type identities to parents |
-| total-contracts | 9.80 | 0.62 | Propagate capability and application names to parents |
+| Rule A | 25.66 | 7.52 | Start at shell scopes and join ambient uses first |
+| Rule B | 6.80 | 1.75 | Start with reachable pairs before testing the reverse edge |
+| Rule C | 9.80 | 0.99 | Propagate the presence of `any` to parent types |
+| Rule D | 7.33 | 1.71 | Propagate forbidden type identities to parents |
+| Rule E | 9.80 | 0.62 | Propagate capability and application names to parents |
 | **Five jobs** | **59.39** | **12.59** | **79% less sampled CPU for these jobs** |
 
 These are rule rewrite results. They establish opportunities for the engine. They do not predict a whole-check speedup or prove equivalence for arbitrary programs.
@@ -130,6 +130,9 @@ Work on analyzed clauses. Do not rewrite source strings. Mangle evaluates positi
 
 - Match the cost model to `MultiIndexedArrayInMemoryStore.GetFacts` using only per-predicate base row counts and variable connectivity. The store indexes every argument position, but a lookup uses only the **first** non-variable argument, and Mangle's index maps are unexported so per-position distinct counts are not available. Treat a lookup as indexed when at least one argument is bound (noting that Mangle probes on the first bound position), prefer indexed lookups over full scans, and use base row counts and connectivity to rank candidates. That requires no extra memory during base store construction and handles both target cases.
 - Prefer selective starting relations, then indexed lookups with bound arguments. Avoid a Cartesian product when a connected premise can bind the same variables first. Break ties by original position. Retain the original order when costs are unknown and no structural improvement is evident.
+- Treat producer base relations, `facts()` relations, predicates with initial facts and shared prelude relations as sized (given exact row counts at planning time; shared prelude relations take their exact row counts from the shared result when a consumer uses a pruned plan, and a shared predicate absent from those counts remains unsized rather than zero). Every other rule-derived relation is unsized.
+- At tier 3 (when no unused atom shares a bound variable and none is a sized empty relation), keep an unsized earliest-written atom in place rather than reordering by arity or promoting a sized atom; when the earliest-written atom is sized, pick the sized atom with the lowest estimated cost.
+- For a clause whose first atom is unsized, apply the start override to restart from a later sized atom only when its estimated cost is at most one tenth of an earlier sized atom's estimated cost in the greedy order (a tenfold ratio, `estCost * 10 <= maxEDBCost`).
 - Re-place `NegAtom` and `Ineq` premises after moving positive atoms. Mangle's analysis already delays each `NegAtom` and `Ineq` until after the atom that binds its variables, and fixes that placement in the analyzed clause. The planner must re-place each one after the positive atoms that bind all its input variables.
 - Preserve wildcard and repeated-variable semantics. Keep binding equalities, functions, external predicates including globs, aggregates, transforms and temporal operations in their original evaluation context. Treat unsupported or potentially error-producing operations as barriers. Start with nonrecursive clauses.
 
@@ -166,7 +169,7 @@ Release all new stores at the end of the analysis, including errors and cancella
 
 ## 7. Recursive all-pairs patterns (authoring support, not an engine rewrite)
 
-Do not build automatic demand-driven recursive rewriting now. In the trial experiment, the three type rules (`server-any`, `contract-types`, `total-contracts`) accounted for 23.6 of the 46.8 CPU seconds saved, and each is a two-line rule edit that matches the propagation form already used in `backend/typescript/prelude.mg` (`type_reaches_unresolved`):
+Do not build automatic demand-driven recursive rewriting now. In the trial experiment, the three type rules (Rule C, Rule D, Rule E) accounted for 23.6 of the 46.8 CPU seconds saved, and each is a two-line rule edit that matches the propagation form already used in `backend/typescript/prelude.mg` (`type_reaches_unresolved`):
 
 ```text
 holds_any(T) :- ts.type_kind(T, /any).
