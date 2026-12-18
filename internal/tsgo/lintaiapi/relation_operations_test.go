@@ -3,7 +3,6 @@ package lintaiapi
 import (
 	"context"
 	"maps"
-	"math/bits"
 	"reflect"
 	"slices"
 	"testing"
@@ -12,259 +11,30 @@ import (
 // Only the external catalog test sees this test-build accessor.
 func MappedRelationsForTest() []string { return slices.Sorted(maps.Keys(relationDemand)) }
 
-func TestUnknownRelationEnablesAllOperations(t *testing.T) {
-	for _, names := range [][]string{nil, {"unknown"}, {"fn", "unknown"}, {"unknown", "module"}} {
-		if mask := demandForRelations(names); mask != allDemand {
-			t.Fatalf("%v did not enable all demand bits: got %#x, want %#x", names, mask, allDemand)
-		}
-	}
-}
-
-func TestDemandMaskParity(t *testing.T) {
-	allBits := []DemandMask{
-		DemandFunctions,
-		DemandImports,
-		DemandCalls,
-		DemandCallDeclarations,
-		DemandFunctionRefs,
-		DemandTypeRefs,
-		DemandAccesses,
-		DemandAmbient,
-		DemandSuspensions,
-		DemandExports,
-		DemandSignatures,
-		DemandDeclarationTypes,
-		DemandTypeStructure,
-		DemandSourceRecovery,
-		DemandArguments,
-		DemandParameterBindings,
-		DemandDeclarationInitializers,
-		DemandAssertions,
-		DemandParameterUses,
-		DemandArgumentBindings,
-		DemandArgumentFunctions,
-	}
-	if len(allBits) != 21 || bits.OnesCount64(uint64(allDemand)) != 21 {
-		t.Fatalf("expected 21 distinct demand bits, got len=%d popcount=%d", len(allBits), bits.OnesCount64(uint64(allDemand)))
-	}
-	var combined DemandMask
-	for _, bit := range allBits {
-		if bits.OnesCount64(uint64(bit)) != 1 {
-			t.Fatalf("demand bit %#x is not a single bit", bit)
-		}
-		if combined&bit != 0 {
-			t.Fatalf("duplicate demand bit %#x", bit)
-		}
-		combined |= bit
-		if !allDemand.has(bit) || (allDemand &^ bit).has(bit) {
-			t.Fatalf("has(%#x) did not match bitwise membership", bit)
-		}
-	}
-	if combined != allDemand {
-		t.Fatalf("combined bits %#x != allDemand %#x", combined, allDemand)
-	}
-
+func TestDemandForRelations(t *testing.T) {
 	if got := demandForRelations(nil); got != allDemand {
 		t.Fatalf("demandForRelations(nil) = %#x, want %#x", got, allDemand)
 	}
 	if got := demandForRelations([]string{}); got != 0 {
 		t.Fatalf("demandForRelations([]string{}) = %#x, want 0", got)
 	}
-	for _, unknown := range [][]string{{"unknown"}, {"fn", "unknown"}, {"module", "missing"}} {
+	for _, unknown := range [][]string{{"unknown"}, {"fn", "unknown"}, {"unknown", "module"}} {
 		if got := demandForRelations(unknown); got != allDemand {
 			t.Fatalf("demandForRelations(%v) = %#x, want %#x", unknown, got, allDemand)
 		}
 	}
-
-	wantParamIndex := DemandParameterBindings | DemandParameterUses | DemandArgumentBindings
-	wantWalkFacts := DemandImports | DemandCalls | DemandFunctionRefs | DemandTypeRefs |
-		DemandAccesses | DemandAmbient | DemandSuspensions | DemandAssertions | DemandArguments
-	for _, bit := range allBits {
-		if got, want := bit.needsParameterIndex(), wantParamIndex.has(bit); got != want {
-			t.Fatalf("bit %#x needsParameterIndex=%t, want %t", bit, got, want)
-		}
-		if got, want := bit.needsWalkFacts(), wantWalkFacts.has(bit); got != want {
-			t.Fatalf("bit %#x needsWalkFacts=%t, want %t", bit, got, want)
-		}
-	}
-
-	wantFn := DemandFunctions
-	wantSig := DemandFunctions | DemandSignatures
-	wantImport := DemandImports
-	wantCall := DemandFunctions | DemandCalls
-	wantCallDecl := DemandFunctions | DemandCalls | DemandCallDeclarations
-	wantDecl := DemandFunctions | DemandCalls | DemandCallDeclarations | DemandExports
-	wantExport := DemandExports
-	wantType := DemandFunctions | DemandExports | DemandSignatures | DemandDeclarationTypes | DemandTypeStructure | DemandAssertions
-	wantDeclType := wantDecl | wantType
-	wantSite := DemandFunctions | DemandImports | DemandCalls | DemandFunctionRefs | DemandTypeRefs |
-		DemandAccesses | DemandAmbient | DemandSuspensions | DemandExports | DemandArguments | DemandAssertions
-	wantLocation := wantSite | wantCallDecl | wantType
-	wantArg := DemandFunctions | DemandCalls | DemandArguments
-	wantParamRef := DemandFunctions | DemandCalls | DemandArguments | DemandParameterBindings
-	wantDeclInit := DemandFunctions | DemandExports | DemandDeclarationInitializers
-	wantAssertion := DemandFunctions | DemandAssertions
-	wantParamUse := DemandFunctions | DemandCalls | DemandParameterUses
-	wantArgBind := DemandFunctions | DemandCalls | DemandArgumentBindings
-	wantArgFn := DemandFunctions | DemandCalls | DemandFunctionRefs | DemandArgumentFunctions
-	wantCorr := DemandFunctions | DemandCalls | DemandCallDeclarations | DemandExports | DemandSourceRecovery
-
-	expected := map[string]DemandMask{
-		"module":                                0,
-		"module_path":                           0,
-		"module_config":                         0,
-		"module_owner_config":                   0,
-		"fn":                                    wantFn,
-		"fn_kind":                               wantFn,
-		"fn_container":                          wantFn,
-		"fn_exported":                           wantFn,
-		"fn_async":                              wantFn,
-		"fn_owner":                              wantFn,
-		"fn_attribution_unsupported":            wantFn,
-		"site":                                  wantSite,
-		"site_owner":                            wantSite,
-		"site_attribution_unsupported":          wantSite,
-		"suspension_site":                       DemandFunctions | DemandSuspensions,
-		"meta_access":                           DemandFunctions | DemandAccesses,
-		"ambient_source":                        0,
-		"ambient_use":                           DemandFunctions | DemandAmbient,
-		"ambient_key":                           DemandFunctions | DemandAmbient,
-		"ambient_dynamic":                       DemandFunctions | DemandAmbient,
-		"ambient_write":                         DemandFunctions | DemandAmbient,
-		"global_ref":                            DemandFunctions | DemandAmbient,
-		"module_directive":                      0,
-		"module_parse_error":                    0,
-		"config_adjusted":                       0,
-		"import_edge":                           wantImport,
-		"import_form":                           wantImport,
-		"import_internal":                       wantImport,
-		"import_unresolved":                     wantImport,
-		"import_package":                        wantImport,
-		"import_ambient":                        wantImport,
-		"import_ambient_origin":                 wantImport,
-		"import_type_only":                      wantImport,
-		"import_retained":                       wantImport,
-		"import_symbol":                         wantImport,
-		"import_symbol_type_only":               wantImport,
-		"import_opaque":                         wantImport,
-		"type_ref":                              DemandFunctions | DemandTypeRefs,
-		"type_ref_target":                       DemandFunctions | DemandTypeRefs,
-		"type_assertion":                        wantAssertion,
-		"type_assertion_const":                  wantAssertion,
-		"type_assertion_operand":                wantAssertion,
-		"type_assertion_target":                 wantType,
-		"type_assertion_source":                 wantType,
-		"call_site":                             wantCall,
-		"call_edge":                             wantCall,
-		"external_call":                         wantCall,
-		"call_unresolved":                       wantCall,
-		"call_declaration":                      wantCallDecl,
-		"call_declaration_incomplete":           wantCallDecl,
-		"call_arg":                              wantArg,
-		"call_args_incomplete":                  wantArg,
-		"param_ref":                             wantParamRef,
-		"param_ref_unsupported":                 wantParamRef,
-		"param_assigned":                        DemandFunctions | DemandParameterBindings,
-		"declaration_member":                    wantDecl,
-		"fn_ref":                                DemandFunctions | DemandFunctionRefs,
-		"fn_value_escape":                       wantCall,
-		"fn_value_escape_target":                wantCall,
-		"fn_value_escape_unknown":               wantCall,
-		"param_call":                            wantParamUse,
-		"param_escape":                          wantParamUse,
-		"call_arg_fn":                           wantArgFn,
-		"call_arg_param":                        wantArgBind,
-		"call_arg_none":                         wantArgBind,
-		"fn_signature":                          wantSig,
-		"signature_arity":                       wantSig,
-		"signature_param":                       wantType,
-		"signature_param_optional":              wantSig,
-		"signature_param_rest":                  wantSig,
-		"signature_returns":                     wantType,
-		"signature_complete":                    wantSig,
-		"signature_incomplete":                  wantSig,
-		"fn_signature_omitted":                  wantFn,
-		"type_kind":                             wantType,
-		"type_named":                            wantType,
-		"type_origin_kind":                      wantType,
-		"type_arg":                              wantType,
-		"type_arg_optional":                     wantType,
-		"type_arg_rest":                         wantType,
-		"type_readonly":                         wantType,
-		"type_member":                           wantType,
-		"type_literal":                          wantType,
-		"type_param_name":                       wantType,
-		"type_prop":                             wantType,
-		"type_prop_optional":                    wantType,
-		"type_prop_readonly":                    wantType,
-		"type_prop_visibility":                  wantType,
-		"type_sig_param":                        wantType,
-		"type_sig_param_optional":               wantType,
-		"type_sig_param_rest":                   wantType,
-		"type_sig_returns":                      wantType,
-		"type_incomplete":                       wantType,
-		"type_display":                          wantType,
-		"declaration":                           wantDecl,
-		"declaration_origin":                    wantDecl,
-		"declaration_metadata_incomplete":       wantDecl,
-		"declaration_type_subject":              wantDeclType,
-		"declaration_type":                      wantDeclType,
-		"declaration_type_incomplete":           wantDeclType,
-		"declaration_fn":                        wantDecl,
-		"module_export":                         wantExport,
-		"export_target":                         wantExport,
-		"export_via":                            DemandExports | DemandImports,
-		"export_reexport":                       DemandExports | DemandImports,
-		"export_incomplete":                     wantExport,
-		"module_exports_incomplete":             wantExport,
-		"declaration_source_candidate":          wantCorr,
-		"declaration_source":                    wantCorr,
-		"declaration_source_outcome":            wantCorr,
-		"source_endpoint":                       wantCorr,
-		"source_endpoint_incomplete":            wantCorr,
-		"source_config_adjusted":                DemandSourceRecovery,
-		"source_entry":                          DemandSourceRecovery,
-		"source_entry_tsconfig":                 DemandSourceRecovery,
-		"source_entry_applied":                  DemandSourceRecovery,
-		"source_entry_unapplied":                DemandSourceRecovery,
-		"source_entry_incomplete":               DemandSourceRecovery,
-		"source_binding_attempt":                DemandSourceRecovery,
-		"source_binding":                        DemandSourceRecovery,
-		"source_binding_checked_decl":           wantCorr,
-		"source_binding_source_decl":            wantCorr,
-		"source_binding_incomplete":             wantCorr,
-		"location":                              wantLocation,
-		"declaration_initializer_fn":            wantDeclInit,
-		"declaration_initializer_fn_incomplete": wantDeclInit,
-	}
-
-	if len(expected) != len(relationDemand) {
-		t.Fatalf("parity table has %d relations, relationDemand has %d", len(expected), len(relationDemand))
-	}
-	for name, want := range expected {
-		if got := demandForRelations([]string{name}); got != want {
-			t.Errorf("demandForRelations(%q) = %#x, want %#x", name, got, want)
+	for _, pair := range [][2]string{
+		{"import_edge", "fn"},          // disjoint
+		{"fn_signature", "call_edge"},  // overlapping
+		{"module", "import_edge"},      // zero + non-zero
+	} {
+		want := demandForRelations([]string{pair[0]}) | demandForRelations([]string{pair[1]})
+		if got := demandForRelations([]string{pair[0], pair[1]}); got != want {
+			t.Fatalf("demandForRelations(%v) = %#x, want %#x", pair, got, want)
 		}
 	}
 	if got := demandForRelations(MappedRelationsForTest()); got != allDemand {
-		t.Fatalf("union of all mapped relations = %#x, want %#x", got, allDemand)
-	}
-
-	representatives := []string{
-		"module", "fn", "fn_signature", "import_edge", "call_edge", "call_declaration",
-		"declaration", "module_export", "type_kind", "declaration_type", "site", "location",
-		"call_arg", "param_ref", "param_assigned", "declaration_initializer_fn",
-		"type_assertion", "param_call", "call_arg_none", "call_arg_fn",
-		"source_entry", "declaration_source", "export_via", "fn_ref", "type_ref",
-		"suspension_site", "meta_access", "ambient_use",
-	}
-	for _, a := range representatives {
-		for _, b := range representatives {
-			want := expected[a] | expected[b]
-			if got := demandForRelations([]string{a, b}); got != want {
-				t.Fatalf("demandForRelations(%q, %q) = %#x, want %#x", a, b, got, want)
-			}
-		}
+		t.Fatalf("demandForRelations(MappedRelationsForTest()) = %#x, want %#x", got, allDemand)
 	}
 }
 

@@ -32,14 +32,10 @@ const (
 	DemandParameterUses
 	DemandArgumentBindings
 	DemandArgumentFunctions
+	demandBitLimit
 )
 
-const allDemand = DemandFunctions | DemandImports | DemandCalls | DemandCallDeclarations |
-	DemandFunctionRefs | DemandTypeRefs | DemandAccesses | DemandAmbient |
-	DemandSuspensions | DemandExports | DemandSignatures | DemandDeclarationTypes |
-	DemandTypeStructure | DemandSourceRecovery | DemandArguments | DemandParameterBindings |
-	DemandDeclarationInitializers | DemandAssertions | DemandParameterUses |
-	DemandArgumentBindings | DemandArgumentFunctions
+const allDemand = demandBitLimit - 1
 
 func (m DemandMask) has(bit DemandMask) bool {
 	return m&bit != 0
