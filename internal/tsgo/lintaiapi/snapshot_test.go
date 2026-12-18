@@ -184,6 +184,31 @@ export const result = [1].map((x) => x);
 	})
 }
 
+func TestMergeSnapshotTrackingRules(t *testing.T) {
+	a := TrackingSupport{Description: `function "a"`, Data: map[string]any{"category": "function", "subject": []any{"named", "a"}}}
+	aCopy := TrackingSupport{Description: `function "a"`, Data: map[string]any{"category": "function", "subject": []any{"named", "a"}}}
+	b := TrackingSupport{Description: `function "b"`, Data: map[string]any{"category": "function", "subject": []any{"named", "b"}}}
+
+	merged := &Snapshot{}
+	for _, snap := range []*Snapshot{
+		{Tracking: map[string]TrackingSupport{"fn:1": a}, SourceTracking: map[string]TrackingSupport{"decl:1": a}},
+		{Tracking: map[string]TrackingSupport{"fn:1": aCopy}, SourceTracking: map[string]TrackingSupport{"decl:1": b}},
+	} {
+		if err := mergeSnapshot(merged, &validatedContribution{Snapshot: snap}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if merged.trackingConflict != "" || !reflect.DeepEqual(merged.Tracking["fn:1"], a) || !reflect.DeepEqual(merged.SourceTracking["decl:1"], a) {
+		t.Fatalf("unexpected conflict or overwrite: conflict=%q tracking=%+v source=%+v", merged.trackingConflict, merged.Tracking["fn:1"], merged.SourceTracking["decl:1"])
+	}
+	if err := mergeSnapshot(merged, &validatedContribution{Snapshot: &Snapshot{Tracking: map[string]TrackingSupport{"fn:1": b}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := finalizeSnapshot(merged, "", nil, nil, 0, nil, nil, nil, nil, nil); merged.trackingConflict != "fn:1" || err == nil || !strings.Contains(err.Error(), "inconsistent TypeScript tracking support for fn:1") {
+		t.Fatalf("conflict=%q err=%v, want tracking conflict for fn:1", merged.trackingConflict, err)
+	}
+}
+
 func TestBuildSnapshotUsesNearestTsConfigForAliasImports(t *testing.T) {
 	root := t.TempDir()
 	files := writeWorkspace(t, root, map[string]string{
