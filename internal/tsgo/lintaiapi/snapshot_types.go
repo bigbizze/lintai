@@ -1,5 +1,7 @@
 package lintaiapi
 
+import "github.com/bigbizze/lintai/observe"
+
 const (
 	ImportFormStatic       = "static"
 	ImportFormReexport     = "reexport"
@@ -435,7 +437,7 @@ type Snapshot struct {
 	ContextPaths            []string
 	CompilerFiles           []CompilerFile
 	// CompilerInputs is detached evidence for compiler-input validation.
-	CompilerInputs      []CompilerObservation
+	CompilerInputs      []observe.Record
 	capture             *resolutionInputFS
 	typeStructureVisits int
 	trackingKeyBuilds   int

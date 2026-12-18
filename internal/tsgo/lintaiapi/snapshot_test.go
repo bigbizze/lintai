@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/bigbizze/lintai/observe"
 )
 
 // V32, V33, V40: keys come from source syntax and no-change collection reuses them.
@@ -300,11 +302,11 @@ func TestBuildSnapshotTracksMissingNearestTsconfigForCreation(t *testing.T) {
 			before := build()
 			for _, path := range []string{"src/core/tsconfig.json", "src/tsconfig.json"} {
 				candidate := filepath.Join(root, path)
-				if !slices.ContainsFunc(before.CompilerInputs, func(input CompilerObservation) bool { return input.Path == candidate && observationMissing(input) }) {
+				if !slices.ContainsFunc(before.CompilerInputs, func(input observe.Record) bool { return input.Path == candidate && observationMissing(input) }) {
 					t.Fatalf("missing nearest-config candidate %s was not tracked: %+v", candidate, before.CompilerInputs)
 				}
 			}
-			if !existingConfig && !slices.ContainsFunc(before.CompilerInputs, func(input CompilerObservation) bool {
+			if !existingConfig && !slices.ContainsFunc(before.CompilerInputs, func(input observe.Record) bool {
 				return input.Path == filepath.Join(root, "tsconfig.json") && observationMissing(input)
 			}) {
 				t.Fatalf("missing root config was not tracked for the synthetic program: %+v", before.CompilerInputs)
@@ -320,7 +322,7 @@ func TestBuildSnapshotTracksMissingNearestTsconfigForCreation(t *testing.T) {
 				t.Fatal(err)
 			}
 			after := build()
-			if !slices.ContainsFunc(after.CompilerInputs, func(input CompilerObservation) bool { return input.Path == candidate && observationExists(input) }) ||
+			if !slices.ContainsFunc(after.CompilerInputs, func(input observe.Record) bool { return input.Path == candidate && observationExists(input) }) ||
 				!slices.ContainsFunc(after.ImportEdges, func(edge ImportEdge) bool { return edge.Specifier == "choice" && edge.ToPath == "targets/new.ts" }) {
 				t.Fatalf("created nearer config did not change the program resolution: inputs=%+v imports=%+v", after.CompilerInputs, after.ImportEdges)
 			}
@@ -736,7 +738,7 @@ func TestCompilerPlanScopeAndMembership(t *testing.T) {
 			if local := get("nested/local.ts"); !local.Eligible || value(local.OwnerConfig) != "nested/tsconfig.json" || !slices.Equal(local.RootConfigs, []string{"nested/tsconfig.json"}) {
 				t.Fatalf("nearest root ownership: %+v", local)
 			}
-			if !slices.ContainsFunc(snapshot.CompilerInputs, func(input CompilerObservation) bool {
+			if !slices.ContainsFunc(snapshot.CompilerInputs, func(input observe.Record) bool {
 				return input.Path == filepath.ToSlash(filepath.Join(root, "missing.json")) && observationMissing(input)
 			}) {
 				t.Fatal("missing reference was not tracked")
@@ -776,9 +778,9 @@ func typeDisplay(snapshot *Snapshot, id string) string {
 }
 
 // Compiler input observations are the evidence used to invalidate generations.
-func observationExists(input CompilerObservation) bool {
-	return input.Kind == "content" || input.Kind == "listing" || (input.Kind == "state" && (input.Value == "true" || input.Value == "file" || input.Value == "directory"))
+func observationExists(input observe.Record) bool {
+	return input.Kind == observe.Content || input.Kind == observe.Listing || (input.Kind == observe.State && (input.Value == observe.True || input.Value == observe.File || input.Value == observe.DirectoryValue))
 }
-func observationMissing(input CompilerObservation) bool {
-	return input.Kind == "state" && (input.Value == "false" || input.Value == "missing")
+func observationMissing(input observe.Record) bool {
+	return input.Kind == observe.State && (input.Value == observe.False || input.Value == observe.Missing)
 }

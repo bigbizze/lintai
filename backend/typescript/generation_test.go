@@ -67,7 +67,7 @@ func TestGenerationInvalidatesCapturedContentAndScope(t *testing.T) {
 	}
 }
 
-func TestCompilerObservationValidatesRawBytes(t *testing.T) {
+func TestCompilerInputValidatesRawBytes(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -81,7 +81,7 @@ func TestCompilerObservationValidatesRawBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	set, err := compilerObservations(snapshot.CompilerInputs)
+	set, err := observe.New(snapshot.CompilerInputs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +111,7 @@ func TestAbsentTsconfigIncludeRootIsObservedAndInvalidated(t *testing.T) {
 	if !slices.ContainsFunc(snapshot.Modules, func(module lintaiapi.Module) bool { return module.Path == "src/app.ts" }) {
 		t.Fatalf("source module was lost with absent include root: %+v", snapshot.Modules)
 	}
-	observations, err := compilerObservations(snapshot.CompilerInputs)
+	observations, err := observe.New(snapshot.CompilerInputs)
 	if err != nil {
 		t.Fatal(err)
 	}

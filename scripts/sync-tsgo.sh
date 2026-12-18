@@ -43,7 +43,7 @@ for file in internal/tsgo/lintaiapi/*.go; do
 	cp "$file" "$probe/"
 done
 "$rewrite" -from "$local_prefix" -to "$upstream_prefix" "$probe"/*.go
-(cd "$tsc" && go mod download)
+(cd "$tsc" && go mod edit -require=github.com/bigbizze/lintai@v0.0.0 -replace="github.com/bigbizze/lintai=$repo_root" && go mod download)
 deps="$(
 	cd "$tsc"
 	for goos in linux darwin windows; do

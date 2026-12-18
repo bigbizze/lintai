@@ -18,6 +18,7 @@ import (
 	"github.com/bigbizze/lintai/internal/tsgo/internal/sourcemap"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/tspath"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/vfs/osvfs"
+	"github.com/bigbizze/lintai/observe"
 )
 
 func TestSourceEntryUsesCompilerResolutionForSymlinkedWorkspace(t *testing.T) {
@@ -207,11 +208,11 @@ export const result = parse("value");`,
 		}
 	}
 	for _, path := range []string{checkedPath, filepath.Join(root, "packages/contracts/src/options.ts")} {
-		if !slices.ContainsFunc(snapshot.CompilerInputs, func(input CompilerObservation) bool { return input.Path == path && input.Kind == "content" }) {
+		if !slices.ContainsFunc(snapshot.CompilerInputs, func(input observe.Record) bool { return input.Path == path && input.Kind == observe.Content }) {
 			t.Fatalf("checked entry or auxiliary program file %s is missing from snapshot inputs: %+v", path, snapshot.CompilerInputs)
 		}
 	}
-	if !slices.ContainsFunc(snapshot.CompilerInputs, func(input CompilerObservation) bool {
+	if !slices.ContainsFunc(snapshot.CompilerInputs, func(input observe.Record) bool {
 		return input.Path == filepath.Join(root, "packages/contracts/dist/index.d.ts.map") && observationMissing(input)
 	}) {
 		t.Fatalf("absent declaration map is missing from snapshot inputs: %+v", snapshot.CompilerInputs)
@@ -305,8 +306,8 @@ func TestDeclarationMapCreatesOnlyAnExactValidatedLink(t *testing.T) {
 	if checked.Location.File != "packages/contracts/dist/index.d.ts" || sourceDecl.Location.File != "packages/contracts/src/index.ts" {
 		t.Fatalf("declaration endpoints or source type retention: checked=%+v source=%+v", checked, sourceDecl)
 	}
-	if !slices.ContainsFunc(snapshot.CompilerInputs, func(input CompilerObservation) bool { return input.Path == mapPath && observationExists(input) }) ||
-		!slices.ContainsFunc(snapshot.CompilerInputs, func(input CompilerObservation) bool { return input.Path == sourcePath && observationExists(input) }) {
+	if !slices.ContainsFunc(snapshot.CompilerInputs, func(input observe.Record) bool { return input.Path == mapPath && observationExists(input) }) ||
+		!slices.ContainsFunc(snapshot.CompilerInputs, func(input observe.Record) bool { return input.Path == sourcePath && observationExists(input) }) {
 		t.Fatalf("mapped source inputs were not retained: %+v", snapshot.CompilerInputs)
 	}
 }
@@ -518,11 +519,11 @@ func TestProjectReferenceRedirectControlsTheCheckedDeclaration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			sourcePresent := slices.ContainsFunc(snapshot.CompilerInputs, func(input CompilerObservation) bool {
-				return input.Kind == "content" && strings.HasSuffix(filepath.ToSlash(input.Path), "/contracts/src/index.ts")
+			sourcePresent := slices.ContainsFunc(snapshot.CompilerInputs, func(input observe.Record) bool {
+				return input.Kind == observe.Content && strings.HasSuffix(filepath.ToSlash(input.Path), "/contracts/src/index.ts")
 			})
-			generatedPresent := slices.ContainsFunc(snapshot.CompilerInputs, func(input CompilerObservation) bool {
-				return input.Kind == "content" && strings.HasSuffix(filepath.ToSlash(input.Path), "/contracts/dist/index.d.ts")
+			generatedPresent := slices.ContainsFunc(snapshot.CompilerInputs, func(input observe.Record) bool {
+				return input.Kind == observe.Content && strings.HasSuffix(filepath.ToSlash(input.Path), "/contracts/dist/index.d.ts")
 			})
 			if sourcePresent == disabled || generatedPresent {
 				t.Fatalf("source presence=%t, generated declaration presence=%t, redirects disabled=%t", sourcePresent, generatedPresent, disabled)
