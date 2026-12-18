@@ -130,7 +130,7 @@ func TestTimingTransformDerivedCountsExcludeTmpAndIncludeZeroBase(t *testing.T) 
 	}
 	rawDerived := factstore.NewMultiIndexedArrayInMemoryStore()
 	counter := &countingFactStore{MultiIndexedArrayInMemoryStore: rawDerived, counts: make(map[ast.PredicateSym]int)}
-	baseView := newRestrictedFactStore(session.currentFacts.base, plan.basePredicates, session.currentFacts.factCounts)
+	baseView, _ := newRestrictedFactStore(session.currentFacts.base, plan.basePredicates, session.currentFacts.factCounts)
 	store := factstore.NewMergedStore([]factstore.ReadOnlyFactStore{baseView, plan.ruleFacts}, counter)
 	stats, err := runEvaluation(plan.info, plan.strata, plan.predToStratum, store, 0, nil)
 	if err != nil {
@@ -151,7 +151,7 @@ func TestTimingTransformDerivedCountsExcludeTmpAndIncludeZeroBase(t *testing.T) 
 		}
 	}
 	stats.Strata = append(stats.Strata, internalSyms)
-	for _, stratum := range buildStrataTimings(stats, counter.counts) {
+	for _, stratum := range buildStrataTimings(stats, counter.counts, nil) {
 		for _, pred := range stratum.Predicates {
 			if strings.HasSuffix(pred.Name, ast.InternalPredicateSuffix) {
 				t.Fatalf("buildStrataTimings leaked internal predicate: %+v", pred)

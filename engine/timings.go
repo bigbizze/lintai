@@ -150,7 +150,7 @@ func sortPredicateTimings(items []PredicateTiming) {
 	})
 }
 
-func buildStrataTimings(stats mangleengine.Stats, counts map[ast.PredicateSym]int) []StratumTiming {
+func buildStrataTimings(stats mangleengine.Stats, counts map[ast.PredicateSym]int, reorderedStrata map[int]bool) []StratumTiming {
 	strata := make([]StratumTiming, 0, len(stats.Strata))
 	for i, syms := range stats.Strata {
 		predicates := make([]PredicateTiming, 0, len(syms))
@@ -169,10 +169,14 @@ func buildStrataTimings(stats mangleengine.Stats, counts map[ast.PredicateSym]in
 		if i < len(stats.Duration) {
 			elapsed = durationUSPtr(stats.Duration[i])
 		}
+		strategy := TimingStrategyOriginal
+		if reorderedStrata[i] {
+			strategy = TimingStrategyReordered
+		}
 		strata = append(strata, StratumTiming{
 			Predicates: predicates,
 			ElapsedUS:  elapsed,
-			Strategy:   TimingStrategyOriginal,
+			Strategy:   strategy,
 		})
 	}
 	return strata
