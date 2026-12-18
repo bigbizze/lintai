@@ -63,7 +63,7 @@ func TestTimingTransformDerivedCountsExcludeTmpAndIncludeZeroBase(t *testing.T) 
 	if got == nil {
 		t.Fatal("timing report was not emitted")
 	}
-	if got.Version != 1 || !got.Complete {
+	if got.Version != 2 || !got.Complete {
 		t.Fatalf("unexpected header: version=%d complete=%v", got.Version, got.Complete)
 	}
 	if got.PrepareUS == nil || got.CollectUS == nil || got.DispatchUS == nil {
@@ -94,7 +94,7 @@ func TestTimingTransformDerivedCountsExcludeTmpAndIncludeZeroBase(t *testing.T) 
 	}
 	gotRows := map[string]int{}
 	for _, stratum := range rule.Strata {
-		if stratum.ElapsedUS == nil || stratum.Strategy != TimingStrategyOriginal || stratum.SharedID != "" {
+		if stratum.ElapsedUS == nil || stratum.Strategy != TimingStrategyOriginal || stratum.SharedID != "" || stratum.Recursive {
 			t.Fatalf("unexpected stratum header: %+v", stratum)
 		}
 		for _, pred := range stratum.Predicates {
@@ -130,8 +130,8 @@ func TestTimingTransformDerivedCountsExcludeTmpAndIncludeZeroBase(t *testing.T) 
 	}
 	rawDerived := factstore.NewMultiIndexedArrayInMemoryStore()
 	counter := &countingFactStore{MultiIndexedArrayInMemoryStore: rawDerived, counts: make(map[ast.PredicateSym]int)}
-	baseView, _ := newRestrictedFactStore(session.currentFacts.base, plan.basePredicates, session.currentFacts.factCounts)
-	store := factstore.NewMergedStore([]factstore.ReadOnlyFactStore{baseView, plan.ruleFacts}, counter)
+	reads, _ := newRoutedReadSet(session.currentFacts.base, plan.basePredicates, session.currentFacts.factCounts)
+	store := reads.store(counter)
 	stats, err := runEvaluation(plan.info, plan.strata, plan.predToStratum, store, 0, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -151,7 +151,7 @@ func TestTimingTransformDerivedCountsExcludeTmpAndIncludeZeroBase(t *testing.T) 
 		}
 	}
 	stats.Strata = append(stats.Strata, internalSyms)
-	for _, stratum := range buildStrataTimings(stats, counter.counts, nil) {
+	for _, stratum := range buildStrataTimings(stats, counter.counts, nil, nil) {
 		for _, pred := range stratum.Predicates {
 			if strings.HasSuffix(pred.Name, ast.InternalPredicateSuffix) {
 				t.Fatalf("buildStrataTimings leaked internal predicate: %+v", pred)
@@ -209,7 +209,7 @@ func TestTimingMultiPredicateMutuallyRecursiveStratum(t *testing.T) {
 	if !reflect.DeepEqual(mutual.Predicates, wantPreds) {
 		t.Fatalf("stratum predicates = %+v, want %+v", mutual.Predicates, wantPreds)
 	}
-	if mutual.ElapsedUS == nil || mutual.Strategy != TimingStrategyOriginal {
+	if mutual.ElapsedUS == nil || mutual.Strategy != TimingStrategyOriginal || !mutual.Recursive {
 		t.Fatalf("unexpected multi-predicate stratum metadata: %+v", mutual)
 	}
 }
