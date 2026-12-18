@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { dl } from "./index.js";
-import { callDeclarationIssues, resolveExportedDecl, scopedCallSites } from "./ts.js";
+import { callDeclarationIssues, resolveExportedDecl, scopedCallSites, typeReaches } from "./ts.js";
 
 const resolveOptions = {
 	entries: "owner_entry",
@@ -14,6 +14,7 @@ const resolveOptions = {
 };
 const siteOptions = { scope: "policy_scope", out: "selected" };
 const issueOptions = { sites: "selected", issue: "signature_issue" };
+const reachesOptions = { seed: "is_any", out: "reaches_any" };
 
 const program = (...lines: string[]) => `${lines.join("\n")}\n`;
 
@@ -108,11 +109,68 @@ test("callDeclarationIssues generates the program of the specification", () => {
 	);
 });
 
+test("typeReaches defaults to public properties and unary propagation", () => {
+	assert.equal(
+		typeReaches(reachesOptions).text,
+		program(
+			"Decl reaches_any__hidden_prop(Type, Name).",
+			"reaches_any__hidden_prop(T, N) :- ts.type_prop_visibility(T, N, _).",
+			"Decl reaches_any__child(Type, Child).",
+			"reaches_any__child(T, C) :- ts.type_arg(T, _, C).",
+			"reaches_any__child(T, C) :- ts.type_member(T, C).",
+			"reaches_any__child(T, C) :- ts.type_prop(T, N, C), !reaches_any__hidden_prop(T, N).",
+			"reaches_any__child(T, C) :- ts.type_sig_param(T, _, C).",
+			"reaches_any__child(T, C) :- ts.type_sig_returns(T, C).",
+			"Decl reaches_any(Type).",
+			"reaches_any(T) :- is_any(T).",
+			"reaches_any(T) :- reaches_any(C), reaches_any__child(T, C).",
+		),
+	);
+});
+
+test("typeReaches supports properties: all and carried columns", () => {
+	assert.equal(
+		typeReaches({
+			seed: "forbidden_seed",
+			out: "reaches_forbidden",
+			properties: "all",
+			carry: ["Reason"],
+		}).text,
+		program(
+			"Decl reaches_forbidden(Type, Reason).",
+			"reaches_forbidden(T, V1) :- forbidden_seed(T, V1).",
+			"reaches_forbidden(T, V1) :- reaches_forbidden(C, V1), ts.type_child(T, C).",
+		),
+	);
+	assert.equal(
+		typeReaches({
+			seed: "cap_seed",
+			out: "reaches_cap",
+			properties: "public",
+			carry: ["Capability", "App"],
+		}).text,
+		program(
+			"Decl reaches_cap__hidden_prop(Type, Name).",
+			"reaches_cap__hidden_prop(T, N) :- ts.type_prop_visibility(T, N, _).",
+			"Decl reaches_cap__child(Type, Child).",
+			"reaches_cap__child(T, C) :- ts.type_arg(T, _, C).",
+			"reaches_cap__child(T, C) :- ts.type_member(T, C).",
+			"reaches_cap__child(T, C) :- ts.type_prop(T, N, C), !reaches_cap__hidden_prop(T, N).",
+			"reaches_cap__child(T, C) :- ts.type_sig_param(T, _, C).",
+			"reaches_cap__child(T, C) :- ts.type_sig_returns(T, C).",
+			"Decl reaches_cap(Type, Capability, App).",
+			"reaches_cap(T, V1, V2) :- cap_seed(T, V1, V2).",
+			"reaches_cap(T, V1, V2) :- reaches_cap(C, V1, V2), reaches_cap__child(T, C).",
+		),
+	);
+});
+
 test("helpers return frozen fragments that dl inserts unchanged", () => {
 	for (const fragment of [
 		resolveExportedDecl(resolveOptions),
 		scopedCallSites(siteOptions),
 		callDeclarationIssues(issueOptions),
+		typeReaches(reachesOptions),
 	]) {
 		assert.ok(Object.isFrozen(fragment));
 		assert.deepEqual(Object.keys(fragment).sort(), ["__lintaiKind", "text"]);
@@ -162,6 +220,16 @@ const predicateOptions = [
 		"issue",
 		(value: unknown) => callDeclarationIssues({ ...issueOptions, issue: value } as never),
 	],
+	[
+		"typeReaches",
+		"seed",
+		(value: unknown) => typeReaches({ ...reachesOptions, seed: value } as never),
+	],
+	[
+		"typeReaches",
+		"out",
+		(value: unknown) => typeReaches({ ...reachesOptions, out: value } as never),
+	],
 ] as const;
 
 test("every option that names a predicate is validated and named in the error", () => {
@@ -187,7 +255,7 @@ test("predicate names use the documented grammar", () => {
 });
 
 test("options must be an object", () => {
-	for (const helper of [resolveExportedDecl, scopedCallSites, callDeclarationIssues]) {
+	for (const helper of [resolveExportedDecl, scopedCallSites, callDeclarationIssues, typeReaches]) {
 		for (const value of [undefined, null, "options", 1, []]) {
 			assert.throws(
 				() => helper(value as never),
@@ -252,4 +320,24 @@ test("kinds must be a non-empty array of names", () => {
 			resolveExportedDecl({ ...resolveOptions, kinds: [dl.name("interface"), "class"] } as never),
 		/option kinds\[1\] must be a name made with dl\.name\(\)/,
 	);
+});
+
+test("typeReaches validates properties and carry options", () => {
+	for (const properties of ["private", "", null, 42, []]) {
+		assert.throws(
+			() => typeReaches({ ...reachesOptions, properties } as never),
+			(error: unknown) =>
+				error instanceof TypeError && error.message.startsWith("typeReaches: option properties "),
+			`properties accepted ${JSON.stringify(properties)}`,
+		);
+	}
+	for (const carry of ["Reason", null, 42, {}, ["reason"], ["1Bad"], ["Type"], ["A", "A"], ["A", undefined], new Array(1)]) {
+		assert.throws(
+			() => typeReaches({ ...reachesOptions, carry } as never),
+			(error: unknown) =>
+				error instanceof TypeError && error.message.startsWith("typeReaches: option carry"),
+			`carry accepted ${JSON.stringify(carry)}`,
+		);
+	}
+	assert.doesNotThrow(() => typeReaches({ ...reachesOptions, carry: [] }));
 });

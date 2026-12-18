@@ -288,12 +288,59 @@ export default rule("arch.no-writer-write")
 
 The [examples](examples.md#18-forbid-a-declared-capability-member) show the same policy with its expected results. A rule written by hand for the same job can differ from the helpers in two ways. `resolveExportedDecl` checks "missing export" for each entry, while a hand-written rule with one flag for all entries can miss a missing entry when another entry resolves. The last two reasons of `resolveExportedDecl` say "declaration" where a hand-written rule for owners may say "owner".
 
+### Type propagation helper
+
+`@lintai/sdk/ts` also exports `typeReaches(options)` so rules can check whether a TypeScript type reaches a target type without building an all-pairs `ts.type_contains` closure. It follows the same naming and validation rules as the fail-closed helpers: pass one options object, use lowercase predicate names without `__`, declare the input `seed` predicate yourself, and expect a `TypeError` naming the option when any value is invalid.
+
+#### `typeReaches(options)`
+
+Propagates a target `seed` predicate backward through the TypeScript type graph and returns a frozen `Fragment`.
+
+| Option | Required | Value |
+|---|---|---|
+| `seed` | yes | Your predicate whose first argument is a type, followed by any columns named in `carry`. |
+| `out` | yes | Name of the predicate to define: `<out>(Type, ...carry)`. |
+| `properties` | no | `"public"` (default) or `"all"`. `"public"` traverses type arguments, union/intersection members, function-type parameters and returns, and properties without `ts.type_prop_visibility` (skipping `/private` and `/protected` class properties). `"all"` traverses `ts.type_child`, including non-public class properties. |
+| `carry` | no | Array of extra column names carried from `seed` to `out`, for example `["Reason"]` or `["Capability", "App"]`. Defaults to `[]` for unary `<out>(Type)`. Each name must match `^[A-Z][A-Za-z0-9_]*$`, must not be `"Type"`, and must not repeat. |
+
+The helper defines `<out>(Type, ...carry)`. When `properties` is `"public"`, it also defines `<out>__hidden_prop(Type, Name)` and `<out>__child(Type, Child)` for its own use. Cyclic types terminate at the Datalog fixpoint, and multiple seed rows on the same or different descendant types propagate all matching carried values to enclosing types.
+
+```ts
+import { dl, rule } from "@lintai/sdk";
+import { typeReaches } from "@lintai/sdk/ts";
+
+const reachesForbidden = typeReaches({
+	seed: "forbidden_seed",
+	out: "reaches_forbidden",
+	carry: ["Reason"],
+});
+
+const policy = dl`
+	Decl forbidden_seed(Type, Reason).
+	forbidden_seed(T, "any") :- ts.type_kind(T, /any).
+	forbidden_seed(T, "DbClient") :- ts.type_named(T, _, "DbClient").
+
+	${reachesForbidden}
+
+	Decl violation(Fn, Reason).
+	violation(Fn, Reason) :-
+		ts.fn_signature(Fn, Sig), ts.signature_param(Sig, _, T),
+		reaches_forbidden(T, Reason).
+`;
+
+export default rule("arch.no-forbidden-contract-types")
+	.version(1)
+	.program(policy)
+	.report("violation")
+	.message((row) => `Signature exposes forbidden type (${row.Reason})`);
+```
+
 ## Execution model and caveats
 
 1. In locked mode, the engine verifies the published pack, ABI, effective policy and suppression allowances before initializing any entry. Each entry initializes in its own runtime. The engine checks IDs and metadata, then parses the options of each enabled rule.
 2. `facts()` and `program()` run in Goja. Errors use phase `program`.
 3. Go parses the prelude and the program. Parse errors use phase `program_parse`.
-4. Go analyzes and stratifies the program, with the base relations and the `facts()` relations as extensional predicates. Errors use phase `program_analysis`. This includes: a redefined base or prelude predicate, a `.report()` or `.expectNonEmpty()` name that does not exist, a reported predicate without `Decl`, a `facts()` relation without an `extensional()` declaration, a wrong tuple arity, and unsafe negation.
+4. Go analyzes and stratifies the program, with the base relations and the `facts()` relations as extensional predicates. Errors use phase `program_analysis`. This includes: a redefined base or prelude predicate, a `.report()` or `.expectNonEmpty()` name that does not exist, a reported predicate without `Decl`, a `facts()` relation without an `extensional()` declaration, a wrong tuple arity, and unsafe negation. Once per compiled rule program, analysis also checks for unrestricted binary transitive closures whose external uses all filter only one side or project out an unrestricted side; any match is added to `engine.Result.Warnings` (never a diagnostic and never an exit-code change; printed to stderr by `lintai check`, logged by `lintai serve`, and reported separately by `lintai test-rules`). See [Performance: avoid all-pairs closures](rule-design.md#performance-avoid-all-pairs-closures).
 5. mangle-go evaluates the program with semi-naive bottom-up evaluation in deterministic order. Each rule reads the shared base facts and its own `facts()` tuples, and writes derived facts to its own store, so derived facts never leak between rules. Errors use phase `evaluation`. This includes reaching the fact limit.
 6. `expectNonEmpty` predicates are checked. Errors use phase `premise`.
 7. Each row of each reported predicate becomes a diagnostic. Anchor errors use phase `report`.
