@@ -47,7 +47,7 @@ done
 deps="$(
 	cd "$tsc"
 	for goos in linux darwin windows; do
-		GOOS="$goos" go list -deps -f '{{.ImportPath}}' ./lintaisyncprobe
+		GOOS="$goos" go list -mod=mod -deps -f '{{.ImportPath}}' ./lintaisyncprobe
 	done | sort -u
 )"
 outside="$(printf '%s\n' "$deps" | grep "^${upstream_prefix}" | grep -v "^${upstream_prefix}internal/" | grep -v "^${upstream_prefix}lintaisyncprobe$" || true)"

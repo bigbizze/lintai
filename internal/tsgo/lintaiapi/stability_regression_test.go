@@ -119,6 +119,13 @@ func TestBuildSnapshotRecoversUnexpectedPanic(t *testing.T) {
 }
 
 func TestSnapshotRecoveryReportsCurrentFile(t *testing.T) {
+	var nilShared *SharedExtractionState
+	called := false
+	nilShared.withFile("ignored.ts", func() { called = true })
+	if !called {
+		t.Fatal("nil SharedExtractionState.withFile did not invoke callback")
+	}
+
 	for _, tc := range []struct {
 		name, wantFile, staleFile string
 	}{
@@ -126,10 +133,10 @@ func TestSnapshotRecoveryReportsCurrentFile(t *testing.T) {
 		{"between files", "", "source/finished.ts"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			snapshot, err := runSnapshotAttempt(func(extraction *snapshotExtraction) (*Snapshot, error) {
-				extraction.withFile(tc.staleFile, func() {})
+			snapshot, err := runSnapshotAttempt(func(shared *SharedExtractionState) (*Snapshot, error) {
+				shared.withFile(tc.staleFile, func() {})
 				if tc.wantFile != "" {
-					extraction.withFile(tc.wantFile, func() { panic(42) })
+					shared.withFile(tc.wantFile, func() { panic(42) })
 				}
 				panic(42)
 			})
@@ -138,16 +145,43 @@ func TestSnapshotRecoveryReportsCurrentFile(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("nested panic retains inner file", func(t *testing.T) {
+		snapshot, err := runSnapshotAttempt(func(shared *SharedExtractionState) (*Snapshot, error) {
+			shared.withFile("outer.ts", func() {
+				shared.withFile("inner.ts", func() {
+					panic("inner failure")
+				})
+			})
+			return nil, nil
+		})
+		if snapshot != nil || !errors.Is(err, ErrExtractionPanic) || !strings.Contains(err.Error(), "inner.ts") || strings.Contains(err.Error(), "outer.ts") {
+			t.Fatalf("nested panic returned snapshot=%+v error=%v, want inner.ts retained", snapshot, err)
+		}
+	})
+
+	t.Run("post-nested panic restores outer file", func(t *testing.T) {
+		snapshot, err := runSnapshotAttempt(func(shared *SharedExtractionState) (*Snapshot, error) {
+			shared.withFile("outer.ts", func() {
+				shared.withFile("completed.ts", func() {})
+				panic("outer failure")
+			})
+			return nil, nil
+		})
+		if snapshot != nil || !errors.Is(err, ErrExtractionPanic) || !strings.Contains(err.Error(), "outer.ts") || strings.Contains(err.Error(), "completed.ts") {
+			t.Fatalf("post-nested panic returned snapshot=%+v error=%v, want outer.ts restored", snapshot, err)
+		}
+	})
 }
 
 type panicDuringFileContext struct {
 	context.Context
-	extraction *snapshotExtraction
-	file       string
+	shared *SharedExtractionState
+	file   string
 }
 
 func (c *panicDuringFileContext) Err() error {
-	if c.extraction.file == c.file {
+	if c.shared.file == c.file {
 		panic("simulated file processing panic")
 	}
 	return nil
@@ -161,45 +195,11 @@ func TestBuildSnapshotRecoveryReportsActiveFile(t *testing.T) {
 		"src/second.ts": `export const second = 2;`,
 	})
 	ctx := &panicDuringFileContext{Context: context.Background(), file: files[1]}
-	snapshot, err := runSnapshotAttempt(func(extraction *snapshotExtraction) (*Snapshot, error) {
-		ctx.extraction = extraction
-		return buildSnapshotAttempt(ctx, BuildSnapshotRequest{WorkspaceRoot: root, Files: files}, extraction, nil)
+	snapshot, err := runSnapshotAttempt(func(shared *SharedExtractionState) (*Snapshot, error) {
+		ctx.shared = shared
+		return buildSnapshotAttempt(ctx, BuildSnapshotRequest{WorkspaceRoot: root, Files: files}, shared, nil)
 	})
 	if snapshot != nil || !errors.Is(err, ErrExtractionPanic) || !strings.Contains(err.Error(), "simulated file processing panic") || !strings.Contains(err.Error(), files[1]) || strings.Contains(err.Error(), files[0]) {
 		t.Fatalf("panic returned snapshot=%+v error=%v, want current file %q", snapshot, err, files[1])
-	}
-}
-
-func TestSharedExtractionStateRetainsPanicFile(t *testing.T) {
-	var nilShared *SharedExtractionState
-	called := false
-	nilShared.withFile("ignored.ts", func() { called = true })
-	if !called {
-		t.Fatal("nil SharedExtractionState.withFile did not invoke callback")
-	}
-
-	snapshot, err := runSnapshotAttempt(func(extraction *snapshotExtraction) (*Snapshot, error) {
-		shared := &SharedExtractionState{extraction: extraction}
-		shared.withFile("outer.ts", func() {
-			shared.withFile("inner.ts", func() {
-				panic("inner failure")
-			})
-		})
-		return nil, nil
-	})
-	if snapshot != nil || !errors.Is(err, ErrExtractionPanic) || !strings.Contains(err.Error(), "inner.ts") || strings.Contains(err.Error(), "outer.ts") {
-		t.Fatalf("nested panic returned snapshot=%+v error=%v, want inner.ts retained", snapshot, err)
-	}
-
-	snapshot, err = runSnapshotAttempt(func(extraction *snapshotExtraction) (*Snapshot, error) {
-		shared := &SharedExtractionState{extraction: extraction}
-		shared.withFile("outer.ts", func() {
-			shared.withFile("completed.ts", func() {})
-			panic("outer failure")
-		})
-		return nil, nil
-	})
-	if snapshot != nil || !errors.Is(err, ErrExtractionPanic) || !strings.Contains(err.Error(), "outer.ts") || strings.Contains(err.Error(), "completed.ts") {
-		t.Fatalf("post-nested panic returned snapshot=%+v error=%v, want outer.ts restored", snapshot, err)
 	}
 }

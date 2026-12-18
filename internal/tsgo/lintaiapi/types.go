@@ -222,9 +222,8 @@ func (e *extractor) emitFunctionType(root *checker.Type, origin observationOrigi
 // nests the same subtype several times grows exponentially with depth.
 const maxTypeDisplayLength = 2000
 
-// typeDisplay returns the type_display text of a type. It is the
-// renderTypeText text, truncated with "..." by the checker when it is
-// longer than maxTypeDisplayLength.
+// typeDisplay returns the type_display text of a type, truncated with "..." by
+// the checker when it is longer than maxTypeDisplayLength.
 func (e *extractor) typeDisplay(t *checker.Type, enclosing *ast.Node) string {
 	return e.checker.TypeToStringEx(
 		t,

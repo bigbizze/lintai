@@ -851,7 +851,6 @@ func TestAuxiliaryExtractorIsolation(t *testing.T) {
 
 	shared := &SharedExtractionState{
 		sourceDigests:    make(map[string]string),
-		extraction:       &snapshotExtraction{},
 		trackingCache:    make(map[string]TrackingSupport),
 		trackingPrevious: make(map[string]TrackingSupport),
 	}
@@ -877,7 +876,7 @@ func TestAuxiliaryExtractorIsolation(t *testing.T) {
 	owner := plan.programs[0]
 	partial, err := buildSnapshotForGroup(
 		context.Background(), host, workspaceRoot, files,
-		owner.group, owner.prepared, nil, entries, configs, auxiliary, newSourceEntryResolutions(), timing,
+		owner.group, owner.prepared, nil, entries, auxiliary, newSourceEntryResolutions(), timing,
 		DemandSourceRecovery, shared, ProgramExtractionState{plan: plan, owner: owner, visits: &visits},
 	)
 	if err != nil {
