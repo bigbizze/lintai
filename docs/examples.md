@@ -1878,7 +1878,7 @@ export default rule<z.infer<typeof config>>("semantic.no-brand-casts")
 		brand(T) :- ts.type_named(T, "semantic-values", "Nominal"), ts.type_origin_kind(T, /package).
 		Decl contains_brand(Type, Brand).
 		contains_brand(T, T) :- brand(T).
-		contains_brand(T, B) :- ts.type_child(T, C), contains_brand(C, B).
+		contains_brand(T, B) :- contains_brand(C, B), ts.type_child(T, C).
 
 		Decl scoped(Site, File).
 		scoped(Site, File) :- ts.type_assertion_cast(Site), ts.site(Site, File), !allowed(File).
@@ -2337,3 +2337,42 @@ export default rule("semantic.writes-through-operations")
 ```
 
 The program is bound to a `const` because it interpolates helper fragments. The `.facts()` callback lists one `write_decl` row for each export of `src/store.ts`. A variable whose checked type is not callable has no initializer row and is reported as "variable is not a function".
+
+## 61. Find the slow rule with `--timings`
+
+Pass `--timings` to see where evaluation time goes. The report is one stderr line, so keep it separate from the diagnostics:
+
+```sh
+lintai check --timings 2>&1 >/dev/null | sed -n 's/^lintai: timings //p' >timings.json
+```
+
+List the rules by elapsed time, slowest first:
+
+```sh
+jq -r '.rules | sort_by(-.elapsed_us)[] | "\(.elapsed_us / 1000 | floor) ms \(.id) \(.status)"' timings.json
+```
+
+Then look at the strata of the slowest rule. This entry is from a rule that reports calls from domain code into a sink:
+
+```json
+{
+  "id": "perf.calls-domain-no-sink",
+  "path": "rules/calls-domain-no-sink.ts",
+  "status": "completed",
+  "elapsed_us": 749114,
+  "evaluation_us": 689071,
+  "strata": [
+    {"predicates": [{"name": "ts.calls", "arity": 2, "rows": 15003}], "elapsed_us": null, "strategy": "shared", "shared_id": "ts.calls_reach/2"},
+    {"predicates": [{"name": "ts.calls_reach", "arity": 2, "rows": 394754}], "elapsed_us": null, "strategy": "shared", "shared_id": "ts.calls_reach/2"},
+    {"predicates": [{"name": "violation", "arity": 5, "rows": 1}], "elapsed_us": 689052, "strategy": "reordered"}
+  ]
+}
+```
+
+Read it as follows:
+
+- The two `shared` strata were computed once for every rule that uses `ts.calls_reach`. Their time is in `shared[].elapsed_us` for `ts.calls_reach/2`, not in this rule.
+- `ts.calls_reach` has 394,754 rows. It is the all-pairs call closure, so its size grows with the number of reachable function pairs.
+- The rule's own stratum took 689 ms to derive one `violation` row. The join planner changed its clause order (`reordered`).
+
+A stratum with many rows and a small result usually means that the rule filters a large closure on one side. lintai prints a one-sided closure warning on stderr when a rule defines or uses a binary closure, including prelude closures such as `ts.calls_reach`, and every use filters or projects one side. Seed the recursion from the filtered side as shown in [Performance: avoid all-pairs closures](rule-design.md#performance-avoid-all-pairs-closures). For a type closure, use the `typeReaches` helper from `@lintai/sdk/ts`. If a rule fails with a fact-limit error, check `fallback_us`: when it is present, the reordered or shared attempt went over `--fact-limit` and the rule was evaluated again in the written order. See [Timing report](api.md#timing-report) for every field.

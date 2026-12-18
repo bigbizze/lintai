@@ -133,3 +133,155 @@ export default rule("t.duplicate-output").version(1)
 		t.Fatalf("expected a program_analysis error about the duplicate Decl of selected, got %+v", item)
 	}
 }
+
+func TestTypeReachesOnCycle(t *testing.T) {
+	result := runClosureRule(t,
+		`export interface BadNode {
+	next: BadNode;
+	leak: any;
+}
+export interface RingA {
+	b: RingB;
+}
+export interface RingB {
+	a: RingA;
+	leak: any;
+}
+export interface CleanNode {
+	next: CleanNode;
+	ok: string;
+}
+export function bad(x: BadNode) { return x; }
+export function ring(x: RingA) { return x; }
+export function clean(x: CleanNode) { return x; }
+`,
+		`import { dl, rule } from "@lintai/sdk";
+import { typeReaches } from "@lintai/sdk/ts";
+export default rule("t.type-reaches-cycle").version(1).program(dl`+"`"+`
+	Decl is_any(Type).
+	is_any(T) :- ts.type_kind(T, /any).
+	${typeReaches({ seed: "is_any", out: "reaches_any" })}
+	Decl violation(Fn, Name).
+	violation(Fn, Name) :- ts.fn(Fn, _, Name), ts.fn_signature(Fn, Sig), ts.signature_param(Sig, _, T), reaches_any(T).
+`+"`"+`).report("violation").message((row) => String(row.Name));
+`,
+	)
+	if len(result.Warnings) != 0 {
+		t.Fatalf("typeReaches must not emit a closure warning, got %v", result.Warnings)
+	}
+	var got []string
+	for _, item := range result.Diagnostics {
+		if item.DiagnosticKind != diagnostics.KindArchitectureViolation {
+			t.Fatalf("unexpected diagnostic: %+v", item)
+		}
+		got = append(got, item.Message)
+	}
+	if len(got) != 2 || got[0] != "bad" || got[1] != "ring" {
+		t.Fatalf("expected violations for [bad ring], got %v", got)
+	}
+}
+
+func TestTypeReachesOnHiddenProperties(t *testing.T) {
+	tsSource := `export class PrivateAny {
+	private secret: any;
+	public ok: string = "";
+}
+export class ProtectedAny {
+	protected internal: any;
+	public ok: string = "";
+}
+export class PublicAny {
+	public leaked: any;
+	ok: string = "";
+}
+export function privateFn(x: PrivateAny) { return x; }
+export function protectedFn(x: ProtectedAny) { return x; }
+export function publicFn(x: PublicAny) { return x; }
+`
+	t.Run("public properties default skips private and protected", func(t *testing.T) {
+		result := runClosureRule(t, tsSource, `import { dl, rule } from "@lintai/sdk";
+import { typeReaches } from "@lintai/sdk/ts";
+export default rule("t.type-reaches-public").version(1).program(dl`+"`"+`
+	Decl is_any(Type).
+	is_any(T) :- ts.type_kind(T, /any).
+	${typeReaches({ seed: "is_any", out: "reaches_any" })}
+	Decl violation(Fn, Name).
+	violation(Fn, Name) :- ts.fn(Fn, _, Name), ts.fn_signature(Fn, Sig), ts.signature_param(Sig, _, T), reaches_any(T).
+`+"`"+`).report("violation").message((row) => String(row.Name));
+`)
+		if len(result.Warnings) != 0 {
+			t.Fatalf("expected no warnings, got %v", result.Warnings)
+		}
+		if len(result.Diagnostics) != 1 || result.Diagnostics[0].Message != "publicFn" {
+			t.Fatalf("expected only publicFn violation, got %+v", result.Diagnostics)
+		}
+	})
+
+	t.Run("all properties includes private and protected", func(t *testing.T) {
+		result := runClosureRule(t, tsSource, `import { dl, rule } from "@lintai/sdk";
+import { typeReaches } from "@lintai/sdk/ts";
+export default rule("t.type-reaches-all").version(1).program(dl`+"`"+`
+	Decl is_any(Type).
+	is_any(T) :- ts.type_kind(T, /any).
+	${typeReaches({ seed: "is_any", out: "reaches_any", properties: "all" })}
+	Decl violation(Fn, Name).
+	violation(Fn, Name) :- ts.fn(Fn, _, Name), ts.fn_signature(Fn, Sig), ts.signature_param(Sig, _, T), reaches_any(T).
+`+"`"+`).report("violation").message((row) => String(row.Name));
+`)
+		if len(result.Warnings) != 0 {
+			t.Fatalf("expected no warnings, got %v", result.Warnings)
+		}
+		if len(result.Diagnostics) != 3 ||
+			result.Diagnostics[0].Message != "privateFn" ||
+			result.Diagnostics[1].Message != "protectedFn" ||
+			result.Diagnostics[2].Message != "publicFn" {
+			t.Fatalf("expected [privateFn protectedFn publicFn] violations, got %+v", result.Diagnostics)
+		}
+	})
+}
+
+func TestTypeReachesWithMultipleReasons(t *testing.T) {
+	result := runClosureRule(t,
+		`export interface DbClient { query(): void; }
+export interface HttpRequest { url: string; }
+export interface Both {
+	db: DbClient;
+	req: HttpRequest;
+}
+export interface OnlyDb {
+	db: DbClient;
+}
+export interface Clean {
+	name: string;
+}
+export function bothFn(x: Both) { return x; }
+export function oneFn(x: OnlyDb) { return x; }
+export function cleanFn(x: Clean) { return x; }
+`,
+		`import { dl, rule } from "@lintai/sdk";
+import { typeReaches } from "@lintai/sdk/ts";
+export default rule("t.type-reaches-reasons").version(1).program(dl`+"`"+`
+	Decl forbidden_seed(Type, Reason).
+	forbidden_seed(T, "DbClient") :- ts.type_named(T, _, "DbClient").
+	forbidden_seed(T, "HttpRequest") :- ts.type_named(T, _, "HttpRequest").
+	${typeReaches({ seed: "forbidden_seed", out: "reaches_forbidden", carry: ["Reason"] })}
+	Decl violation(Fn, Name, Reason).
+	violation(Fn, Name, R) :- ts.fn(Fn, _, Name), ts.fn_signature(Fn, Sig), ts.signature_param(Sig, _, T), reaches_forbidden(T, R).
+`+"`"+`).report("violation").message((row) => `+"`${row.Name}:${row.Reason}`"+`);
+`,
+	)
+	if len(result.Warnings) != 0 {
+		t.Fatalf("typeReaches with carry must not emit a closure warning, got %v", result.Warnings)
+	}
+	var got []string
+	for _, item := range result.Diagnostics {
+		if item.DiagnosticKind != diagnostics.KindArchitectureViolation {
+			t.Fatalf("unexpected diagnostic: %+v", item)
+		}
+		got = append(got, item.Message)
+	}
+	want := []string{"bothFn:DbClient", "bothFn:HttpRequest", "oneFn:DbClient"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}

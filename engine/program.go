@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	mangleanalysis "codeberg.org/TauCeti/mangle-go/analysis"
 	"codeberg.org/TauCeti/mangle-go/ast"
@@ -70,7 +71,10 @@ type evalOptions struct {
 	explain   bool
 	// beforeEvaluation is an in-package synchronization point for tests. It is
 	// called from the production evaluator immediately before Mangle runs.
-	beforeEvaluation func()
+	beforeEvaluation   func()
+	timing             *RuleTiming
+	disableJoinReorder bool
+	shared             []consumerSharedInput
 }
 
 type suppressionPolicy struct {
@@ -92,6 +96,9 @@ type rulePlan struct {
 	// configSyms are the reported predicates that are configuration
 	// predicates.
 	configSyms map[ast.PredicateSym]struct{}
+	// allPairsClosures lists unrestricted binary closure predicates whose
+	// external uses all filter or project one side.
+	allPairsClosures []string
 }
 
 type restrictedFactStore struct {
@@ -101,19 +108,24 @@ type restrictedFactStore struct {
 	count int
 }
 
-func newRestrictedFactStore(base factstore.ReadOnlyFactStore, allowed map[ast.PredicateSym]struct{}, counts map[ast.PredicateSym]int) restrictedFactStore {
+func newRestrictedFactStore(base factstore.ReadOnlyFactStore, allowed map[ast.PredicateSym]struct{}, counts map[ast.PredicateSym]int) (restrictedFactStore, map[ast.PredicateSym]int) {
 	list := make([]ast.PredicateSym, 0, len(allowed))
+	perPred := make(map[ast.PredicateSym]int, len(allowed))
 	count := 0
 	for predicate := range allowed {
 		list = append(list, predicate)
 		if value, known := counts[predicate]; known {
+			perPred[predicate] = value
 			count += value
 			continue
 		}
+		n := 0
 		_ = base.GetFacts(ast.NewQuery(predicate), func(ast.Atom) error {
-			count++
+			n++
 			return nil
 		})
+		perPred[predicate] = n
+		count += n
 	}
 	sort.Slice(list, func(i, j int) bool {
 		if list[i].Symbol != list[j].Symbol {
@@ -121,7 +133,7 @@ func newRestrictedFactStore(base factstore.ReadOnlyFactStore, allowed map[ast.Pr
 		}
 		return list[i].Arity < list[j].Arity
 	})
-	return restrictedFactStore{base: base, allow: allowed, list: list, count: count}
+	return restrictedFactStore{base: base, allow: allowed, list: list, count: count}, perPred
 }
 
 func (view restrictedFactStore) GetFacts(query ast.Atom, callback func(ast.Atom) error) error {
@@ -234,10 +246,11 @@ func prepareProgram(catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym
 			}
 		}
 	}
+	allPairsClosures := analyzeAllPairsClosures(info, strata, predToStratum, reportDecls, expectSyms)
 	return &rulePlan{
 		info: info, strata: strata, predToStratum: predToStratum, ruleFacts: ruleFacts,
 		basePredicates: basePredicates, reportDecls: reportDecls, expectSyms: expectSyms,
-		suppressionRules: policies, configSyms: configSyms,
+		suppressionRules: policies, configSyms: configSyms, allPairsClosures: allPairsClosures,
 	}, nil
 }
 
@@ -291,14 +304,99 @@ func generatedRulePlanKey(catalogIdentity string, output runtime.ProgramOutput, 
 	return hex.EncodeToString(digest[:]), nil
 }
 
+func isFactLimitError(err error) bool {
+	return err != nil && strings.HasPrefix(err.Error(), "fact size limit reached")
+}
+
 func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[ast.PredicateSym]int, anchors map[string]facts.AnchorSupport, reportable map[facts.Predicate]map[string]struct{}, options evalOptions) ([]violation, *phaseError) {
-	derived := factstore.NewMultiIndexedArrayInMemoryStore()
-	for _, fact := range plan.info.InitialFacts {
-		derived.Add(fact)
+	baseView, baseCounts := newRestrictedFactStore(base, plan.basePredicates, factCounts)
+	effectiveLimit := options.factLimit
+	if effectiveLimit <= 0 {
+		effectiveLimit = DefaultFactLimit
 	}
-	baseView := newRestrictedFactStore(base, plan.basePredicates, factCounts)
-	store := factstore.NewMergedStore([]factstore.ReadOnlyFactStore{baseView, plan.ruleFacts}, derived)
-	evaluationErr := runEvaluation(plan.info, plan.strata, plan.predToStratum, store, options.factLimit, options.beforeEvaluation)
+
+	physInfo := plan.info
+	physStrata := plan.strata
+	physPredToStratum := plan.predToStratum
+	evalLimit := options.factLimit
+	readStores := []factstore.ReadOnlyFactStore{baseView, plan.ruleFacts}
+	usedShared := false
+	var stratumMeta []mergedStratumMeta
+	var sharedCounts map[ast.PredicateSym]int
+
+	if pruned, ok := pruneConsumerPlan(plan, options.shared, effectiveLimit, options.timing != nil); ok {
+		usedShared = true
+		physInfo = pruned.info
+		physStrata = pruned.strata
+		physPredToStratum = pruned.predToStratum
+		evalLimit = pruned.remaining
+		readStores = append(readStores, pruned.readViews...)
+		stratumMeta = pruned.stratumMeta
+		sharedCounts = pruned.sharedCounts
+	}
+
+	evalInfo := physInfo
+	var planned joinPlan
+	if !options.disableJoinReorder {
+		knownCounts := collectKnownEDBCounts(plan, baseCounts)
+		for sym, rows := range sharedCounts {
+			knownCounts[sym] = rows
+		}
+		planned = planJoinOrder(physInfo, physPredToStratum, knownCounts)
+		evalInfo = planned.info
+	}
+
+	newAttemptStore := func(reads []factstore.ReadOnlyFactStore) (factstore.FactStore, *countingFactStore) {
+		rawDerived := factstore.NewMultiIndexedArrayInMemoryStore()
+		var derived factstore.FactStore = rawDerived
+		var counter *countingFactStore
+		if options.timing != nil {
+			counter = &countingFactStore{
+				MultiIndexedArrayInMemoryStore: rawDerived,
+				counts:                         make(map[ast.PredicateSym]int),
+			}
+			derived = counter
+		}
+		for _, fact := range plan.info.InitialFacts {
+			derived.Add(fact)
+		}
+		return factstore.NewMergedStore(reads, derived), counter
+	}
+
+	store, counter := newAttemptStore(readStores)
+	var evalStart time.Time
+	if options.timing != nil {
+		evalStart = time.Now()
+	}
+	stats, evaluationErr := runEvaluation(evalInfo, physStrata, physPredToStratum, store, evalLimit, options.beforeEvaluation)
+	usedReordered := planned.reorderedStrata
+	finalShared := usedShared
+	var fallbackDuration *time.Duration
+	if evaluationErr != nil && (planned.changed || usedShared) && isFactLimitError(evaluationErr) {
+		store, counter = newAttemptStore([]factstore.ReadOnlyFactStore{baseView, plan.ruleFacts})
+		var fallbackStart time.Time
+		if options.timing != nil {
+			fallbackStart = time.Now()
+		}
+		stats, evaluationErr = runEvaluation(plan.info, plan.strata, plan.predToStratum, store, options.factLimit, nil)
+		if options.timing != nil {
+			d := time.Since(fallbackStart)
+			fallbackDuration = &d
+		}
+		usedReordered = nil
+		finalShared = false
+	}
+	if options.timing != nil {
+		options.timing.EvaluationUS = durationUSPtr(time.Since(evalStart))
+		if fallbackDuration != nil {
+			options.timing.FallbackUS = durationUSPtr(*fallbackDuration)
+		}
+		if evaluationErr == nil && finalShared {
+			options.timing.Strata = buildMergedStrataTimings(stratumMeta, stats, counter.counts, usedReordered)
+		} else if evaluationErr == nil {
+			options.timing.Strata = buildStrataTimings(stats, counter.counts, usedReordered)
+		}
+	}
 	if evaluationErr != nil {
 		return nil, failPhase("evaluation", "%v", evaluationErr)
 	}
@@ -403,9 +501,10 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 	return violations, nil
 }
 
-func runEvaluation(info *mangleanalysis.ProgramInfo, strata []mangleanalysis.Nodeset, predToStratum map[ast.PredicateSym]int, store factstore.FactStore, factLimit int, beforeEvaluation func()) (err error) {
+func runEvaluation(info *mangleanalysis.ProgramInfo, strata []mangleanalysis.Nodeset, predToStratum map[ast.PredicateSym]int, store factstore.FactStore, factLimit int, beforeEvaluation func()) (stats mangleengine.Stats, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
+			stats = mangleengine.Stats{}
 			err = fmt.Errorf("evaluation failed: %v", recovered)
 		}
 	}()
@@ -422,12 +521,12 @@ func runEvaluation(info *mangleanalysis.ProgramInfo, strata []mangleanalysis.Nod
 	if decl := info.Decls[notGlobSym]; decl != nil && decl.IsExternal() {
 		externalPredicates[notGlobSym] = globPredicate{negated: true}
 	}
-	_, err = mangleengine.EvalStratifiedProgramWithStats(info, strata, predToStratum, store,
+	stats, err = mangleengine.EvalStratifiedProgramWithStats(info, strata, predToStratum, store,
 		mangleengine.WithDeterministicOrder(),
 		mangleengine.WithCreatedFactLimit(factLimit),
 		mangleengine.WithExternalPredicates(externalPredicates),
 	)
-	return err
+	return stats, err
 }
 
 func checkPureTimeFunctions(units []parse.SourceUnit) *phaseError {

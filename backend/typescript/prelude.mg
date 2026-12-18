@@ -50,22 +50,22 @@ Decl owner_uses_ambient(Owner, Source).
 owner_uses_ambient(Owner, Source) :- site_owner(Site, Owner), ambient_use(Site, Source, _).
 Decl owner_reaches_ambient(Owner, Source).
 owner_reaches_ambient(Owner, Source) :- owner_uses_ambient(Owner, Source).
-owner_reaches_ambient(Owner, Source) :- calls(Owner, Callee), owner_reaches_ambient(Callee, Source).
+owner_reaches_ambient(Owner, Source) :- owner_reaches_ambient(Callee, Source), calls(Owner, Callee).
 Decl owner_reaches_ambient_strict(Owner, Source).
 owner_reaches_ambient_strict(Owner, Source) :- owner_uses_ambient(Owner, Source).
-owner_reaches_ambient_strict(Owner, Source) :- calls(Owner, Callee), owner_reaches_ambient_strict(Callee, Source).
-owner_reaches_ambient_strict(Owner, Source) :- references(Owner, Target), owner_reaches_ambient_strict(Target, Source).
+owner_reaches_ambient_strict(Owner, Source) :- owner_reaches_ambient_strict(Callee, Source), calls(Owner, Callee).
+owner_reaches_ambient_strict(Owner, Source) :- owner_reaches_ambient_strict(Target, Source), references(Owner, Target).
 Decl module_uses_ambient(File, Source).
 module_uses_ambient(File, Source) :- site(Site, File), ambient_use(Site, Source, _).
 Decl module_reaches_ambient(File, Source).
 module_reaches_ambient(File, Source) :- module_uses_ambient(File, Source).
-module_reaches_ambient(File, Source) :- module_imports(File, Mid), module_reaches_ambient(Mid, Source).
+module_reaches_ambient(File, Source) :- module_reaches_ambient(Mid, Source), module_imports(File, Mid).
 Decl owner_has_unresolved_call(Owner).
 owner_has_unresolved_call(Owner) :- site_owner(Site, Owner), call_unresolved(Site).
 Decl owner_reaches_unresolved(Owner).
 owner_reaches_unresolved(Owner) :- owner_has_unresolved_call(Owner).
-owner_reaches_unresolved(Owner) :- calls(Owner, Callee), owner_reaches_unresolved(Callee).
-owner_reaches_unresolved(Owner) :- references(Owner, Target), owner_reaches_unresolved(Target).
+owner_reaches_unresolved(Owner) :- owner_reaches_unresolved(Callee), calls(Owner, Callee).
+owner_reaches_unresolved(Owner) :- owner_reaches_unresolved(Target), references(Owner, Target).
 Decl module_has_unresolved_call(File).
 module_has_unresolved_call(File) :- site(Site, File), call_unresolved(Site).
 Decl call_arg_bound(Site, Index).
@@ -91,8 +91,8 @@ owner_has_unbound_call(O) :- param_obligation(T, F, _), T != F, fn_ref(S, T), si
 owner_has_unbound_call(O) :- param_obligation(F, F, _), fn_ref(S, F), site_owner(S, O).
 Decl owner_reaches_unbound_call(Owner).
 owner_reaches_unbound_call(O) :- owner_has_unbound_call(O).
-owner_reaches_unbound_call(O) :- calls(O, T), owner_reaches_unbound_call(T).
-owner_reaches_unbound_call(O) :- references(O, T), owner_reaches_unbound_call(T).
+owner_reaches_unbound_call(O) :- owner_reaches_unbound_call(T), calls(O, T).
+owner_reaches_unbound_call(O) :- owner_reaches_unbound_call(T), references(O, T).
 Decl owner_has_param_obligation(Owner).
 owner_has_param_obligation(O) :- param_obligation(O, _, _).
 Decl owner_calls_package(Owner, Pkg).
@@ -110,15 +110,15 @@ type_contains(T, C) :- type_child(T, C).
 type_contains(T, D) :- type_child(T, C), type_contains(C, D).
 Decl type_reaches_incomplete(Type).
 type_reaches_incomplete(T) :- type_incomplete(T, _).
-type_reaches_incomplete(T) :- type_child(T, C), type_reaches_incomplete(C).
+type_reaches_incomplete(T) :- type_reaches_incomplete(C), type_child(T, C).
 Decl type_contents_unknown(Type).
 type_contents_unknown(T) :- type_incomplete(T, R), R != /methods_omitted .
 Decl type_reaches_unknown_contents(Type).
 type_reaches_unknown_contents(T) :- type_contents_unknown(T).
-type_reaches_unknown_contents(T) :- type_child(T, C), type_reaches_unknown_contents(C).
+type_reaches_unknown_contents(T) :- type_reaches_unknown_contents(C), type_child(T, C).
 Decl type_reaches_unresolved(Type).
 type_reaches_unresolved(T) :- type_incomplete(T, /unresolved).
-type_reaches_unresolved(T) :- type_child(T, C), type_reaches_unresolved(C).
+type_reaches_unresolved(T) :- type_reaches_unresolved(C), type_child(T, C).
 Decl type_assertion_cast(Site).
 type_assertion_cast(Site) :- type_assertion(Site, /as), !type_assertion_const(Site).
 type_assertion_cast(Site) :- type_assertion(Site, /angle_bracket), !type_assertion_const(Site).
