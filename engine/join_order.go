@@ -416,6 +416,8 @@ func allVarsBound(vars []ast.Variable, bound map[ast.Variable]struct{}) bool {
 	return true
 }
 
+const startOverrideRatio = 10
+
 func orderPositives(positives []posCandidate, initialBound map[ast.Variable]struct{}) []posCandidate {
 	if len(positives) <= 1 {
 		return positives
@@ -424,7 +426,8 @@ func orderPositives(positives []posCandidate, initialBound map[ast.Variable]stru
 	if len(initialBound) == 0 && !positives[0].hasCount && len(positives[0].atom.Args) > 0 && ordered[0].posIdx == 0 {
 		// positives[0] has an unknown (derived) row count. Retain it as the start
 		// unless starting there joins through a larger known EDB before reaching
-		// a strictly smaller known EDB (for example, reach -> site -> ambient_use).
+		// a known EDB with at most one tenth its estimated cost (for example,
+		// reach -> site -> ambient_use).
 		maxEDBCost := int64(-1)
 		var bestOverride stepMetrics
 		hasOverride := false
@@ -433,7 +436,7 @@ func orderPositives(positives []posCandidate, initialBound map[ast.Variable]stru
 				continue
 			}
 			m := measureStep(c.posIdx, c, nil)
-			if maxEDBCost >= 0 && m.estCost < maxEDBCost {
+			if maxEDBCost >= 0 && m.estCost*startOverrideRatio <= maxEDBCost {
 				if !hasOverride || compareStepMetrics(m, bestOverride, true) < 0 {
 					bestOverride = m
 					hasOverride = true
@@ -499,7 +502,7 @@ func pickNextCandidate(positives []posCandidate, used []bool, bound map[ast.Vari
 			bestTier = m.tier
 			best = m
 			preferKnown = m.hasCount
-		} else if m.tier == bestTier && compareStepMetrics(m, best, preferKnown) < 0 {
+		} else if m.tier == bestTier && (bestTier != 3 || preferKnown) && compareStepMetrics(m, best, preferKnown) < 0 {
 			best = m
 		}
 	}

@@ -322,6 +322,7 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 	readStores := []factstore.ReadOnlyFactStore{baseView, plan.ruleFacts}
 	usedShared := false
 	var stratumMeta []mergedStratumMeta
+	var sharedCounts map[ast.PredicateSym]int
 
 	if pruned, ok := pruneConsumerPlan(plan, options.shared, effectiveLimit, options.timing != nil); ok {
 		usedShared = true
@@ -331,12 +332,16 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 		evalLimit = pruned.remaining
 		readStores = append(readStores, pruned.readViews...)
 		stratumMeta = pruned.stratumMeta
+		sharedCounts = pruned.sharedCounts
 	}
 
 	evalInfo := physInfo
 	var planned joinPlan
 	if !options.disableJoinReorder {
 		knownCounts := collectKnownEDBCounts(plan, baseCounts)
+		for sym, rows := range sharedCounts {
+			knownCounts[sym] = rows
+		}
 		planned = planJoinOrder(physInfo, physPredToStratum, knownCounts)
 		evalInfo = planned.info
 	}

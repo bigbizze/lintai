@@ -58,6 +58,7 @@ type prunedConsumerPlan struct {
 	readViews     []factstore.ReadOnlyFactStore
 	remaining     int
 	stratumMeta   []mergedStratumMeta
+	sharedCounts  map[ast.PredicateSym]int
 }
 
 func isPlainSharedDecl(decl *ast.Decl, extensional bool) bool {
@@ -359,9 +360,10 @@ func pruneConsumerPlan(plan *rulePlan, inputs []consumerSharedInput, effectiveLi
 			sharedPreds[sym] = struct{}{}
 			assigned[sym] = struct{}{}
 			predToSharedID[sym] = input.id
-			n := input.counts[sym]
-			predCounts[sym] = n
-			sharedRows += n
+			if n, ok := input.counts[sym]; ok {
+				predCounts[sym] = n
+				sharedRows += n
+			}
 		}
 		if len(assigned) > 0 {
 			view, _ := newRestrictedFactStore(input.store, assigned, input.counts)
@@ -467,5 +469,6 @@ func pruneConsumerPlan(plan *rulePlan, inputs []consumerSharedInput, effectiveLi
 		readViews:     readViews,
 		remaining:     remaining,
 		stratumMeta:   stratumMeta,
+		sharedCounts:  predCounts,
 	}, true
 }
