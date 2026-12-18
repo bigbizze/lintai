@@ -1,0 +1,217 @@
+package engine
+
+import (
+	"cmp"
+	"context"
+	"slices"
+	"time"
+
+	"codeberg.org/TauCeti/mangle-go/ast"
+	mangleengine "codeberg.org/TauCeti/mangle-go/engine"
+	"codeberg.org/TauCeti/mangle-go/factstore"
+)
+
+const (
+	TimingReportVersion = 1
+
+	TimingStatusCompleted = "completed"
+	TimingStatusFailed    = "failed"
+	TimingStatusCancelled = "cancelled"
+
+	TimingStrategyOriginal  = "original"
+	TimingStrategyReordered = "reordered"
+	TimingStrategyShared    = "shared"
+)
+
+// TimingReport summarizes monotonic elapsed durations and relation sizes for
+// one engine operation.
+type TimingReport struct {
+	Version    int               `json:"version"`
+	Complete   bool              `json:"complete"`
+	TotalUS    int64             `json:"total_us"`
+	PrepareUS  *int64            `json:"prepare_us"`
+	CollectUS  *int64            `json:"collect_us"`
+	DispatchUS *int64            `json:"dispatch_us"`
+	Base       []PredicateTiming `json:"base"`
+	Rules      []RuleTiming      `json:"rules"`
+	Shared     []SharedTiming    `json:"shared"`
+}
+
+// PredicateTiming records a predicate's qualified name, arity and row count.
+type PredicateTiming struct {
+	Name  string `json:"name"`
+	Arity int    `json:"arity"`
+	Rows  int    `json:"rows"`
+}
+
+// RuleTiming records elapsed durations and stratum statistics for one planned
+// rule job.
+type RuleTiming struct {
+	ID           string          `json:"id"`
+	Path         string          `json:"path"`
+	Status       string          `json:"status"`
+	ElapsedUS    *int64          `json:"elapsed_us"`
+	EvaluationUS *int64          `json:"evaluation_us"`
+	FallbackUS   *int64          `json:"fallback_us,omitempty"`
+	Strata       []StratumTiming `json:"strata"`
+}
+
+// StratumTiming records one evaluated Mangle stratum in execution order.
+type StratumTiming struct {
+	Predicates []PredicateTiming `json:"predicates"`
+	ElapsedUS  *int64            `json:"elapsed_us"`
+	Strategy   string            `json:"strategy"`
+	SharedID   string            `json:"shared_id,omitempty"`
+}
+
+// SharedTiming records a shared producer-prelude computation.
+type SharedTiming struct {
+	ID         string            `json:"id"`
+	Predicates []PredicateTiming `json:"predicates"`
+	Consumers  []string          `json:"consumers"`
+	Rows       int               `json:"rows"`
+	ElapsedUS  *int64            `json:"elapsed_us"`
+}
+
+type timingSinkKey struct{}
+
+// WithTimingSink attaches a callback that receives one timing report when the
+// engine check operation using ctx finishes. A nil sink disables recording.
+func WithTimingSink(ctx context.Context, sink func(TimingReport)) context.Context {
+	return context.WithValue(ctx, timingSinkKey{}, sink)
+}
+
+type timingRecorder struct {
+	sink   func(TimingReport)
+	start  time.Time
+	report TimingReport
+}
+
+func newTimingRecorder(sink func(TimingReport)) *timingRecorder {
+	return &timingRecorder{
+		sink:  sink,
+		start: time.Now(),
+		report: TimingReport{
+			Version: TimingReportVersion,
+			Base:    []PredicateTiming{},
+			Rules:   []RuleTiming{},
+			Shared:  []SharedTiming{},
+		},
+	}
+}
+
+func (r *timingRecorder) setBase(counts map[ast.PredicateSym]int) {
+	base := make([]PredicateTiming, 0, len(counts))
+	for sym, rows := range counts {
+		base = append(base, PredicateTiming{
+			Name:  sym.Symbol,
+			Arity: sym.Arity,
+			Rows:  rows,
+		})
+	}
+	sortPredicateTimings(base)
+	r.report.Base = base
+}
+
+func (r *timingRecorder) initJobs(jobs []*ruleRecord) {
+	r.report.Rules = make([]RuleTiming, len(jobs))
+	for i, job := range jobs {
+		r.report.Rules[i] = RuleTiming{
+			ID:     job.metadata.ID,
+			Path:   job.path,
+			Status: TimingStatusCancelled,
+			Strata: []StratumTiming{},
+		}
+	}
+}
+
+func (r *timingRecorder) emit() {
+	slices.SortFunc(r.report.Rules, func(a, b RuleTiming) int {
+		if c := cmp.Compare(a.ID, b.ID); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Path, b.Path)
+	})
+	r.report.TotalUS = max(time.Since(r.start).Microseconds(), 0)
+	r.sink(r.report)
+}
+
+func durationUSPtr(d time.Duration) *int64 {
+	us := max(d.Microseconds(), 0)
+	return &us
+}
+
+func sortPredicateTimings(items []PredicateTiming) {
+	slices.SortFunc(items, func(a, b PredicateTiming) int {
+		if c := cmp.Compare(a.Name, b.Name); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Arity, b.Arity)
+	})
+}
+
+func buildStrataTimings(stats mangleengine.Stats, counts map[ast.PredicateSym]int) []StratumTiming {
+	strata := make([]StratumTiming, 0, len(stats.Strata))
+	for i, syms := range stats.Strata {
+		predicates := make([]PredicateTiming, 0, len(syms))
+		for _, sym := range syms {
+			if sym.IsInternalPredicate() {
+				continue
+			}
+			predicates = append(predicates, PredicateTiming{
+				Name:  sym.Symbol,
+				Arity: sym.Arity,
+				Rows:  counts[sym],
+			})
+		}
+		sortPredicateTimings(predicates)
+		var elapsed *int64
+		if i < len(stats.Duration) {
+			elapsed = durationUSPtr(stats.Duration[i])
+		}
+		strata = append(strata, StratumTiming{
+			Predicates: predicates,
+			ElapsedUS:  elapsed,
+			Strategy:   TimingStrategyOriginal,
+		})
+	}
+	return strata
+}
+
+// countingFactStore wraps a job's private derived store to count successful Add
+// calls per non-internal predicate without scanning the store after evaluation.
+type countingFactStore struct {
+	*factstore.MultiIndexedArrayInMemoryStore
+	counts map[ast.PredicateSym]int
+}
+
+var _ factstore.FactStoreWithRemove = (*countingFactStore)(nil)
+
+func (c *countingFactStore) Add(atom ast.Atom) bool {
+	if !c.MultiIndexedArrayInMemoryStore.Add(atom) {
+		return false
+	}
+	if !atom.Predicate.IsInternalPredicate() {
+		c.counts[atom.Predicate]++
+	}
+	return true
+}
+
+func (c *countingFactStore) Remove(atom ast.Atom) bool {
+	if !c.MultiIndexedArrayInMemoryStore.Remove(atom) {
+		return false
+	}
+	if !atom.Predicate.IsInternalPredicate() && c.counts[atom.Predicate] > 0 {
+		c.counts[atom.Predicate]--
+	}
+	return true
+}
+
+func (c *countingFactStore) Merge(other factstore.ReadOnlyFactStore) {
+	for _, pred := range other.ListPredicates() {
+		_ = other.GetFacts(ast.NewQuery(pred), func(fact ast.Atom) error {
+			c.Add(fact)
+			return nil
+		})
+	}
+}

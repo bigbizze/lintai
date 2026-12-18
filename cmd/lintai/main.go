@@ -67,12 +67,16 @@ func exitCode(err error, stderr io.Writer) int {
 }
 
 func run(ctx context.Context, args []string, stdout io.Writer) error {
+	return runWithStderr(ctx, args, stdout, os.Stderr)
+}
+
+func runWithStderr(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) > 0 {
 		switch args[0] {
 		case "build-rules":
 			return runBuildRules(ctx, args[1:])
 		case "check":
-			return runOnce(ctx, args[1:], stdout)
+			return runOnce(ctx, args[1:], stdout, stderr)
 		case "serve":
 			if len(args) != 1 {
 				return fmt.Errorf("unexpected serve arguments: %v", args[1:])
@@ -92,7 +96,7 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 			return runTestRules(ctx, args[1:], stdout)
 		}
 	}
-	return runOnce(ctx, args, stdout)
+	return runOnce(ctx, args, stdout, stderr)
 }
 
 func runBuildRules(ctx context.Context, args []string) error {
@@ -560,6 +564,7 @@ type projectFlags struct {
 	// operation that consumes it.
 	beforeOpen func(physical string, config workspace.WorkspaceConfig) (string, error)
 	packDigest string
+	stderr     io.Writer
 }
 
 func newProjectFlags(flags *flag.FlagSet) *projectFlags {
@@ -598,7 +603,11 @@ func (p *projectFlags) open(options engine.Config) (*engine.Session, engine.Conf
 	options.RulesLock = engine.RebasePath(*p.root, physical, options.RulesLock)
 	producers := make([]backend.Producer, 0, len(settings))
 	for _, setting := range settings {
-		producers = append(producers, newBackend(setting))
+		producer := newBackend(setting)
+		if p.stderr != nil {
+			producer.Log = p.stderr
+		}
+		producers = append(producers, producer)
 	}
 	session, err := openSession(options, producers...)
 	return session, options, err
@@ -608,11 +617,17 @@ func (p *projectFlags) open(options engine.Config) (*engine.Session, engine.Conf
 // and consumption through the command's normal check path.
 type afterPackPreparationKey struct{}
 
-func runOnce(ctx context.Context, args []string, stdout io.Writer) error {
+func runOnce(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	if stderr == nil {
+		stderr = os.Stderr
+	}
 	flags := flag.NewFlagSet("lintai", flag.ContinueOnError)
+	flags.SetOutput(stderr)
 	project := newProjectFlags(flags)
+	project.stderr = stderr
 	jsonOutput := flags.Bool("json", false, "emit diagnostics as JSON")
 	explain := flags.Bool("explain", false, "attach the proof of each violation to JSON diagnostics (requires --json)")
+	timings := flags.Bool("timings", false, "emit a timing report JSON line on stderr")
 	ruleWorkers := flags.Int("rule-workers", 0, "maximum concurrent rule jobs (0 uses GOMAXPROCS)")
 	rulesLock := flags.String("rules-lock", "", "rules lock file to enforce (see lintai lock); a changed, new or removed rule is a rule error with phase integrity")
 	suppressAll := flags.Bool("suppress-all", false, "record every error-severity violation in the suppressions file")
@@ -655,6 +670,12 @@ func runOnce(ctx context.Context, args []string, stdout io.Writer) error {
 	if hook, ok := ctx.Value(afterPackPreparationKey{}).(func()); ok {
 		hook()
 	}
+	var timingReport *engine.TimingReport
+	if *timings {
+		ctx = engine.WithTimingSink(ctx, func(report engine.TimingReport) {
+			timingReport = &report
+		})
+	}
 	update := engine.SuppressionUpdate{All: *suppressAll, Rules: suppressRules, Prune: *pruneSuppressions}
 	var result engine.Result
 	if update.All || len(update.Rules) > 0 || update.Prune {
@@ -662,14 +683,19 @@ func runOnce(ctx context.Context, args []string, stdout io.Writer) error {
 	} else {
 		result, err = runner.Check(ctx)
 	}
+	if timingReport != nil {
+		if encoded, marshalErr := json.Marshal(timingReport); marshalErr == nil {
+			fmt.Fprintf(stderr, "lintai: timings %s\n", encoded)
+		}
+	}
 	if err != nil {
 		return packConsumptionError(err)
 	}
 	for _, warning := range result.Warnings {
-		fmt.Fprintln(os.Stderr, warning)
+		fmt.Fprintln(stderr, warning)
 	}
 	if result.SuppressionsWritten {
-		fmt.Fprintf(os.Stderr, "lintai: wrote %s\n", result.SuppressionsPath)
+		fmt.Fprintf(stderr, "lintai: wrote %s\n", result.SuppressionsPath)
 	}
 	if *jsonOutput {
 		encoder := json.NewEncoder(stdout)

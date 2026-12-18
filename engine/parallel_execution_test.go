@@ -34,7 +34,7 @@ func TestParallelRuleExecutionContract(t *testing.T) {
 		config := parallelFixtureOptions(t, repoRoot, workspace)
 		config.RuleWorkers, config.FactLimit, config.Explain = workers, 8, true
 		session := openTestSession(t, config, newParallelFixtureProducer())
-		result, info, evidence, err := session.analyzeWithEvidence(context.Background(), observe.Full, suppressionsState{})
+		result, info, evidence, err := session.analyzeWithEvidence(context.Background(), observe.Full, suppressionsState{}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
