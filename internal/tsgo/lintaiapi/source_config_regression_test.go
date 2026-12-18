@@ -160,14 +160,13 @@ func TestFailedSourceConfigTracksMissingReferenceUntilRecovery(t *testing.T) {
 	}
 	before := build()
 	missingReference := filepath.ToSlash(filepath.Join(root, "contracts/dep/tsconfig.json"))
-	index := slices.IndexFunc(before.CompilerInputs, func(input CompilerObservation) bool {
-		return input.Path == missingReference && input.Kind == "state" && input.Op == "compiler-file" && input.Value == "false"
+	index := slices.IndexFunc(before.CompilerInputs, func(input observe.Record) bool {
+		return input.Path == missingReference && input.Kind == observe.State && input.Op == observe.CompilerFile && input.Value == observe.False
 	})
 	if index < 0 {
 		t.Fatalf("missing reference was lost when its parent config failed: %+v", before.CompilerInputs)
 	}
-	captured := before.CompilerInputs[index]
-	probe, err := observe.New([]observe.Record{{Kind: observe.Kind(captured.Kind), Path: captured.Path, Op: observe.Operation(captured.Op), Value: observe.Value(captured.Value)}})
+	probe, err := observe.New([]observe.Record{before.CompilerInputs[index]})
 	if err != nil {
 		t.Fatal(err)
 	}

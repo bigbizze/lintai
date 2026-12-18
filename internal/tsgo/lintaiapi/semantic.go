@@ -308,8 +308,8 @@ func commonJSInventoryUnsupported(file *ast.SourceFile) bool {
 }
 
 func (e *extractor) collectSemanticExports(file *ast.SourceFile, origin observationOrigin) {
-	if e.operations.visits != nil {
-		e.operations.visits.semanticExports++
+	if e.programState.visits != nil {
+		e.programState.visits.semanticExports++
 	}
 	if file == nil {
 		return
@@ -704,11 +704,11 @@ func (e *extractor) addDeclaration(origin observationOrigin, node *ast.Node, sym
 	if fact == nil {
 		return id, false
 	}
-	if e.operations.declarationTypes {
+	if e.demand.has(DemandDeclarationTypes) {
 		fact.TypeSubjects = sortedUnique(append(fact.TypeSubjects, space))
 	}
 	if !supported {
-		if e.operations.declarationTypes {
+		if e.demand.has(DemandDeclarationTypes) {
 			fact.TypeIncomplete = append(fact.TypeIncomplete, DeclarationTypeUncertainty{space, AssociationUnsupported})
 		}
 		return id, false
@@ -720,10 +720,10 @@ func (e *extractor) addDeclaration(origin observationOrigin, node *ast.Node, sym
 	if function != nil {
 		e.linkDeclarationFunction(fact, function.SemanticKey)
 	}
-	if e.operations.declarationInitializers {
+	if e.demand.has(DemandDeclarationInitializers) {
 		e.classifyDeclarationInitializer(fact, node)
 	}
-	if !e.operations.declarationTypes {
+	if !e.demand.has(DemandDeclarationTypes) {
 		return id, true
 	}
 	fact.TypesComplete = true
@@ -804,7 +804,7 @@ func (e *extractor) addExport(moduleIdentity string, file string, name string, s
 	}
 	targetIDs = sortedUnique(targetIDs)
 	fact.Targets = sortedUnique(append(fact.Targets, targetIDs...))
-	if e.operations.declarationTypes {
+	if e.demand.has(DemandDeclarationTypes) {
 		for _, target := range targetIDs {
 			fact.typeSubjects = append(fact.typeSubjects, declarationTypeSubject{target, declarationSpace})
 		}

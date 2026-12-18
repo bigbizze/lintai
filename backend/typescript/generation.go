@@ -52,21 +52,9 @@ func (b *Backend) extractSnapshot(ctx context.Context, workspaceRoot string, rel
 	return generation, sources, nil
 }
 
-func compilerObservations(inputs []lintaiapi.CompilerObservation) (observe.Set, error) {
-	records := make([]observe.Record, 0, len(inputs))
-	for _, input := range inputs {
-		record := observe.Record{Kind: observe.Kind(input.Kind), Path: filepath.Clean(input.Path), Op: observe.Operation(input.Op), Value: observe.Value(input.Value), Entries: input.Entries}
-		if input.Stamp != nil {
-			record.Stamp = &observe.Stamp{Size: input.Stamp.Size, MtimeNs: input.Stamp.MtimeNs, ObservedAtNs: input.Stamp.ObservedAtNs}
-		}
-		records = append(records, record)
-	}
-	return observe.New(records)
-}
-
 func (b *Backend) finishGeneration(generation *producerGeneration, plan *workspace.ScopePlan, workspaceRoot string, tsconfigFiles bool) error {
 	snapshot := generation.snapshot
-	compilerSet, err := compilerObservations(snapshot.CompilerInputs)
+	compilerSet, err := observe.New(snapshot.CompilerInputs)
 	if err != nil {
 		return fmt.Errorf("compiler observations: %w", err)
 	}
@@ -94,7 +82,7 @@ func scopeIdentity(plan *workspace.ScopePlan, snapshot *lintaiapi.Snapshot, tsco
 	primary = slices.Compact(primary)
 	dependencies := make([]string, 0)
 	for _, input := range snapshot.CompilerInputs {
-		if input.Kind != "content" {
+		if input.Kind != observe.Content {
 			continue
 		}
 		relative := relativeScopePath(plan.Root, input.Path)
