@@ -3,7 +3,6 @@ package engine
 import (
 	"context"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -28,10 +27,8 @@ type catalogSCCUnit struct {
 }
 
 type catalogGraph struct {
-	identity   string
 	units      map[string]*catalogSCCUnit
 	predToUnit map[ast.PredicateSym]*catalogSCCUnit
-	topoOrder  []string
 }
 
 var catalogGraphCache sync.Map
@@ -42,7 +39,7 @@ func getOrBuildCatalogGraph(sources []parse.SourceUnit, schemaDecls map[ast.Pred
 			return cached.(*catalogGraph)
 		}
 	}
-	graph := buildCatalogGraph(sources, schemaDecls, identity)
+	graph := buildCatalogGraph(sources, schemaDecls)
 	if identity != "" {
 		actual, _ := catalogGraphCache.LoadOrStore(identity, graph)
 		return actual.(*catalogGraph)
@@ -60,17 +57,10 @@ func isPlainSharedDecl(decl *ast.Decl, extensional bool) bool {
 		!decl.IsTemporal() &&
 		!decl.IsMaybeTemporal() &&
 		len(decl.Modes()) == 0 &&
-		(extensional || len(decl.FunDeps()) == 0) &&
 		!declHasFunDepsOrMerge(decl)
 }
 
 func declHasFunDepsOrMerge(decl *ast.Decl) bool {
-	if decl == nil {
-		return false
-	}
-	if len(decl.FunDeps()) > 0 {
-		return true
-	}
 	for _, descr := range decl.Descr {
 		if descr.Predicate.Symbol == ast.DescrFunDep || descr.Predicate.Symbol == ast.DescrMergePredicate {
 			return true
@@ -87,9 +77,8 @@ func formatUnitID(preds []ast.PredicateSym) string {
 	return strings.Join(parts, ",")
 }
 
-func buildCatalogGraph(sources []parse.SourceUnit, schemaDecls map[ast.PredicateSym]ast.Decl, identity string) *catalogGraph {
+func buildCatalogGraph(sources []parse.SourceUnit, schemaDecls map[ast.PredicateSym]ast.Decl) *catalogGraph {
 	empty := &catalogGraph{
-		identity:   identity,
 		units:      make(map[string]*catalogSCCUnit),
 		predToUnit: make(map[ast.PredicateSym]*catalogSCCUnit),
 	}
@@ -282,11 +271,6 @@ func buildCatalogGraph(sources []parse.SourceUnit, schemaDecls map[ast.Predicate
 		}
 	}
 
-	allDemanded := make(map[string]struct{}, len(empty.units))
-	for id := range empty.units {
-		allDemanded[id] = struct{}{}
-	}
-	empty.topoOrder = topoSortUnits(empty.units, allDemanded)
 	return empty
 }
 
@@ -328,14 +312,7 @@ func topoSortUnits(units map[string]*catalogSCCUnit, demanded map[string]struct{
 	return order
 }
 
-type catalogUnitKey struct {
-	catalogIdentity string
-	snapshotID      string
-	unitID          string
-}
-
 type catalogUnitRun struct {
-	key         catalogUnitKey
 	unit        *catalogSCCUnit
 	deps        []*catalogUnitRun
 	consumerIDs []string
@@ -343,11 +320,9 @@ type catalogUnitRun struct {
 
 	// Written once by this unit's goroutine before close(done).
 	status       string
-	err          error
 	rootCauseID  string
 	rootCauseErr error
 	counts       map[ast.PredicateSym]int
-	totalRows    int
 
 	// Store lifetime guarded by storeMu.
 	storeMu        sync.Mutex
@@ -388,14 +363,12 @@ func (u *catalogUnitRun) releaseUser() {
 }
 
 type consumerRulePlan struct {
-	directDeps     []*catalogUnitRun
 	transitiveDeps []*catalogUnitRun
 	heldDeps       []*catalogUnitRun
 }
 
 type sharedPlan struct {
 	units            []*catalogUnitRun
-	unitsByKey       map[catalogUnitKey]*catalogUnitRun
 	consumerPlans    map[int]consumerRulePlan
 	independentRules []int
 	consumerRules    []int
@@ -430,12 +403,10 @@ type prunedConsumerPlan struct {
 func planSharedEvaluations(
 	jobs []*ruleRecord,
 	producers producerCatalog,
-	snapshotID string,
 	explain bool,
 	hooks testHooks,
 ) sharedPlan {
 	plan := sharedPlan{
-		unitsByKey:       make(map[catalogUnitKey]*catalogUnitRun),
 		consumerPlans:    make(map[int]consumerRulePlan),
 		independentRules: make([]int, 0, len(jobs)),
 	}
@@ -460,71 +431,10 @@ func planSharedEvaluations(
 			plan.independentRules = append(plan.independentRules, jobIdx)
 			continue
 		}
-		candidateUnits := make(map[string]struct{})
-		for sym := range rule.plan.info.IdbPredicates {
-			if u, ok := graph.predToUnit[sym]; ok {
-				candidateUnits[u.id] = struct{}{}
-			}
-		}
-		if len(candidateUnits) == 0 {
-			plan.independentRules = append(plan.independentRules, jobIdx)
-			continue
-		}
-
-		// Verify indivisibility: every candidate SCC must appear whole in a single
-		// logical stratum and all of its upstream catalog SCCs must be present.
-		validUnits := make(map[string]struct{}, len(candidateUnits))
-		for id := range candidateUnits {
-			u := graph.units[id]
-			whole := true
-			stratumIdx := -1
-			for sym := range u.predSet {
-				if _, ok := rule.plan.info.IdbPredicates[sym]; !ok {
-					whole = false
-					break
-				}
-				s, ok := rule.plan.predToStratum[sym]
-				if !ok || (stratumIdx >= 0 && s != stratumIdx) {
-					whole = false
-					break
-				}
-				stratumIdx = s
-			}
-			if whole && stratumIdx >= 0 && len(rule.plan.strata[stratumIdx]) != len(u.predSet) {
-				whole = false
-			}
-			if whole {
-				validUnits[id] = struct{}{}
-			}
-		}
-		// Drop any unit whose transitive upstream dep is not valid in this rule.
-		changed := true
-		for changed {
-			changed = false
-			for id := range validUnits {
-				u := graph.units[id]
-				for _, depID := range u.unitDeps {
-					if _, ok := validUnits[depID]; !ok {
-						delete(validUnits, id)
-						changed = true
-						break
-					}
-				}
-			}
-		}
-		if len(validUnits) == 0 {
-			plan.independentRules = append(plan.independentRules, jobIdx)
-			continue
-		}
-
-		allSharedPreds := make(map[ast.PredicateSym]struct{})
-		for id := range validUnits {
-			maps.Copy(allSharedPreds, graph.units[id].predSet)
-		}
 
 		directUnits := make(map[string]struct{})
 		for _, clause := range rule.plan.info.Rules {
-			if _, isShared := allSharedPreds[clause.Head.Predicate]; isShared {
+			if _, isShared := graph.predToUnit[clause.Head.Predicate]; isShared {
 				continue
 			}
 			for _, premise := range clause.Premises {
@@ -538,33 +448,23 @@ func planSharedEvaluations(
 					continue
 				}
 				if u, ok := graph.predToUnit[pred]; ok {
-					if _, valid := validUnits[u.id]; valid {
-						directUnits[u.id] = struct{}{}
-					}
+					directUnits[u.id] = struct{}{}
 				}
 			}
 		}
 		for _, sym := range rule.plan.expectSyms {
 			if u, ok := graph.predToUnit[sym]; ok {
-				if _, valid := validUnits[u.id]; valid {
-					directUnits[u.id] = struct{}{}
-				}
-			}
-		}
-		for _, decl := range rule.plan.reportDecls {
-			if u, ok := graph.predToUnit[decl.DeclaredAtom.Predicate]; ok {
-				if _, valid := validUnits[u.id]; valid {
-					directUnits[u.id] = struct{}{}
-				}
+				directUnits[u.id] = struct{}{}
 			}
 		}
 		if len(directUnits) == 0 {
-			maps.Copy(directUnits, validUnits)
+			plan.independentRules = append(plan.independentRules, jobIdx)
+			continue
 		}
 
 		// Close transitive set upward from directUnits so unused catalog predicates
 		// cannot stay demanded without a user.
-		transitiveUnits := make(map[string]struct{}, len(validUnits))
+		transitiveUnits := make(map[string]struct{}, len(directUnits))
 		stack := make([]string, 0, len(directUnits))
 		for id := range directUnits {
 			stack = append(stack, id)
@@ -576,11 +476,7 @@ func planSharedEvaluations(
 				continue
 			}
 			transitiveUnits[curr] = struct{}{}
-			for _, depID := range graph.units[curr].unitDeps {
-				if _, valid := validUnits[depID]; valid {
-					stack = append(stack, depID)
-				}
-			}
+			stack = append(stack, graph.units[curr].unitDeps...)
 		}
 
 		demands[jobIdx] = ruleDemand{
@@ -611,13 +507,7 @@ func planSharedEvaluations(
 			consumers = append(consumers, cid)
 		}
 		slices.Sort(consumers)
-		key := catalogUnitKey{
-			catalogIdentity: producers.identity,
-			snapshotID:      snapshotID,
-			unitID:          id,
-		}
 		run := &catalogUnitRun{
-			key:         key,
 			unit:        u,
 			consumerIDs: consumers,
 			done:        make(chan struct{}),
@@ -625,7 +515,6 @@ func planSharedEvaluations(
 			onReleased:  hooks.onUnitStoreReleased,
 		}
 		runByID[id] = run
-		plan.unitsByKey[key] = run
 		plan.units = append(plan.units, run)
 	}
 
@@ -664,13 +553,32 @@ func planSharedEvaluations(
 			dep.remainingUsers++
 		}
 		plan.consumerPlans[jobIdx] = consumerRulePlan{
-			directDeps:     directList,
 			transitiveDeps: transitiveList,
 			heldDeps:       held,
 		}
 	}
 
 	return plan
+}
+
+func awaitCatalogDeps(ctx context.Context, deps []*catalogUnitRun) (rootCauseID string, rootCauseErr error, cancelled bool) {
+	for _, dep := range deps {
+		select {
+		case <-dep.done:
+		case <-ctx.Done():
+			return "", nil, true
+		}
+		if ctx.Err() != nil || dep.status == TimingStatusCancelled {
+			return "", nil, true
+		}
+		if dep.status == TimingStatusFailed || dep.status == TimingStatusSkipped {
+			if rootCauseErr == nil || dep.rootCauseID < rootCauseID {
+				rootCauseID = dep.rootCauseID
+				rootCauseErr = dep.rootCauseErr
+			}
+		}
+	}
+	return rootCauseID, rootCauseErr, false
 }
 
 func runCatalogUnit(
@@ -682,6 +590,18 @@ func runCatalogUnit(
 	timing *SharedTiming,
 ) {
 	var start time.Time
+	fail := func(err error) {
+		run.status = TimingStatusFailed
+		run.rootCauseID = run.unit.id
+		run.rootCauseErr = err
+		if timing != nil {
+			timing.Status = TimingStatusFailed
+			timing.Rows = 0
+			if !start.IsZero() {
+				timing.ElapsedUS = durationUSPtr(time.Since(start))
+			}
+		}
+	}
 	defer func() {
 		for _, dep := range run.deps {
 			dep.releaseUser()
@@ -690,60 +610,16 @@ func runCatalogUnit(
 	}()
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			err := fmt.Errorf("catalog unit %s panicked: %v", run.unit.id, recovered)
-			run.status = TimingStatusFailed
-			run.err = err
-			run.rootCauseID = run.unit.id
-			run.rootCauseErr = err
-			if timing != nil {
-				timing.Status = TimingStatusFailed
-				timing.Rows = 0
-				if !start.IsZero() {
-					timing.ElapsedUS = durationUSPtr(time.Since(start))
-				}
-			}
+			fail(fmt.Errorf("catalog unit %s panicked: %v", run.unit.id, recovered))
 		}
 	}()
 
-	var minFailID string
-	var minFailErr error
-	for _, dep := range run.deps {
-		select {
-		case <-dep.done:
-		case <-ctx.Done():
-			run.status = TimingStatusCancelled
-			run.err = ctx.Err()
-			if timing != nil {
-				timing.Status = TimingStatusCancelled
-			}
-			return
-		}
-		if err := ctx.Err(); err != nil {
-			run.status = TimingStatusCancelled
-			run.err = err
-			if timing != nil {
-				timing.Status = TimingStatusCancelled
-			}
-			return
-		}
-		if dep.status == TimingStatusCancelled {
-			run.status = TimingStatusCancelled
-			run.err = dep.err
-			if timing != nil {
-				timing.Status = TimingStatusCancelled
-			}
-			return
-		}
-		if dep.status == TimingStatusFailed || dep.status == TimingStatusSkipped {
-			if minFailErr == nil || dep.rootCauseID < minFailID {
-				minFailID = dep.rootCauseID
-				minFailErr = dep.rootCauseErr
-			}
-		}
+	minFailID, minFailErr, cancelled := awaitCatalogDeps(ctx, run.deps)
+	if cancelled {
+		return
 	}
 	if minFailErr != nil {
 		run.status = TimingStatusSkipped
-		run.err = minFailErr
 		run.rootCauseID = minFailID
 		run.rootCauseErr = minFailErr
 		if timing != nil {
@@ -760,24 +636,11 @@ func runCatalogUnit(
 
 	if hooks.beforeSharedEvaluation != nil {
 		if err := hooks.beforeSharedEvaluation(run.unit.id); err != nil {
-			run.status = TimingStatusFailed
-			run.err = err
-			run.rootCauseID = run.unit.id
-			run.rootCauseErr = err
-			if timing != nil {
-				timing.Status = TimingStatusFailed
-				timing.Rows = 0
-				timing.ElapsedUS = durationUSPtr(time.Since(start))
-			}
+			fail(err)
 			return
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		run.status = TimingStatusCancelled
-		run.err = err
-		if timing != nil {
-			timing.Status = TimingStatusCancelled
-		}
+	if ctx.Err() != nil {
 		return
 	}
 
@@ -794,30 +657,14 @@ func runCatalogUnit(
 				continue
 			}
 			if _, err := unitReads.addOne(sym, depStore, dep.counts); err != nil {
-				run.status = TimingStatusFailed
-				run.err = err
-				run.rootCauseID = run.unit.id
-				run.rootCauseErr = err
-				if timing != nil {
-					timing.Status = TimingStatusFailed
-					timing.Rows = 0
-					timing.ElapsedUS = durationUSPtr(time.Since(start))
-				}
+				fail(err)
 				return
 			}
 			knownCounts[sym] = dep.counts[sym]
 		}
 	}
 	if err := unitReads.validateProgram(run.unit.info); err != nil {
-		run.status = TimingStatusFailed
-		run.err = err
-		run.rootCauseID = run.unit.id
-		run.rootCauseErr = err
-		if timing != nil {
-			timing.Status = TimingStatusFailed
-			timing.Rows = 0
-			timing.ElapsedUS = durationUSPtr(time.Since(start))
-		}
+		fail(err)
 		return
 	}
 
@@ -845,24 +692,11 @@ func runCatalogUnit(
 	if evalErr != nil && planned.changed && isFactLimitError(evalErr) && ctx.Err() == nil {
 		rawDerived, counter, evalErr = evalAttempt(run.unit.info)
 	}
-	if err := ctx.Err(); err != nil {
-		run.status = TimingStatusCancelled
-		run.err = err
-		if timing != nil {
-			timing.Status = TimingStatusCancelled
-		}
+	if ctx.Err() != nil {
 		return
 	}
 	if evalErr != nil {
-		run.status = TimingStatusFailed
-		run.err = evalErr
-		run.rootCauseID = run.unit.id
-		run.rootCauseErr = evalErr
-		if timing != nil {
-			timing.Status = TimingStatusFailed
-			timing.Rows = 0
-			timing.ElapsedUS = durationUSPtr(time.Since(start))
-		}
+		fail(evalErr)
 		return
 	}
 
@@ -874,7 +708,6 @@ func runCatalogUnit(
 		totalRows += n
 	}
 	run.counts = counts
-	run.totalRows = totalRows
 	run.status = TimingStatusCompleted
 	run.publishStore(rawDerived)
 	if timing != nil {

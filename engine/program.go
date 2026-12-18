@@ -618,10 +618,8 @@ func checkClausePureTimeFunctions(clause ast.Clause) *phaseError {
 func checkFunDepsAndMergePredicates(units []parse.SourceUnit) *phaseError {
 	for _, unit := range units {
 		for _, decl := range unit.Decls {
-			for _, descr := range decl.Descr {
-				if descr.Predicate.Symbol == ast.DescrFunDep || descr.Predicate.Symbol == ast.DescrMergePredicate {
-					return failPhase("program_analysis", "predicate %s uses unsupported fundep/merge declaration", decl.DeclaredAtom.Predicate.Symbol)
-				}
+			if declHasFunDepsOrMerge(&decl) {
+				return failPhase("program_analysis", "predicate %s uses unsupported fundep/merge declaration", decl.DeclaredAtom.Predicate.Symbol)
 			}
 		}
 	}

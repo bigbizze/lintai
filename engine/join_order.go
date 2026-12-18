@@ -569,6 +569,20 @@ func measureStep(idx int, c posCandidate, bound map[ast.Variable]struct{}) stepM
 }
 
 func compareStepMetrics(a, b stepMetrics) int {
+	if a.tier == 1 && b.tier == 1 {
+		if a.boundArgCount != b.boundArgCount {
+			if a.boundArgCount > b.boundArgCount {
+				return -1
+			}
+			return 1
+		}
+		if a.hasCount != b.hasCount {
+			if a.hasCount {
+				return -1
+			}
+			return 1
+		}
+	}
 	if a.hasCount && b.hasCount && a.estCost != b.estCost {
 		if a.estCost < b.estCost {
 			return -1

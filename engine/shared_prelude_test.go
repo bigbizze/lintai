@@ -566,6 +566,38 @@ export default rule("budget.independent")
 			t.Fatalf("failed ts.calls_reach/2 must discard partial rows: %+v", rep.Shared[1])
 		}
 	})
+
+	// Case 5: Consumer-count invariance across 1 vs 3 consumers sharing ts.calls_reach.
+	// ts.calls = 3, ts.calls_reach = 6, budget.one-extra adds 1 => exact pass threshold is K + 1 (10).
+	t.Run("consumer_count_invariance", func(t *testing.T) {
+		onlyOneConsumer := map[string]RulePolicy{
+			"budget.zero-extra":  {Severity: "off"},
+			"budget.two-extra":   {Severity: "off"},
+			"budget.independent": {Severity: "off"},
+		}
+		for _, limit := range []int{5, 8, 9, 10, 11} {
+			s1 := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: limit, Rule: onlyOneConsumer}, typescript.New())
+			r1, err := s1.Check(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			s3 := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 4, FactLimit: limit}, typescript.New())
+			r3, err := s3.Check(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			d1 := diagnosticsByRule(r1.Diagnostics)["budget.one-extra"]
+			d3 := diagnosticsByRule(r3.Diagnostics)["budget.one-extra"]
+			if !reflect.DeepEqual(d1, d3) {
+				t.Fatalf("limit=%d consumer-count invariance violated:\n1 consumer: %+v\n3 consumers: %+v", limit, d1, d3)
+			}
+			if limit < K+1 {
+				assertFactLimitFailure(t, d1, "budget.one-extra")
+			} else if len(d1) != 1 || d1[0].DiagnosticKind != diagnostics.KindArchitectureViolation {
+				t.Fatalf("limit=%d expected 1 violation, got %+v", limit, d1)
+			}
+		}
+	})
 }
 
 func TestSharedPreludeIsolationOnDefinitionAndPrivateFact(t *testing.T) {
@@ -656,7 +688,7 @@ export default rule("iso.local-b")
 		makeNSJob("ts-1", "ts"),
 		makeNSJob("alt-1", "alt"),
 		makeNSJob("ts-2", "ts"),
-	}, twoProducers, "snap-ns", false, testHooks{})
+	}, twoProducers, false, testHooks{})
 	gotConsumers := make(map[string][]string, len(spNS.units))
 	for _, u := range spNS.units {
 		gotConsumers[u.unit.id] = u.consumerIDs
@@ -720,105 +752,6 @@ func TestSharedPreludeSourceChangeRefreshMatchesFreshSession(t *testing.T) {
 	}
 }
 
-func TestSharedPreludeFailurePropagatesAndIsolatesOtherRules(t *testing.T) {
-	repoRoot, err := filepath.Abs("..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	workspace := t.TempDir()
-	writeSharedTSWorkspace(t, workspace)
-	writeSharedConsumerRulePack(t, workspace)
-	writeTestFile(t, workspace, "lintai-rules/call-stateful.ts", `import { dl, rule } from "@lintai/sdk";
-let count = 0;
-export default rule("shared.call-stateful")
-	.version(1)
-	.program(dl`+"`"+`
-		Decl violation(Caller, CalleeFile).
-		violation(Caller, CalleeFile) :-
-			ts.fn(Caller, CallerFile, _),
-			lintai.glob(CallerFile, "src/core/**"),
-			ts.calls_reach(Caller, Callee),
-			ts.fn(Callee, CalleeFile, _),
-			lintai.glob(CalleeFile, "src/infra/**").
-	`+"`"+`)
-	.report("violation")
-	.message((row) => { count++; return "n=" + count + ":" + row.CalleeFile; });
-`)
-	root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
-
-	refSession := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, Explain: true}, typescript.New())
-	refSession.hooks.disableSharedPrelude = true
-	refRes, err := refSession.Check(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	failSession := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 4, Explain: true}, typescript.New())
-	failSession.hooks.beforeSharedEvaluation = func(id string) error {
-		if id == "ts.calls_reach/2" {
-			return errors.New("injected shared calls_reach failure")
-		}
-		return nil
-	}
-	var rep *TimingReport
-	failRes, err := failSession.Check(WithTimingSink(context.Background(), func(r TimingReport) { rep = &r }))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	failByRule := diagnosticsByRule(failRes.Diagnostics)
-	refByRule := diagnosticsByRule(refRes.Diagnostics)
-	for _, callRuleID := range []string{"shared.call-core-infra", "shared.call-domain-sink", "shared.call-pure-shell", "shared.call-stateful"} {
-		diags := failByRule[callRuleID]
-		if len(diags) != 1 || diags[0].DiagnosticKind != diagnostics.KindRuleExecutionError || diags[0].Phase != "evaluation" || !strings.Contains(diags[0].Message, "injected shared calls_reach failure") {
-			t.Fatalf("affected consumer %s should fail cleanly in evaluation phase, got %+v", callRuleID, diags)
-		}
-		if diags[0].Provenance.FactRevision == "" || len(diags[0].Provenance.ProducerNamespaces) == 0 || diags[0].Provenance.RuleVersion != 1 {
-			t.Fatalf("affected consumer %s missing provenance: %+v", callRuleID, diags[0].Provenance)
-		}
-	}
-	for _, okRuleID := range []string{"shared.import-cycles", "shared.import-domain-infra", "shared.independent-shell-fn"} {
-		if !reflect.DeepEqual(failByRule[okRuleID], refByRule[okRuleID]) {
-			t.Fatalf("unaffected rule %s diagnostics differ:\ngot:  %+v\nwant: %+v", okRuleID, failByRule[okRuleID], refByRule[okRuleID])
-		}
-	}
-
-	if rep == nil || !rep.Complete || len(rep.Shared) != 6 {
-		t.Fatalf("unexpected timing report: %+v", rep)
-	}
-	sharedByID := make(map[string]SharedTiming, len(rep.Shared))
-	for _, s := range rep.Shared {
-		sharedByID[s.ID] = s
-	}
-	if s := sharedByID["ts.calls_reach/2"]; s.Status != TimingStatusFailed || s.Rows != 0 || s.ElapsedUS == nil {
-		t.Fatalf("failed shared unit should have status=failed, rows=0, non-nil elapsed_us: %+v", s)
-	}
-	if s := sharedByID["ts.imports_reach/2"]; s.Status != TimingStatusCompleted || s.Rows == 0 || s.ElapsedUS == nil {
-		t.Fatalf("unrelated shared unit should succeed: %+v", s)
-	}
-	for _, rt := range rep.Rules {
-		if strings.HasPrefix(rt.ID, "shared.call-") {
-			if rt.Status != TimingStatusFailed || rt.ElapsedUS == nil || len(rt.Strata) != 0 {
-				t.Fatalf("affected consumer %s bad timing: %+v", rt.ID, rt)
-			}
-		}
-		if strings.HasPrefix(rt.ID, "shared.import-") {
-			if rt.Status != TimingStatusCompleted {
-				t.Fatalf("unaffected import consumer %s should complete: %+v", rt.ID, rt)
-			}
-			usedShared := false
-			for _, s := range rt.Strata {
-				if s.Strategy == TimingStrategyShared && s.SharedID == "ts.imports_reach/2" {
-					usedShared = true
-				}
-			}
-			if !usedShared {
-				t.Fatalf("unaffected import consumer %s should still use shared store: %+v", rt.ID, rt)
-			}
-		}
-	}
-}
-
 func TestSharedPreludeCancellationLeavesNoPartialStore(t *testing.T) {
 	repoRoot, err := filepath.Abs("..")
 	if err != nil {
@@ -829,35 +762,7 @@ func TestSharedPreludeCancellationLeavesNoPartialStore(t *testing.T) {
 	writeSharedConsumerRulePack(t, workspace)
 	root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
 
-	// Phase A: Cancel during the first shared job -> no consumer private fallback, incomplete report, no retained state.
-	t.Run("cancel_during_shared_job", func(t *testing.T) {
-		session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 2}, typescript.New())
-		ctx, cancel := context.WithCancel(context.Background())
-		var ruleEvals atomic.Int64
-		session.hooks.beforeSharedEvaluation = func(id string) error {
-			cancel()
-			return nil
-		}
-		session.hooks.beforeEvaluation = func() {
-			ruleEvals.Add(1)
-		}
-		var rep *TimingReport
-		_, err := session.Check(WithTimingSink(ctx, func(r TimingReport) { rep = &r }))
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("expected context.Canceled, got %v", err)
-		}
-		if ruleEvals.Load() != 0 {
-			t.Fatalf("cancelled run should not start consumer fallback evaluations, got %d", ruleEvals.Load())
-		}
-		if rep == nil || rep.Complete {
-			t.Fatalf("cancelled timing report must have complete=false: %+v", rep)
-		}
-		if session.currentFacts != nil || session.currentResult != nil {
-			t.Fatal("cancelled check must not retain session facts or results")
-		}
-	})
-
-	// Phase B: Shared jobs publish, then cancel during first rule evaluation -> no retained session state.
+	// Shared jobs publish, then cancel during first rule evaluation -> no retained session state.
 	t.Run("cancel_after_shared_publish", func(t *testing.T) {
 		session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1}, typescript.New())
 		ctx, cancel := context.WithCancel(context.Background())

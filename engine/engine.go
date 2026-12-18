@@ -684,7 +684,7 @@ func dispatchRuleJobs(ctx context.Context, jobs []*ruleRecord, producers produce
 		return nil, ctx.Err()
 	}
 
-	shared := planSharedEvaluations(jobs, producers, assembled.snapshotID, options.Explain, hooks)
+	shared := planSharedEvaluations(jobs, producers, options.Explain, hooks)
 	var jobTimings []RuleTiming
 	var sharedTimings []SharedTiming
 	if recorder != nil {
@@ -756,7 +756,7 @@ func dispatchRuleJobs(ctx context.Context, jobs []*ruleRecord, producers produce
 
 					var sharedInputs []consumerSharedInput
 					if isConsumer {
-						inputs, failedErr, cancelled := awaitConsumerInputs(ctx, cp, options.Explain)
+						inputs, failedErr, cancelled := awaitConsumerInputs(ctx, cp)
 						if cancelled {
 							return
 						}
@@ -822,41 +822,19 @@ dispatch:
 	return outcomes, nil
 }
 
-func awaitConsumerInputs(ctx context.Context, cp consumerRulePlan, explain bool) ([]consumerSharedInput, error, bool) {
-	var minFailID string
-	var minFailErr error
-	for _, dep := range cp.heldDeps {
-		select {
-		case <-dep.done:
-		case <-ctx.Done():
-			return nil, nil, true
-		}
-		if ctx.Err() != nil {
-			return nil, nil, true
-		}
-		if dep.status == TimingStatusCancelled {
-			return nil, nil, true
-		}
-		if dep.status == TimingStatusFailed || dep.status == TimingStatusSkipped {
-			if minFailErr == nil || dep.rootCauseID < minFailID {
-				minFailID = dep.rootCauseID
-				minFailErr = dep.rootCauseErr
-			}
-		}
+func awaitConsumerInputs(ctx context.Context, cp consumerRulePlan) ([]consumerSharedInput, error, bool) {
+	_, minFailErr, cancelled := awaitCatalogDeps(ctx, cp.heldDeps)
+	if cancelled {
+		return nil, nil, true
 	}
 	if minFailErr != nil {
 		return nil, minFailErr, false
 	}
-	directSet := make(map[string]struct{}, len(cp.directDeps))
-	for _, d := range cp.directDeps {
-		directSet[d.unit.id] = struct{}{}
-	}
 	inputs := make([]consumerSharedInput, 0, len(cp.transitiveDeps))
+	loadAll := len(cp.heldDeps) == len(cp.transitiveDeps)
 	for _, u := range cp.transitiveDeps {
 		var store factstore.ReadOnlyFactStore
-		if explain {
-			store = u.loadStore()
-		} else if _, isDirect := directSet[u.unit.id]; isDirect {
+		if loadAll || slices.Contains(cp.heldDeps, u) {
 			store = u.loadStore()
 		}
 		inputs = append(inputs, consumerSharedInput{

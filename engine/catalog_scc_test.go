@@ -26,7 +26,6 @@ type customCatalogProducer struct {
 	description facts.ProducerDescription
 	rowsByRel   map[string][][]facts.Value
 	anchors     map[string]facts.AnchorSupport
-	anchorRel   string
 }
 
 func (p *customCatalogProducer) Describe() (facts.ProducerDescription, error) {
@@ -431,12 +430,18 @@ export function loadSide(): number { return 1; }
 			t.Fatalf("downstream unit %s must be skipped after negative dep failure, but ran", skippedID)
 		}
 	}
+	if rep == nil || !rep.Complete || len(rep.Shared) != 6 {
+		t.Fatalf("unexpected timing report: %+v", rep)
+	}
 	sharedByID := map[string]SharedTiming{}
 	for _, s := range rep.Shared {
 		sharedByID[s.ID] = s
 	}
-	if sharedByID["ts.import_has_symbols/1"].Status != TimingStatusFailed {
-		t.Fatalf("import_has_symbols status = %+v, want failed", sharedByID["ts.import_has_symbols/1"])
+	if s := sharedByID["ts.import_has_symbols/1"]; s.Status != TimingStatusFailed || s.Rows != 0 || s.ElapsedUS == nil {
+		t.Fatalf("import_has_symbols = %+v, want failed with rows=0 and non-nil elapsed_us", s)
+	}
+	if s := sharedByID["ts.calls_reach/2"]; s.Status != TimingStatusCompleted || s.Rows == 0 || s.ElapsedUS == nil {
+		t.Fatalf("unrelated shared unit ts.calls_reach/2 should succeed: %+v", s)
 	}
 	for _, skippedID := range []string{"ts.import_runtime/1", "ts.module_imports/2", "ts.imports_reach/2"} {
 		if s := sharedByID[skippedID]; s.Status != TimingStatusSkipped || s.ElapsedUS != nil || s.Rows != 0 {
@@ -448,6 +453,30 @@ export function loadSide(): number { return 1; }
 		diags := byRule[id]
 		if len(diags) != 1 || diags[0].DiagnosticKind != diagnostics.KindRuleExecutionError || diags[0].Phase != "evaluation" || !strings.Contains(diags[0].Message, "import_has_symbols exploded") {
 			t.Fatalf("consumer %s must fail with root-cause error (never empty substitution), got %+v", id, diags)
+		}
+		if diags[0].Provenance.FactRevision == "" || len(diags[0].Provenance.ProducerNamespaces) == 0 || diags[0].Provenance.RuleVersion != 1 {
+			t.Fatalf("affected consumer %s missing provenance: %+v", id, diags[0].Provenance)
+		}
+	}
+	for _, rt := range rep.Rules {
+		if strings.HasPrefix(rt.ID, "shared.import-") {
+			if rt.Status != TimingStatusFailed || rt.ElapsedUS == nil || len(rt.Strata) != 0 {
+				t.Fatalf("affected consumer %s bad timing: %+v", rt.ID, rt)
+			}
+		}
+		if strings.HasPrefix(rt.ID, "shared.call-") {
+			if rt.Status != TimingStatusCompleted {
+				t.Fatalf("unaffected call consumer %s should complete: %+v", rt.ID, rt)
+			}
+			usedShared := false
+			for _, s := range rt.Strata {
+				if s.Strategy == TimingStrategyShared && s.SharedID == "ts.calls_reach/2" {
+					usedShared = true
+				}
+			}
+			if !usedShared {
+				t.Fatalf("unaffected call consumer %s should still use shared store: %+v", rt.ID, rt)
+			}
 		}
 	}
 	// Call consumers and independent rules must still succeed.
@@ -552,6 +581,9 @@ export default rule("cancel.waiter").version(1).program(dl`+"`"+`
 	}
 	if released["ts.calls/2"] != 1 || released["ts.calls_reach/2"] != 1 {
 		t.Fatalf("all unit stores must release on wait cancellation, got %+v", released)
+	}
+	if session.currentFacts != nil || session.currentResult != nil {
+		t.Fatal("cancelled check must not retain session facts or results")
 	}
 }
 
@@ -679,8 +711,7 @@ func TestFactLimitDoAggregateExceedingLimit1FailsBothConsumerAndPrivate(t *testi
 	assertFactLimitFailure(t, byRule1["agg.consumer"], "agg.consumer")
 	assertFactLimitFailure(t, byRule1["agg.consumer-one"], "agg.consumer-one")
 
-	// Exact boundary check for agg.private (4 agg rows + __tmp rows): sweep to find exact boundary N,
-	// verify N passes and N-1 fails for private-only rule too.
+	// All 3 rules pass with a generous limit.
 	sessionLarge := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: 100}, prod)
 	resLarge, err := sessionLarge.Check(context.Background())
 	if err != nil {
@@ -690,90 +721,15 @@ func TestFactLimitDoAggregateExceedingLimit1FailsBothConsumerAndPrivate(t *testi
 		t.Fatalf("expected all 3 rules to pass at limit 100, got %+v", resLarge.Diagnostics)
 	}
 
-	// Verify agg.consumer-one exact boundary: catalogRows(1) + privateDerivedRows (agg(1) + __tmp(1) = 2) = 3.
-	// Find exact pass threshold between 2 and 10 and confirm boundary-1 fails and boundary passes.
-	var exactLimit int
-	for lim := 2; lim <= 10; lim++ {
-		s := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: lim}, prod)
-		r, err := s.Check(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(diagnosticsByRule(r.Diagnostics)["agg.consumer-one"]) == 0 {
-			exactLimit = lim
-			break
-		}
-	}
-	if exactLimit < 2 {
-		t.Fatalf("expected exactLimit >= 2 for agg.consumer-one, got %d", exactLimit)
-	}
-	sFail := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: exactLimit - 1}, prod)
-	rFail, err := sFail.Check(context.Background())
+	// Verify agg.consumer-one exact boundary: catalogRows(1) + privateDerivedRows(1) = 2
+	// (fails at limit 1 above, passes at limit 2).
+	sPass := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: 2}, prod)
+	rPass, err := sPass.Check(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertFactLimitFailure(t, diagnosticsByRule(rFail.Diagnostics)["agg.consumer-one"], "agg.consumer-one")
-}
-
-func TestFactLimitConsumerCountInvariance(t *testing.T) {
-	repoRoot, err := filepath.Abs("..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ws := t.TempDir()
-	writeTestFile(t, ws, "tsconfig.json", `{
-  "compilerOptions": { "strict": true, "target": "ES2022", "module": "ESNext", "moduleResolution": "bundler", "types": [] },
-  "include": ["src"]
-}
-`)
-	writeTestFile(t, ws, "src/chain.ts", `export function f3(x: number): number { return x; }
-export function f2(x: number): number { return f3(x); }
-export function f1(x: number): number { return f2(x); }
-export function f0(x: number): number { return f1(x); }
-`)
-	writeTestFile(t, ws, "lintai-rules/target.ts", `import { dl, rule } from "@lintai/sdk";
-export default rule("inv.target").version(1).program(dl`+"`"+`
-	Decl violation(Fn).
-	violation(Fn) :- ts.fn(Fn, _, "f2"), ts.calls_reach(Fn, Callee), ts.fn(Callee, _, "f3").
-`+"`"+`).report("violation").message(() => "target");
-`)
-	disableExtra := make(map[string]RulePolicy, 4)
-	for i := range 4 {
-		id := fmt.Sprintf("inv.extra-%d", i)
-		disableExtra[id] = RulePolicy{Severity: "off"}
-		writeTestFile(t, ws, fmt.Sprintf("lintai-rules/extra-%d.ts", i), fmt.Sprintf(`import { dl, rule } from "@lintai/sdk";
-export default rule(%q).version(1).program(dl`+"`"+`
-	Decl violation(Fn).
-	violation(Fn) :- ts.calls_reach(Fn, _), ts.fn(Fn, _, "f0").
-`+"`"+`).report("violation").message(() => "extra");
-`, id))
-	}
-	root := testpack.Build(t, repoRoot, ws, "lintai-rules/*.ts")
-
-	// ts.calls = 3, ts.calls_reach = 6, inv.target adds 1 => exact pass threshold is 10.
-	for _, limit := range []int{5, 8, 9, 10, 11} {
-		s1 := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: limit, Rule: disableExtra}, typescript.New())
-		r1, err := s1.Check(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		s5 := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 4, FactLimit: limit}, typescript.New())
-		r5, err := s5.Check(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		d1 := diagnosticsByRule(r1.Diagnostics)["inv.target"]
-		d5 := diagnosticsByRule(r5.Diagnostics)["inv.target"]
-		if !reflect.DeepEqual(d1, d5) {
-			t.Fatalf("limit=%d consumer-count invariance violated:\n1 consumer: %+v\n5 consumers: %+v", limit, d1, d5)
-		}
-		if limit < 10 {
-			assertFactLimitFailure(t, d1, "inv.target")
-		} else {
-			if len(d1) != 1 || d1[0].DiagnosticKind != diagnostics.KindArchitectureViolation {
-				t.Fatalf("limit=%d expected 1 violation, got %+v", limit, d1)
-			}
-		}
+	if diags := diagnosticsByRule(rPass.Diagnostics)["agg.consumer-one"]; len(diags) != 0 {
+		t.Fatalf("agg.consumer-one should pass at limit 2, got %+v", diags)
 	}
 }
 
