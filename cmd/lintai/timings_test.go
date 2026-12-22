@@ -112,7 +112,7 @@ export default rule("timing.no-async").version(1)
 			if count != 1 {
 				t.Fatalf("expected 1 timings line on stderr, got %d:\n%s", count, errOn)
 			}
-			if report.Version != 1 || !report.Complete || len(report.Rules) != 1 || report.Rules[0].ID != "timing.no-async" || report.Rules[0].Status != engine.TimingStatusCompleted {
+			if report.Version != 2 || !report.Complete || len(report.Rules) != 1 || report.Rules[0].ID != "timing.no-async" || report.Rules[0].Status != engine.TimingStatusCompleted {
 				t.Fatalf("unexpected timing report: %+v", report)
 			}
 		})
@@ -207,7 +207,7 @@ export default rule("timing.beta-fail").version(1)
 	if count != 1 {
 		t.Fatalf("expected 1 timings line on stderr, got %d:\n%s", count, errOn)
 	}
-	if report.Version != 1 || !report.Complete || len(report.Rules) != 2 {
+	if report.Version != 2 || !report.Complete || len(report.Rules) != 2 {
 		t.Fatalf("unexpected report: %+v", report)
 	}
 	if report.Rules[0].ID != "timing.alpha" || report.Rules[0].Status != engine.TimingStatusCompleted {

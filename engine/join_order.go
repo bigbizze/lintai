@@ -500,7 +500,7 @@ func pickNextCandidate(positives []posCandidate, used []bool, bound map[ast.Vari
 		if m.tier < bestTier {
 			bestTier = m.tier
 			best = m
-		} else if m.tier == bestTier && m.hasCount == best.hasCount && (bestTier != 3 || best.hasCount) && compareStepMetrics(m, best) < 0 {
+		} else if m.tier == bestTier && (m.hasCount == best.hasCount || bestTier == 1) && (bestTier != 3 || best.hasCount) && compareStepMetrics(m, best) < 0 {
 			best = m
 		}
 	}
@@ -569,6 +569,20 @@ func measureStep(idx int, c posCandidate, bound map[ast.Variable]struct{}) stepM
 }
 
 func compareStepMetrics(a, b stepMetrics) int {
+	if a.tier == 1 && b.tier == 1 {
+		if a.boundArgCount != b.boundArgCount {
+			if a.boundArgCount > b.boundArgCount {
+				return -1
+			}
+			return 1
+		}
+		if a.hasCount != b.hasCount {
+			if a.hasCount {
+				return -1
+			}
+			return 1
+		}
+	}
 	if a.hasCount && b.hasCount && a.estCost != b.estCost {
 		if a.estCost < b.estCost {
 			return -1

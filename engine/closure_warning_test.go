@@ -456,8 +456,11 @@ export default rule(%q).version(1).program(dl`+"`"+`
 	ruleTwo := callsReachRule("test.calls-reach-two", "otherBad")
 
 	singleResult, singleReport := runClosureRules(t, tsSource, ruleOne)
-	if len(singleReport.Shared) != 0 {
-		t.Fatalf("expected no shared entries for single rule, got %+v", singleReport.Shared)
+	singleIdx := slices.IndexFunc(singleReport.Shared, func(entry SharedTiming) bool {
+		return entry.ID == "ts.calls_reach/2"
+	})
+	if singleIdx < 0 || !slices.Equal(singleReport.Shared[singleIdx].Consumers, []string{"test.calls-reach-one"}) {
+		t.Fatalf("expected catalog SCC entry for single-consumer ts.calls_reach/2, got %+v", singleReport.Shared)
 	}
 	if len(singleResult.Warnings) != 1 {
 		t.Fatalf("expected 1 warning in single-rule session, got %v", singleResult.Warnings)
