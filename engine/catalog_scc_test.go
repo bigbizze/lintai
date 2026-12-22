@@ -197,7 +197,7 @@ func TestCatalogSCCMultiPredicateIndivisible(t *testing.T) {
 	}
 	rows := map[string][][]facts.Value{
 		"demo.node": {{facts.String("n1")}, {facts.String("n2")}, {facts.String("n3")}},
-		"demo.edge": {{facts.String("n1"), facts.String("n2")}, {facts.String("n2"), facts.String("n3")}},
+		"demo.edge": {{facts.String("demo:n1"), facts.String("demo:n2")}, {facts.String("demo:n2"), facts.String("demo:n3")}},
 	}
 
 	workspace := t.TempDir()
@@ -232,6 +232,9 @@ func TestCatalogSCCMultiPredicateIndivisible(t *testing.T) {
 	}
 	if !reflect.DeepEqual(gotRes.Diagnostics, refRes.Diagnostics) {
 		t.Fatalf("diagnostics mismatch:\ngot:  %+v\nwant: %+v", gotRes.Diagnostics, refRes.Diagnostics)
+	}
+	if len(gotRes.Diagnostics) != 5 {
+		t.Fatalf("expected 5 diagnostics, got %d: %+v", len(gotRes.Diagnostics), gotRes.Diagnostics)
 	}
 
 	wantUnitID := "demo.even_reach/2,demo.odd_reach/2"
@@ -556,10 +559,15 @@ export default rule("cancel.waiter").version(1).program(dl`+"`"+`
 		released[id]++
 		mu.Unlock()
 	}
+	dispatched := make(chan struct{})
+	session.hooks.afterDispatch = func() {
+		close(dispatched)
+	}
 	session.hooks.beforeSharedEvaluation = func(id string) error {
 		if id == "ts.calls/2" {
-			// Give sibling workers time to dequeue ts.calls_reach/2 and cancel.waiter and block in select.
-			time.Sleep(15 * time.Millisecond)
+			// Wait until every queue item is with a worker so ts.calls_reach/2 and
+			// cancel.waiter can only end through the dependency wait.
+			<-dispatched
 			cancel()
 		}
 		return nil
@@ -975,10 +983,18 @@ export default rule("timing.v2-consumer").version(1).program(dl`+"`"+`
 		t.Fatalf("consumer rule elapsed_us=%d us appears to include %d us catalog dependency wait", *rep.Rules[0].ElapsedUS, sleepDur.Microseconds())
 	}
 	// Downstream unit ts.calls_reach/2 elapsed_us also excludes ts.calls/2's 40ms wait.
-	for _, s := range rep.Shared {
-		if s.ID == "ts.calls_reach/2" && s.ElapsedUS != nil && *s.ElapsedUS >= sleepDur.Microseconds() {
-			t.Fatalf("ts.calls_reach/2 elapsed_us=%d us appears to include %d us upstream wait", *s.ElapsedUS, sleepDur.Microseconds())
+	var callsReach *SharedTiming
+	for i := range rep.Shared {
+		if rep.Shared[i].ID == "ts.calls_reach/2" {
+			callsReach = &rep.Shared[i]
+			break
 		}
+	}
+	if callsReach == nil || callsReach.ElapsedUS == nil {
+		t.Fatalf("expected ts.calls_reach/2 timing with non-nil elapsed_us, got %+v", rep.Shared)
+	}
+	if *callsReach.ElapsedUS >= sleepDur.Microseconds() {
+		t.Fatalf("ts.calls_reach/2 elapsed_us=%d us appears to include %d us upstream wait", *callsReach.ElapsedUS, sleepDur.Microseconds())
 	}
 }
 

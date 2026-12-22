@@ -695,25 +695,50 @@ func dispatchRuleJobs(ctx context.Context, jobs []*ruleRecord, producers produce
 		}
 	}
 
-	// Enqueue catalog SCC units in topological order (tie-broken by unitID),
-	// followed by independent rules, then consumer rules. This is deadlock-free
-	// even with RuleWorkers == 1.
-	workQueue := make([]poolWorkItem, 0, len(shared.units)+len(jobs))
-	for i := range shared.units {
-		workQueue = append(workQueue, poolWorkItem{sharedIndex: i, ruleIndex: -1})
-	}
-	for _, idx := range shared.independentRules {
-		workQueue = append(workQueue, poolWorkItem{sharedIndex: -1, ruleIndex: idx})
-	}
-	for _, idx := range shared.consumerRules {
-		workQueue = append(workQueue, poolWorkItem{sharedIndex: -1, ruleIndex: idx})
-	}
-
 	workers := options.RuleWorkers
 	if workers == 0 {
 		workers = goruntime.GOMAXPROCS(0)
 		if workers < 1 {
 			workers = 1
+		}
+	}
+
+	workQueue := make([]poolWorkItem, 0, len(shared.units)+len(jobs))
+	if workers == 1 {
+		// One worker runs the queue in order. Interleaving each consumer directly
+		// after the last unit it holds releases that store before the next unit runs.
+		unitPos := make(map[*catalogUnitRun]int, len(shared.units))
+		for i, run := range shared.units {
+			unitPos[run] = i
+		}
+		consumersAfter := make([][]int, len(shared.units))
+		for _, idx := range shared.consumerRules {
+			last := 0
+			for _, dep := range shared.consumerPlans[idx].heldDeps {
+				last = max(last, unitPos[dep])
+			}
+			consumersAfter[last] = append(consumersAfter[last], idx)
+		}
+		for i := range shared.units {
+			workQueue = append(workQueue, poolWorkItem{sharedIndex: i, ruleIndex: -1})
+			for _, idx := range consumersAfter[i] {
+				workQueue = append(workQueue, poolWorkItem{sharedIndex: -1, ruleIndex: idx})
+			}
+		}
+		for _, idx := range shared.independentRules {
+			workQueue = append(workQueue, poolWorkItem{sharedIndex: -1, ruleIndex: idx})
+		}
+	} else {
+		// Enqueue catalog SCC units in topological order (tie-broken by unitID),
+		// followed by independent rules, then consumer rules.
+		for i := range shared.units {
+			workQueue = append(workQueue, poolWorkItem{sharedIndex: i, ruleIndex: -1})
+		}
+		for _, idx := range shared.independentRules {
+			workQueue = append(workQueue, poolWorkItem{sharedIndex: -1, ruleIndex: idx})
+		}
+		for _, idx := range shared.consumerRules {
+			workQueue = append(workQueue, poolWorkItem{sharedIndex: -1, ruleIndex: idx})
 		}
 	}
 	if workers > len(workQueue) {

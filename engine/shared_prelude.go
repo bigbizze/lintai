@@ -652,6 +652,10 @@ func runCatalogUnit(
 	unitReads, knownCounts := newRoutedReadSet(assembled.base, run.unit.baseDeps, assembled.factCounts)
 	for _, dep := range run.deps {
 		depStore := dep.loadStore()
+		if depStore == nil {
+			fail(fmt.Errorf("catalog unit %s: store of dependency %s was released before use", run.unit.id, dep.unit.id))
+			return
+		}
 		for sym := range dep.unit.predSet {
 			if _, needed := run.unit.info.EdbPredicates[sym]; !needed {
 				continue
