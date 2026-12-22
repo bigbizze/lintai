@@ -125,7 +125,7 @@ reaches_forbidden(T, R) :- forbidden_seed(T, R).
 reaches_forbidden(T, R) :- reaches_forbidden(C, R), ts.type_child(T, C).
 ```
 
-For TypeScript type graphs, use `typeReaches` from `@lintai/sdk/ts` instead of writing a closure by hand. By default it skips `/private` and `/protected` class properties (`ts.type_prop_visibility`) and supports extra carried columns such as `["Reason"]`:
+For general graphs, use `reachesTarget` from `@lintai/sdk` (pass `includeSeed: false` for strict 1+ step reachability). For TypeScript type graphs, use `typeReaches` from `@lintai/sdk/ts` instead of writing a closure by hand. By default it skips `/private` and `/protected` class properties (`ts.type_prop_visibility`) and supports extra carried columns such as `["Reason"]`:
 
 ```ts
 import { dl, rule } from "@lintai/sdk";
@@ -154,7 +154,7 @@ root_reaches(R, Next) :- shell_root(R), ts.calls(R, Next).
 root_reaches(R, Next) :- root_reaches(R, Curr), ts.calls(Curr, Next).
 ```
 
-Seeding by `shell_root(R)` limits derived rows to `|roots| * reachable` instead of all pairs across the whole call graph.
+Seeding by `shell_root(R)` limits derived rows to `|roots| * reachable` instead of all pairs across the whole call graph. You can generate either form with `reachesFrom` from `@lintai/sdk` (`keepRoot: true` and `includeRoot: false` by default).
 
 ### When an all-pairs closure is needed
 
