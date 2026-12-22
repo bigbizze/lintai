@@ -63,7 +63,7 @@ func TestPrepareProgramRejectsFunDepsAndMergePredicates(t *testing.T) {
 			name: "fundep_and_merge",
 			text: `
 				Decl pick(A, B, Out).
-				pick(A, _, A).
+				pick(A, B, A) :- ts.module_path(_, A), ts.module_path(_, B).
 				Decl best(K, V) descr [fundep([K], [V]), merge([V], "pick")].
 				best(M, F) :- ts.module_path(M, F).
 				Decl violation(M, F).
@@ -74,7 +74,7 @@ func TestPrepareProgramRejectsFunDepsAndMergePredicates(t *testing.T) {
 			name: "merge_only",
 			text: `
 				Decl pick(A, B, Out).
-				pick(A, _, A).
+				pick(A, B, A) :- ts.module_path(_, A), ts.module_path(_, B).
 				Decl best(K, V) descr [merge([V], "pick")].
 				best(M, F) :- ts.module_path(M, F).
 				Decl violation(M, F).
@@ -338,6 +338,55 @@ func TestRoutedFactStorePlanningRejectsWritesToRoutedPredicates(t *testing.T) {
 	}
 	if perr.phase != "program_analysis" {
 		t.Fatalf("phase = %q, want program_analysis (err=%v)", perr.phase, perr)
+	}
+
+	// prepareProgram rejects both a prelude rule clause and a prelude fact clause
+	// targeting a producer's own read-only base relation.
+	for _, tc := range []struct {
+		name    string
+		prelude string
+		wantSub string
+	}{
+		{
+			name:    "prelude_rule_on_base",
+			prelude: "Package demo!\nDecl call_edge(From, To) descr [extensional()].\ncall_edge(B, A) :- call_edge(A, B).\n",
+			wantSub: "targets read-only base predicate",
+		},
+		{
+			name:    "prelude_fact_on_base",
+			prelude: "Package demo!\nDecl call_edge(From, To) descr [extensional()].\ncall_edge(\"demo:a\", \"demo:b\").\n",
+			wantSub: "targets read-only base predicate",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			unit, err := parse.Unit(strings.NewReader(tc.prelude))
+			if err != nil {
+				t.Fatalf("parse prelude: %v", err)
+			}
+			schemaDecls := make(map[ast.PredicateSym]ast.Decl)
+			for _, decl := range unit.Decls {
+				if isPackageDecl(decl) {
+					continue
+				}
+				key := ast.PredicateSym{Symbol: "demo." + decl.DeclaredAtom.Predicate.Symbol, Arity: decl.DeclaredAtom.Predicate.Arity}
+				cp := decl
+				cp.DeclaredAtom.Predicate = key
+				schemaDecls[key] = cp
+			}
+			_, perr := prepareProgram([]parse.SourceUnit{unit}, schemaDecls, []string{"demo"}, runtime.ProgramOutput{Text: `
+				Decl violation(A, B).
+				violation(A, B) :- demo.call_edge(A, B).
+			`}, []string{"violation"}, nil, nil, nil)
+			if perr == nil {
+				t.Fatalf("expected program_analysis error for %s, got nil", tc.name)
+			}
+			if perr.phase != "program_analysis" {
+				t.Fatalf("phase = %q, want program_analysis (err=%v)", perr.phase, perr)
+			}
+			if !strings.Contains(perr.Error(), tc.wantSub) {
+				t.Fatalf("error = %q, want %q", perr.Error(), tc.wantSub)
+			}
+		})
 	}
 }
 
