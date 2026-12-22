@@ -202,6 +202,11 @@ func prepareProgram(catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym
 			return nil, failPhase("program_analysis", "clause head %s targets read-only facts() predicate", head)
 		}
 	}
+	for _, fact := range info.InitialFacts {
+		if _, isBase := basePredicates[fact.Predicate]; isBase {
+			return nil, failPhase("program_analysis", "fact %s targets read-only base predicate", fact)
+		}
+	}
 	allPairsClosures := analyzeAllPairsClosures(info, strata, predToStratum, reportDecls, expectSyms)
 	return &rulePlan{
 		info: info, strata: strata, predToStratum: predToStratum, ruleFacts: ruleFacts,
