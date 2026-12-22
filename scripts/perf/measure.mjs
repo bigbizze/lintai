@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { generateWorkload, normalizeWorkload, WORKLOADS } from "../../testdata/perf/generate.mjs";
+import { generateWorkload, normalizeWorkload, sameFile, WORKLOADS } from "../../testdata/perf/generate.mjs";
 
 const MIB = 1024 * 1024;
 
@@ -278,8 +278,20 @@ function buildAlternatingSchedule(pairs, warmups = 1) {
 
 function runCapture(cmd, args) {
 	const res = spawnSync(cmd, args, { encoding: "utf8" });
-	if (res.error) throw res.error;
+	if (res.error || res.status !== 0) return null;
 	return (res.stdout ?? "").trim();
+}
+
+function describeBinary(flag, raw) {
+	const abs = path.resolve(raw);
+	if (!statSync(abs, { throwIfNoEntry: false })?.isFile()) {
+		throw new Error(`${flag}: ${abs} is not a file`);
+	}
+	return {
+		path: abs,
+		sha256: createHash("sha256").update(readFileSync(abs)).digest("hex"),
+		build_info: runCapture("go", ["version", "-m", abs]),
+	};
 }
 
 function runCheck(opts, { binary, gogc = null, timings = false, label = "" }) {
@@ -495,6 +507,9 @@ function main() {
 		return;
 	}
 
+	const baseline = describeBinary("--baseline-bin", opts.baselineBin);
+	const candidate = describeBinary("--candidate-bin", opts.candidateBin);
+
 	const resolvedTimeFormat = detectTimeFormat(process.platform);
 	mkdirSync(opts.outDir, { recursive: true });
 
@@ -505,6 +520,8 @@ function main() {
 
 	const runOpts = {
 		...opts,
+		baselineBin: baseline.path,
+		candidateBin: candidate.path,
 		resolvedTimeFormat,
 		workspace: workDir,
 		config: path.join(workDir, "lintai.toml"),
@@ -526,8 +543,10 @@ function main() {
 		workload_name: runOpts.workload,
 		workspace: runOpts.workspace,
 		config: runOpts.config,
-		baseline_bin: path.resolve(runOpts.baselineBin),
-		candidate_bin: path.resolve(runOpts.candidateBin),
+		baseline_bin: baseline.path,
+		candidate_bin: candidate.path,
+		baseline,
+		candidate,
 	};
 
 	const workload = countWorkloadFiles(runOpts.workspace);
@@ -544,7 +563,7 @@ function main() {
 }
 
 const isMain =
-	process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+	Boolean(process.argv[1]) && sameFile(process.argv[1], fileURLToPath(import.meta.url));
 
 if (isMain) {
 	main();

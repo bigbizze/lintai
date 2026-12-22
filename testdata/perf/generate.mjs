@@ -1,7 +1,17 @@
 #!/usr/bin/env node
-import { copyFileSync, cpSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+
+export function sameFile(a, b) {
+	try {
+		const sa = statSync(a, { bigint: true });
+		const sb = statSync(b, { bigint: true });
+		return sa.dev === sb.dev && sa.ino === sb.ino;
+	} catch {
+		return false;
+	}
+}
 
 const templateRoot = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(templateRoot, "../..");
@@ -279,7 +289,7 @@ export interface UnsafeRecord {
 
 function copyLayeredStaticInputs(outRoot) {
 	mkdirSync(outRoot, { recursive: true });
-	if (outRoot === templateRoot) return;
+	if (sameFile(outRoot, templateRoot)) return;
 
 	const outRulesDir = path.join(outRoot, "rules");
 	rmSync(outRulesDir, { recursive: true, force: true });
@@ -437,7 +447,7 @@ const MANY_HELPER_RULES = [
 ];
 
 function generateManySmallCatalogHelperWorkload(outRoot) {
-	if (outRoot === templateRoot) {
+	if (sameFile(outRoot, templateRoot)) {
 		throw new Error(
 			`Refusing to generate "many-small-catalog-helper" workload directly into ${templateRoot} because it would delete tracked rules and overwrite lintai.toml`,
 		);
@@ -636,7 +646,11 @@ function parseCliArgs(argv) {
 	for (let i = 0; i < argv.length; i++) {
 		const arg = argv[i];
 		if (arg === "--workload") {
-			workload = argv[++i];
+			const val = argv[++i];
+			if (val === undefined || val === "" || val.startsWith("-")) {
+				throw new Error("--workload requires a value");
+			}
+			workload = val;
 		} else if (!arg.startsWith("-") && !outArg) {
 			outArg = arg;
 		} else {
@@ -652,7 +666,7 @@ function parseCliArgs(argv) {
 }
 
 const isMain =
-	process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+	Boolean(process.argv[1]) && sameFile(process.argv[1], fileURLToPath(import.meta.url));
 
 if (isMain) {
 	try {

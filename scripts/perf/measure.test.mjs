@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -276,6 +277,13 @@ test("generateWorkload creates small and many-small-catalog-helper workloads and
 
 	const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "lintai-perf-test-"));
 	try {
+		const symlinkedTemplate = path.join(tmpRoot, "perf-link");
+		symlinkSync(templatePerfDir, symlinkedTemplate);
+		assert.throws(
+			() => generateWorkload(symlinkedTemplate, "many-small-catalog-helper"),
+			/Refusing to generate/,
+		);
+
 		const smallDir = path.join(tmpRoot, "small");
 		generateWorkload(smallDir, "small");
 		assert.equal(existsSync(path.join(smallDir, "lintai.toml")), true);
@@ -289,6 +297,32 @@ test("generateWorkload creates small and many-small-catalog-helper workloads and
 		assert.match(toml, /helper-type-casts\.ts/);
 		assert.equal(existsSync(path.join(helpersDir, "src/api/a00.ts")), true);
 		assert.equal(existsSync(path.join(helpersDir, "rules/helper-calls-or-refs.ts")), true);
+	} finally {
+		rmSync(tmpRoot, { recursive: true, force: true });
+	}
+});
+
+test("CLI entrypoints run through symlinks and reject --workload without a value", () => {
+	const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
+	const repoDir = path.resolve(scriptsDir, "../..");
+	const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "lintai-perf-cli-"));
+	try {
+		const repoLink = path.join(tmpRoot, "repo-link");
+		symlinkSync(repoDir, repoLink);
+
+		const helpRes = spawnSync(process.execPath, [path.join(repoLink, "scripts/perf/measure.mjs"), "--help"], {
+			encoding: "utf8",
+		});
+		assert.equal(helpRes.status, 0);
+		assert.match(helpRes.stdout, /--baseline-bin/);
+
+		const missingValRes = spawnSync(
+			process.execPath,
+			[path.join(repoLink, "testdata/perf/generate.mjs"), path.join(tmpRoot, "out"), "--workload"],
+			{ encoding: "utf8" },
+		);
+		assert.notEqual(missingValRes.status, 0);
+		assert.match(missingValRes.stderr, /--workload requires a value/);
 	} finally {
 		rmSync(tmpRoot, { recursive: true, force: true });
 	}
