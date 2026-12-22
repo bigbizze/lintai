@@ -322,7 +322,7 @@ test("kinds must be a non-empty array of names", () => {
 	);
 });
 
-test("typeReaches validates properties and carry options", () => {
+test("typeReaches validates properties, carry, qualified seed, and aliases", () => {
 	for (const properties of ["private", "", null, 42, []]) {
 		assert.throws(
 			() => typeReaches({ ...reachesOptions, properties } as never),
@@ -331,7 +331,20 @@ test("typeReaches validates properties and carry options", () => {
 			`properties accepted ${JSON.stringify(properties)}`,
 		);
 	}
-	for (const carry of ["Reason", null, 42, {}, ["reason"], ["1Bad"], ["Type"], ["A", "A"], ["A", undefined], new Array(1)]) {
+	for (const carry of [
+		"Reason",
+		null,
+		42,
+		{},
+		["reason"],
+		["1Bad"],
+		["Root"],
+		["Node"],
+		["Type"],
+		["A", "A"],
+		["A", undefined],
+		new Array(1),
+	]) {
 		assert.throws(
 			() => typeReaches({ ...reachesOptions, carry } as never),
 			(error: unknown) =>
@@ -339,5 +352,20 @@ test("typeReaches validates properties and carry options", () => {
 			`carry accepted ${JSON.stringify(carry)}`,
 		);
 	}
+	assert.throws(
+		() => typeReaches({ seed: "reaches_any", out: "reaches_any" }),
+		(error: unknown) =>
+			error instanceof TypeError && error.message.startsWith("typeReaches: option out "),
+	);
+	assert.throws(
+		() => typeReaches({ seed: "is_any", out: "ts.reaches_any" }),
+		(error: unknown) =>
+			error instanceof TypeError && error.message.startsWith("typeReaches: option out "),
+	);
+	assert.ok(
+		typeReaches({ seed: "ts.custom_seed", out: "reaches_custom", properties: "all" }).text.includes(
+			"reaches_custom(T) :- ts.custom_seed(T).",
+		),
+	);
 	assert.doesNotThrow(() => typeReaches({ ...reachesOptions, carry: [] }));
 });

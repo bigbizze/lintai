@@ -125,7 +125,7 @@ reaches_forbidden(T, R) :- forbidden_seed(T, R).
 reaches_forbidden(T, R) :- reaches_forbidden(C, R), ts.type_child(T, C).
 ```
 
-For TypeScript type graphs, use `typeReaches` from `@lintai/sdk/ts` instead of writing a closure by hand. By default it skips `/private` and `/protected` class properties (`ts.type_prop_visibility`) and supports extra carried columns such as `["Reason"]`:
+For general graphs, use `reachesTarget` from `@lintai/sdk` (pass `includeSeed: false` for strict 1+ step reachability). For TypeScript type graphs, use `typeReaches` from `@lintai/sdk/ts` instead of writing a closure by hand. By default it skips `/private` and `/protected` class properties (`ts.type_prop_visibility`) and supports extra carried columns such as `["Reason"]`:
 
 ```ts
 import { dl, rule } from "@lintai/sdk";
@@ -154,7 +154,7 @@ root_reaches(R, Next) :- shell_root(R), ts.calls(R, Next).
 root_reaches(R, Next) :- root_reaches(R, Curr), ts.calls(Curr, Next).
 ```
 
-Seeding by `shell_root(R)` limits derived rows to `|roots| * reachable` instead of all pairs across the whole call graph.
+Seeding by `shell_root(R)` limits derived rows to `|roots| * reachable` instead of all pairs across the whole call graph. You can generate either form with `reachesFrom` from `@lintai/sdk` (`keepRoot: true` and `includeRoot: false` by default).
 
 ### When an all-pairs closure is needed
 
@@ -168,7 +168,8 @@ When you write a non-recursive clause, you can rely on these ordering rules:
 
 - lintai reorders the positive atoms of a non-recursive clause. It never changes results.
 - It does not move atoms across an external predicate such as `lintai.glob`, an equality that calls a function, an aggregate or a transform.
-- If the first atom is a relation that the rule derives, the clause starts there. There are two exceptions: an empty sized relation or a 0-arity relation still moves to the front, and when the order from that start joins a sized relation (base, `facts()` or shared prelude) and later a sized relation with at most one tenth of its estimated cost (row count, divided by 10 per constant argument), the clause starts from the smaller one.
-- If the first atom is a base relation, a `facts()` relation or a shared prelude closure, the clause starts from the smallest such relation in the clause.
-- After the start, lintai follows shared variables and evaluates an atom whose arguments are all bound before one that binds new variables.
-- To choose the start yourself, write a derived relation first. When a base relation with a constant argument is the selective one, write it first, for example `ts.type_kind(Inner, /any), contains(T, Inner)`.
+- Base relations, `facts()` relations, and every demanded eligible producer prelude relation (such as `ts.calls_reach`, `ts.imports_reach`, `ts.site_in_fn`, `ts.module_imports`, and `ts.type_contains`) are materialized before consumer rules plan their private clauses, so all of them are sized relations. Only rule-local derived relations (and ineligible prelude relations) are unsized.
+- If the first atom is an unsized rule-local derived relation, the clause starts there. There are two exceptions: an empty sized relation or a 0-arity relation still moves to the front, and when the order from that start joins a sized relation and later a sized relation with at most one tenth of its estimated cost (row count, divided by 10 per constant argument), the clause starts from the smaller one.
+- If the first atom is a sized relation (a base relation, a `facts()` relation, or an eligible prelude relation), the clause starts from the smallest sized relation in the clause.
+- After the start, lintai follows shared variables and evaluates an atom whose arguments are all bound before one that binds new variables. Among fully bound atoms, lintai prefers the check with more bound arguments even when comparing a sized prelude relation against an unsized rule-local relation.
+- To pin the start yourself, write a rule-local derived relation first. When a base relation with a constant argument is the selective one, write it first, for example `ts.type_kind(Inner, /any), contains(T, Inner)`.

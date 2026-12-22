@@ -205,30 +205,37 @@ func TestSharedPreludeCallAndImportClosuresInWorkerPool(t *testing.T) {
 			if len(res.Diagnostics) == 0 {
 				t.Fatal("expected planted diagnostics")
 			}
-			if sharedCounts["ts.calls_reach/2"] != 1 || sharedCounts["ts.imports_reach/2"] != 1 || len(sharedOrder) != 2 {
-				t.Fatalf("shared execution counts = %+v (order=%v), want 1 each", sharedCounts, sharedOrder)
+			wantUnitIDs := []string{
+				"ts.calls/2",
+				"ts.calls_reach/2",
+				"ts.import_has_symbols/1",
+				"ts.import_runtime/1",
+				"ts.imports_reach/2",
+				"ts.module_imports/2",
 			}
-			if report == nil || !report.Complete || report.DispatchUS == nil {
+			if len(sharedOrder) != len(wantUnitIDs) {
+				t.Fatalf("shared execution counts = %+v (order=%v), want %d units", sharedCounts, sharedOrder, len(wantUnitIDs))
+			}
+			for _, id := range wantUnitIDs {
+				if sharedCounts[id] != 1 {
+					t.Fatalf("shared unit %s ran %d times, want 1 (all=%+v)", id, sharedCounts[id], sharedCounts)
+				}
+			}
+			if report == nil || !report.Complete || report.Version != 2 || report.DispatchUS == nil {
 				t.Fatalf("invalid timing report: %+v", report)
 			}
-			if len(report.Shared) != 2 {
-				t.Fatalf("shared timings len = %d, want 2: %+v", len(report.Shared), report.Shared)
+			if len(report.Shared) != len(wantUnitIDs) {
+				t.Fatalf("shared timings len = %d, want %d: %+v", len(report.Shared), len(wantUnitIDs), report.Shared)
 			}
 
-			callsShared := report.Shared[0]
-			importsShared := report.Shared[1]
-			if callsShared.ID != "ts.calls_reach/2" || importsShared.ID != "ts.imports_reach/2" {
-				t.Fatalf("shared IDs = %q, %q", callsShared.ID, importsShared.ID)
-			}
-			wantCallConsumers := []string{"shared.call-core-infra", "shared.call-domain-sink", "shared.call-pure-shell"}
-			if !reflect.DeepEqual(callsShared.Consumers, wantCallConsumers) {
-				t.Fatalf("call consumers = %v, want %v", callsShared.Consumers, wantCallConsumers)
-			}
-			wantImportConsumers := []string{"shared.import-cycles", "shared.import-domain-infra"}
-			if !reflect.DeepEqual(importsShared.Consumers, wantImportConsumers) {
-				t.Fatalf("import consumers = %v, want %v", importsShared.Consumers, wantImportConsumers)
-			}
-			for _, entry := range report.Shared {
+			sharedByID := make(map[string]SharedTiming, len(report.Shared))
+			for i, entry := range report.Shared {
+				if entry.ID != wantUnitIDs[i] {
+					t.Fatalf("shared[%d].ID = %q, want %q", i, entry.ID, wantUnitIDs[i])
+				}
+				if entry.Status != TimingStatusCompleted {
+					t.Fatalf("shared %s status = %q, want completed", entry.ID, entry.Status)
+				}
 				if entry.ElapsedUS == nil {
 					t.Fatalf("shared entry %s missing elapsed_us", entry.ID)
 				}
@@ -236,8 +243,25 @@ func TestSharedPreludeCallAndImportClosuresInWorkerPool(t *testing.T) {
 				for _, p := range entry.Predicates {
 					sum += p.Rows
 				}
-				if entry.Rows != sum || entry.Rows == 0 {
+				if entry.Rows != sum {
 					t.Fatalf("shared entry %s rows=%d, predicate sum=%d (%+v)", entry.ID, entry.Rows, sum, entry.Predicates)
+				}
+				sharedByID[entry.ID] = entry
+			}
+
+			wantCallConsumers := []string{"shared.call-core-infra", "shared.call-domain-sink", "shared.call-pure-shell"}
+			for _, id := range []string{"ts.calls/2", "ts.calls_reach/2"} {
+				if !reflect.DeepEqual(sharedByID[id].Consumers, wantCallConsumers) {
+					t.Fatalf("%s consumers = %v, want %v", id, sharedByID[id].Consumers, wantCallConsumers)
+				}
+				if sharedByID[id].Rows == 0 {
+					t.Fatalf("%s expected non-zero rows", id)
+				}
+			}
+			wantImportConsumers := []string{"shared.import-cycles", "shared.import-domain-infra"}
+			for _, id := range []string{"ts.import_has_symbols/1", "ts.import_runtime/1", "ts.module_imports/2", "ts.imports_reach/2"} {
+				if !reflect.DeepEqual(sharedByID[id].Consumers, wantImportConsumers) {
+					t.Fatalf("%s consumers = %v, want %v", id, sharedByID[id].Consumers, wantImportConsumers)
 				}
 			}
 
@@ -247,34 +271,42 @@ func TestSharedPreludeCallAndImportClosuresInWorkerPool(t *testing.T) {
 			}
 			for _, id := range wantCallConsumers {
 				rt := byRule[id]
-				var sharedPreds []PredicateTiming
+				gotSharedIDs := map[string]bool{}
 				for _, s := range rt.Strata {
 					if s.Strategy == TimingStrategyShared {
-						if s.SharedID != "ts.calls_reach/2" || s.ElapsedUS != nil {
+						if s.ElapsedUS != nil {
 							t.Fatalf("rule %s bad shared stratum: %+v", id, s)
 						}
-						sharedPreds = append(sharedPreds, s.Predicates...)
+						gotSharedIDs[s.SharedID] = s.Recursive
 					}
 				}
-				sortPredicateTimings(sharedPreds)
-				if !reflect.DeepEqual(sharedPreds, callsShared.Predicates) {
-					t.Fatalf("rule %s shared predicates = %+v, want %+v", id, sharedPreds, callsShared.Predicates)
+				wantSharedRec := map[string]bool{
+					"ts.calls/2":       false,
+					"ts.calls_reach/2": true,
+				}
+				if !reflect.DeepEqual(gotSharedIDs, wantSharedRec) {
+					t.Fatalf("rule %s shared strata = %+v, want %+v", id, gotSharedIDs, wantSharedRec)
 				}
 			}
 			for _, id := range wantImportConsumers {
 				rt := byRule[id]
-				var sharedPreds []PredicateTiming
+				gotSharedIDs := map[string]bool{}
 				for _, s := range rt.Strata {
 					if s.Strategy == TimingStrategyShared {
-						if s.SharedID != "ts.imports_reach/2" || s.ElapsedUS != nil {
+						if s.ElapsedUS != nil {
 							t.Fatalf("rule %s bad shared stratum: %+v", id, s)
 						}
-						sharedPreds = append(sharedPreds, s.Predicates...)
+						gotSharedIDs[s.SharedID] = s.Recursive
 					}
 				}
-				sortPredicateTimings(sharedPreds)
-				if !reflect.DeepEqual(sharedPreds, importsShared.Predicates) {
-					t.Fatalf("rule %s shared predicates = %+v, want %+v", id, sharedPreds, importsShared.Predicates)
+				wantSharedRec := map[string]bool{
+					"ts.import_has_symbols/1": false,
+					"ts.import_runtime/1":     false,
+					"ts.module_imports/2":     false,
+					"ts.imports_reach/2":      true,
+				}
+				if !reflect.DeepEqual(gotSharedIDs, wantSharedRec) {
+					t.Fatalf("rule %s shared strata = %+v, want %+v", id, gotSharedIDs, wantSharedRec)
 				}
 			}
 			ind := byRule["shared.independent-shell-fn"]
@@ -286,7 +318,7 @@ func TestSharedPreludeCallAndImportClosuresInWorkerPool(t *testing.T) {
 		})
 	}
 
-	// Single consumer must NOT trigger sharing.
+	// Single consumer DOES execute demanded eligible catalog SCC units (consumers >= 1).
 	singleWorkspace := t.TempDir()
 	writeSharedTSWorkspace(t, singleWorkspace)
 	writeTestFile(t, singleWorkspace, "lintai-rules/single-call.ts", `import { dl, rule } from "@lintai/sdk";
@@ -307,8 +339,16 @@ export default rule("shared.single-call")
 	})); err != nil {
 		t.Fatal(err)
 	}
-	if singleReport == nil || len(singleReport.Shared) != 0 {
-		t.Fatalf("single consumer should not share: %+v", singleReport)
+	if singleReport == nil || len(singleReport.Shared) != 2 {
+		t.Fatalf("single consumer should execute demanded catalog SCC units (calls, calls_reach): %+v", singleReport)
+	}
+	if singleReport.Shared[0].ID != "ts.calls/2" || singleReport.Shared[1].ID != "ts.calls_reach/2" {
+		t.Fatalf("single consumer shared units = %+v", singleReport.Shared)
+	}
+	for _, entry := range singleReport.Shared {
+		if entry.Status != TimingStatusCompleted || !reflect.DeepEqual(entry.Consumers, []string{"shared.single-call"}) {
+			t.Fatalf("unexpected single consumer shared entry: %+v", entry)
+		}
 	}
 }
 
@@ -378,22 +418,22 @@ export default rule("budget.independent")
 `)
 	root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
 
-	// First confirm the exact shared closure size K = 9.
+	// First confirm the exact catalog SCC sizes: ts.calls/2 = 3, ts.calls_reach/2 = 6 => K = 9.
 	var probe *TimingReport
 	probeSession := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 2}, typescript.New())
 	if _, err := probeSession.Check(WithTimingSink(context.Background(), func(r TimingReport) { probe = &r })); err != nil {
 		t.Fatal(err)
 	}
-	if probe == nil || len(probe.Shared) != 1 || probe.Shared[0].Rows != 9 {
-		t.Fatalf("expected 1 shared job with 9 rows, got %+v", probe)
+	if probe == nil || len(probe.Shared) != 2 || probe.Shared[0].Rows != 3 || probe.Shared[1].Rows != 6 {
+		t.Fatalf("expected 2 catalog SCC units (3 + 6 rows), got %+v", probe)
 	}
 
 	const K = 9
 
-	// Case 1: FactLimit == K (remaining budget == 0 <= 0 -> evaluates privately from outset).
-	// budget.zero-extra derives 9 + 0 = 9 <= 9 => PASSES.
-	// budget.one-extra derives 9 + 1 = 10 > 9 => FAILS privately.
-	// budget.two-extra derives 9 + 2 = 11 > 9 => FAILS privately.
+	// Case 1: FactLimit == K (catalogRows == effectiveLimit).
+	// budget.zero-extra derives 9 + 0 = 9 <= 9 => PASSES via shared catalog stores.
+	// budget.one-extra derives 9 + 1 = 10 > 9 => FAILS cumulative post-check.
+	// budget.two-extra derives 9 + 2 = 11 > 9 => FAILS cumulative post-check.
 	// budget.independent derives 1 <= 9 => PASSES.
 	t.Run("limit_equals_shared_rows", func(t *testing.T) {
 		session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 2, FactLimit: K}, typescript.New())
@@ -404,49 +444,38 @@ export default rule("budget.independent")
 		}
 		byRule := diagnosticsByRule(res.Diagnostics)
 		if len(byRule["budget.zero-extra"]) != 0 {
-			t.Fatalf("zero-extra should pass with 0 findings when shared rows == limit, got %+v", byRule["budget.zero-extra"])
+			t.Fatalf("zero-extra should pass with 0 findings when catalogRows == limit, got %+v", byRule["budget.zero-extra"])
 		}
 		assertFactLimitFailure(t, byRule["budget.one-extra"], "budget.one-extra")
 		assertFactLimitFailure(t, byRule["budget.two-extra"], "budget.two-extra")
 		if len(byRule["budget.independent"]) != 1 || byRule["budget.independent"][0].DiagnosticKind != diagnostics.KindArchitectureViolation {
 			t.Fatalf("independent rule should pass, got %+v", byRule["budget.independent"])
 		}
-		// Consumers with remaining budget <= 0 must evaluate privately from the outset (no shared stratum).
 		for _, rt := range rep.Rules {
 			if rt.ID == "budget.zero-extra" {
 				if rt.Status != TimingStatusCompleted || rt.FallbackUS != nil {
 					t.Fatalf("zero-extra timing = %+v", rt)
 				}
+				foundShared := false
 				for _, s := range rt.Strata {
-					if s.Strategy == TimingStrategyShared {
-						t.Fatalf("zero-extra should have evaluated privately when remaining budget <= 0: %+v", rt)
+					if s.Strategy == TimingStrategyShared && s.SharedID == "ts.calls_reach/2" {
+						foundShared = true
 					}
 				}
+				if !foundShared {
+					t.Fatalf("zero-extra should use shared catalog stores even when catalogRows == limit: %+v", rt)
+				}
 			}
-		}
-
-		// With join reordering disabled, verify failing consumers with remaining budget <= 0
-		// evaluate privately from the outset without any fallback retry.
-		noReorderSession := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 2, FactLimit: K}, typescript.New())
-		noReorderSession.hooks.disableJoinReorder = true
-		var noReorderRep *TimingReport
-		noReorderRes, err := noReorderSession.Check(WithTimingSink(context.Background(), func(r TimingReport) { noReorderRep = &r }))
-		if err != nil {
-			t.Fatal(err)
-		}
-		noReorderByRule := diagnosticsByRule(noReorderRes.Diagnostics)
-		assertFactLimitFailure(t, noReorderByRule["budget.one-extra"], "budget.one-extra")
-		for _, rt := range noReorderRep.Rules {
 			if rt.ID == "budget.one-extra" && rt.FallbackUS != nil {
-				t.Fatalf("one-extra should evaluate privately from outset without fallback retry: %+v", rt)
+				t.Fatalf("one-extra should fail cumulative post-check without private fallback: %+v", rt)
 			}
 		}
 	})
 
-	// Case 2: FactLimit == K + 1 (remaining budget == 1 > 0 -> uses shared store).
-	// budget.zero-extra derives 0 <= 1 => PASSES via shared store.
-	// budget.one-extra derives 1 <= 1 => PASSES via shared store.
-	// budget.two-extra derives 2 > 1 => hits limit, single fallback to private, FAILS.
+	// Case 2: FactLimit == K + 1.
+	// budget.zero-extra derives 9 + 0 <= 10 => PASSES via shared store.
+	// budget.one-extra derives 9 + 1 <= 10 => PASSES via shared store.
+	// budget.two-extra derives 9 + 2 = 11 > 10 => FAILS cumulative post-check.
 	t.Run("limit_allows_one_extra_row", func(t *testing.T) {
 		session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 2, FactLimit: K + 1}, typescript.New())
 		var rep *TimingReport
@@ -475,16 +504,21 @@ export default rule("budget.independent")
 				}
 			}
 			if rt.ID == "budget.two-extra" {
-				if rt.Status != TimingStatusFailed || rt.FallbackUS == nil {
-					t.Fatalf("two-extra should record single bounded fallback on limit error: %+v", rt)
+				if rt.Status != TimingStatusFailed {
+					t.Fatalf("two-extra should fail cumulative post-check: %+v", rt)
 				}
 			}
 		}
 	})
 
-	// Case 3: FactLimit == K - 1 (shared job itself exceeds limit, falls back to private).
-	t.Run("limit_below_shared_rows", func(t *testing.T) {
+	// Case 3: FactLimit == K - 1 (8): each SCC unit passes individually (3 <= 8, 6 <= 8),
+	// and consumers fail immediately in pre-private short-circuit (catalogRows 9 > 8).
+	t.Run("limit_below_cumulative_catalog_rows", func(t *testing.T) {
 		session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 2, FactLimit: K - 1}, typescript.New())
+		var evalRuns atomic.Int64
+		session.hooks.beforeEvaluation = func() {
+			evalRuns.Add(1)
+		}
 		var rep *TimingReport
 		res, err := session.Check(WithTimingSink(context.Background(), func(r TimingReport) { rep = &r }))
 		if err != nil {
@@ -497,8 +531,71 @@ export default rule("budget.independent")
 		if len(byRule["budget.independent"]) != 1 || byRule["budget.independent"][0].DiagnosticKind != diagnostics.KindArchitectureViolation {
 			t.Fatalf("independent rule should still pass: %+v", byRule["budget.independent"])
 		}
-		if rep == nil || len(rep.Shared) != 1 || rep.Shared[0].Rows != 0 {
-			t.Fatalf("failed shared job must discard partial rows: %+v", rep)
+		// Only budget.independent should have entered private Mangle evaluation; all 3 consumers short-circuited.
+		if evalRuns.Load() != 1 {
+			t.Fatalf("expected 1 private evaluation (independent rule only), got %d", evalRuns.Load())
+		}
+		if rep == nil || len(rep.Shared) != 2 || rep.Shared[0].Status != TimingStatusCompleted || rep.Shared[1].Status != TimingStatusCompleted {
+			t.Fatalf("individual SCC units should succeed at limit 8: %+v", rep)
+		}
+	})
+
+	// Case 4: FactLimit == 5 (below ts.calls_reach/2 = 6): ts.calls/2 succeeds, ts.calls_reach/2 fails,
+	// partial store discarded, consumers fail without running private clauses.
+	t.Run("limit_below_single_unit_rows", func(t *testing.T) {
+		session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 2, FactLimit: 5}, typescript.New())
+		var rep *TimingReport
+		res, err := session.Check(WithTimingSink(context.Background(), func(r TimingReport) { rep = &r }))
+		if err != nil {
+			t.Fatal(err)
+		}
+		byRule := diagnosticsByRule(res.Diagnostics)
+		assertFactLimitFailure(t, byRule["budget.zero-extra"], "budget.zero-extra")
+		assertFactLimitFailure(t, byRule["budget.one-extra"], "budget.one-extra")
+		assertFactLimitFailure(t, byRule["budget.two-extra"], "budget.two-extra")
+		if len(byRule["budget.independent"]) != 1 || byRule["budget.independent"][0].DiagnosticKind != diagnostics.KindArchitectureViolation {
+			t.Fatalf("independent rule should still pass: %+v", byRule["budget.independent"])
+		}
+		if rep == nil || len(rep.Shared) != 2 {
+			t.Fatalf("expected 2 shared entries, got %+v", rep)
+		}
+		if rep.Shared[0].ID != "ts.calls/2" || rep.Shared[0].Status != TimingStatusCompleted || rep.Shared[0].Rows != 3 {
+			t.Fatalf("unexpected ts.calls/2 entry: %+v", rep.Shared[0])
+		}
+		if rep.Shared[1].ID != "ts.calls_reach/2" || rep.Shared[1].Status != TimingStatusFailed || rep.Shared[1].Rows != 0 {
+			t.Fatalf("failed ts.calls_reach/2 must discard partial rows: %+v", rep.Shared[1])
+		}
+	})
+
+	// Case 5: Consumer-count invariance across 1 vs 3 consumers sharing ts.calls_reach.
+	// ts.calls = 3, ts.calls_reach = 6, budget.one-extra adds 1 => exact pass threshold is K + 1 (10).
+	t.Run("consumer_count_invariance", func(t *testing.T) {
+		onlyOneConsumer := map[string]RulePolicy{
+			"budget.zero-extra":  {Severity: "off"},
+			"budget.two-extra":   {Severity: "off"},
+			"budget.independent": {Severity: "off"},
+		}
+		for _, limit := range []int{5, 8, 9, 10, 11} {
+			s1 := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: limit, Rule: onlyOneConsumer}, typescript.New())
+			r1, err := s1.Check(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			s3 := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 4, FactLimit: limit}, typescript.New())
+			r3, err := s3.Check(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			d1 := diagnosticsByRule(r1.Diagnostics)["budget.one-extra"]
+			d3 := diagnosticsByRule(r3.Diagnostics)["budget.one-extra"]
+			if !reflect.DeepEqual(d1, d3) {
+				t.Fatalf("limit=%d consumer-count invariance violated:\n1 consumer: %+v\n3 consumers: %+v", limit, d1, d3)
+			}
+			if limit < K+1 {
+				assertFactLimitFailure(t, d1, "budget.one-extra")
+			} else if len(d1) != 1 || d1[0].DiagnosticKind != diagnostics.KindArchitectureViolation {
+				t.Fatalf("limit=%d expected 1 violation, got %+v", limit, d1)
+			}
 		}
 	})
 }
@@ -550,8 +647,8 @@ export default rule("iso.local-b")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rep == nil || len(rep.Shared) != 0 {
-		t.Fatalf("rule-local public_contains must never be shared: %+v", rep)
+	if rep == nil || len(rep.Shared) != 1 || rep.Shared[0].ID != "ts.calls/2" {
+		t.Fatalf("only catalog ts.calls/2 may be shared (rule-local public_contains must never be shared): %+v", rep)
 	}
 	byRule := diagnosticsByRule(res.Diagnostics)
 	for _, d := range byRule["iso.local-a"] {
@@ -591,12 +688,22 @@ export default rule("iso.local-b")
 		makeNSJob("ts-1", "ts"),
 		makeNSJob("alt-1", "alt"),
 		makeNSJob("ts-2", "ts"),
-	}, twoProducers, testHooks{})
-	if len(spNS.jobs) != 1 || spNS.jobs[0].id != "ts.calls_reach/2" || !reflect.DeepEqual(spNS.jobs[0].consumerIDs, []string{"ts-1", "ts-2"}) {
-		t.Fatalf("namespaces must not cross-share: %+v", spNS.jobs)
+	}, twoProducers, false, testHooks{})
+	gotConsumers := make(map[string][]string, len(spNS.units))
+	for _, u := range spNS.units {
+		gotConsumers[u.unit.id] = u.consumerIDs
 	}
-	if !reflect.DeepEqual(spNS.independentRules, []int{1}) {
-		t.Fatalf("alt-1 should be independent: %v", spNS.independentRules)
+	wantConsumers := map[string][]string{
+		"ts.calls/2":        {"ts-1", "ts-2"},
+		"ts.calls_reach/2":  {"ts-1", "ts-2"},
+		"alt.calls/2":       {"alt-1"},
+		"alt.calls_reach/2": {"alt-1"},
+	}
+	if !reflect.DeepEqual(gotConsumers, wantConsumers) {
+		t.Fatalf("namespaces must not cross-share: got=%+v want=%+v", gotConsumers, wantConsumers)
+	}
+	if len(spNS.independentRules) != 0 {
+		t.Fatalf("all 3 rules use catalog predicates, got independent=%v", spNS.independentRules)
 	}
 }
 
@@ -645,87 +752,6 @@ func TestSharedPreludeSourceChangeRefreshMatchesFreshSession(t *testing.T) {
 	}
 }
 
-func TestSharedPreludeFailureFallsBackToPrivateAndIsolatesOtherRules(t *testing.T) {
-	repoRoot, err := filepath.Abs("..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	workspace := t.TempDir()
-	writeSharedTSWorkspace(t, workspace)
-	writeSharedConsumerRulePack(t, workspace)
-	// Add a stateful-message call consumer to prove callbacks are never repeated on shared failure.
-	writeTestFile(t, workspace, "lintai-rules/call-stateful.ts", `import { dl, rule } from "@lintai/sdk";
-let count = 0;
-export default rule("shared.call-stateful")
-	.version(1)
-	.program(dl`+"`"+`
-		Decl violation(Caller, CalleeFile).
-		violation(Caller, CalleeFile) :-
-			ts.fn(Caller, CallerFile, _),
-			lintai.glob(CallerFile, "src/core/**"),
-			ts.calls_reach(Caller, Callee),
-			ts.fn(Callee, CalleeFile, _),
-			lintai.glob(CalleeFile, "src/infra/**").
-	`+"`"+`)
-	.report("violation")
-	.message((row) => { count++; return "n=" + count + ":" + row.CalleeFile; });
-`)
-	root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
-
-	refSession := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, Explain: true}, typescript.New())
-	refSession.hooks.disableSharedPrelude = true
-	refRes, err := refSession.Check(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	failSession := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 4, Explain: true}, typescript.New())
-	failSession.hooks.beforeSharedEvaluation = func(id string) error {
-		if id == "ts.calls_reach/2" {
-			return errors.New("injected shared calls_reach failure")
-		}
-		return nil
-	}
-	var rep *TimingReport
-	failRes, err := failSession.Check(WithTimingSink(context.Background(), func(r TimingReport) { rep = &r }))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if !reflect.DeepEqual(failRes.Diagnostics, refRes.Diagnostics) {
-		t.Fatalf("shared failure fallback diagnostics differ from reference:\ngot:  %+v\nwant: %+v", failRes.Diagnostics, refRes.Diagnostics)
-	}
-	if rep == nil || !rep.Complete || len(rep.Shared) != 2 {
-		t.Fatalf("unexpected timing report: %+v", rep)
-	}
-	if rep.Shared[0].ID != "ts.calls_reach/2" || rep.Shared[0].Rows != 0 || rep.Shared[0].ElapsedUS == nil {
-		t.Fatalf("failed shared job should discard rows and retain elapsed_us: %+v", rep.Shared[0])
-	}
-	if rep.Shared[1].ID != "ts.imports_reach/2" || rep.Shared[1].Rows == 0 || rep.Shared[1].ElapsedUS == nil {
-		t.Fatalf("unrelated shared job should succeed: %+v", rep.Shared[1])
-	}
-	for _, rt := range rep.Rules {
-		if strings.HasPrefix(rt.ID, "shared.call-") {
-			for _, s := range rt.Strata {
-				if s.Strategy == TimingStrategyShared {
-					t.Fatalf("affected consumer %s should have run privately: %+v", rt.ID, rt)
-				}
-			}
-		}
-		if strings.HasPrefix(rt.ID, "shared.import-") {
-			usedShared := false
-			for _, s := range rt.Strata {
-				if s.Strategy == TimingStrategyShared && s.SharedID == "ts.imports_reach/2" {
-					usedShared = true
-				}
-			}
-			if !usedShared {
-				t.Fatalf("unaffected import consumer %s should still use shared store: %+v", rt.ID, rt)
-			}
-		}
-	}
-}
-
 func TestSharedPreludeCancellationLeavesNoPartialStore(t *testing.T) {
 	repoRoot, err := filepath.Abs("..")
 	if err != nil {
@@ -736,35 +762,7 @@ func TestSharedPreludeCancellationLeavesNoPartialStore(t *testing.T) {
 	writeSharedConsumerRulePack(t, workspace)
 	root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
 
-	// Phase A: Cancel during the first shared job -> no consumer private fallback, incomplete report, no retained state.
-	t.Run("cancel_during_shared_job", func(t *testing.T) {
-		session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 2}, typescript.New())
-		ctx, cancel := context.WithCancel(context.Background())
-		var ruleEvals atomic.Int64
-		session.hooks.beforeSharedEvaluation = func(id string) error {
-			cancel()
-			return nil
-		}
-		session.hooks.beforeEvaluation = func() {
-			ruleEvals.Add(1)
-		}
-		var rep *TimingReport
-		_, err := session.Check(WithTimingSink(ctx, func(r TimingReport) { rep = &r }))
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("expected context.Canceled, got %v", err)
-		}
-		if ruleEvals.Load() != 0 {
-			t.Fatalf("cancelled run should not start consumer fallback evaluations, got %d", ruleEvals.Load())
-		}
-		if rep == nil || rep.Complete {
-			t.Fatalf("cancelled timing report must have complete=false: %+v", rep)
-		}
-		if session.currentFacts != nil || session.currentResult != nil {
-			t.Fatal("cancelled check must not retain session facts or results")
-		}
-	})
-
-	// Phase B: Shared jobs publish, then cancel during first rule evaluation -> no retained session state.
+	// Shared jobs publish, then cancel during first rule evaluation -> no retained session state.
 	t.Run("cancel_after_shared_publish", func(t *testing.T) {
 		session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1}, typescript.New())
 		ctx, cancel := context.WithCancel(context.Background())
@@ -1031,7 +1029,7 @@ func TestSharedPreludeJoinOrderUsesSharedCounts(t *testing.T) {
 					predicates: map[ast.PredicateSym]struct{}{reachSym: {}},
 					counts:     tc.inputCounts,
 				}
-				pruned, ok := pruneConsumerPlan(plan, []consumerSharedInput{input}, DefaultFactLimit, false)
+				pruned, ok := pruneConsumerPlan(plan, []consumerSharedInput{input}, false)
 				if !ok {
 					t.Fatal("expected pruneConsumerPlan to succeed")
 				}

@@ -110,7 +110,7 @@ func (e *extractor) recoverRetainedDeclarationMaps() {
 			e.addDeclarationEndpoint(node, node.Symbol(), e.declarations[id].Name)
 			continue
 		}
-		e.operations.extraction.withFile(file.FileName().AsString(), func() {
+		e.shared.withFile(file.FileName().AsString(), func() {
 			e.addDeclarationEndpoint(node, node.Symbol(), e.declarations[id].Name)
 		})
 	}
@@ -212,7 +212,7 @@ func (e *extractor) recoverDeclarationMap(checked *ast.Node, requested bool, pub
 	if checkedFile == nil || !checkedFile.IsDeclarationFile {
 		return
 	}
-	e.operations.extraction.withFile(checkedFile.FileName().AsString(), func() {
+	e.shared.withFile(checkedFile.FileName().AsString(), func() {
 		e.recoverDeclarationMapInFile(checked, checkedFile, requested, publicName)
 	})
 }

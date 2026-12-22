@@ -288,9 +288,59 @@ export default rule("arch.no-writer-write")
 
 The [examples](examples.md#18-forbid-a-declared-capability-member) show the same policy with its expected results. A rule written by hand for the same job can differ from the helpers in two ways. `resolveExportedDecl` checks "missing export" for each entry, while a hand-written rule with one flag for all entries can miss a missing entry when another entry resolves. The last two reasons of `resolveExportedDecl` say "declaration" where a hand-written rule for owners may say "owner".
 
+### Reachability helpers
+
+`@lintai/sdk` exports `reachesFrom(options)` and `reachesTarget(options)` so rules can write root-seeded or target-propagated reachability over any binary edge predicate without building an all-pairs closure. Both helpers take one options object and return a frozen `Fragment`. Output predicate names (`out`) must match `^[a-z][a-z0-9_]*$` without `__`. Input predicate names (`root`, `seed`, `edge`) may be qualified (`^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)?$`) without `__`. `out` must not match an input predicate name. Any invalid option throws a `TypeError` naming the option.
+
+#### `reachesFrom(options)`
+
+Generates root-seeded forward reachability over `edge(From, To)`.
+
+| Option | Required | Value |
+|---|---|---|
+| `root` | yes | Predicate whose first argument is a root node, followed by any columns named in `carry`. |
+| `edge` | yes | Binary edge predicate `edge(From, To)`, for example `"ts.calls"`. |
+| `out` | yes | Name of the predicate to define: `<out>(Root, Node, ...carry)` when `keepRoot` is `true`, or `<out>(Node, ...carry)` when `keepRoot` is `false`. |
+| `includeRoot` | no | Boolean, `false` by default. When `false`, seeds via a first edge so strict 1+ step reachability still reaches a root on a nonempty cycle; when `true`, includes 0-step root rows. |
+| `keepRoot` | no | Boolean, `true` by default. Keeps the `Root` column in `<out>` when `true`, or projects to reachable nodes when `false`. |
+| `carry` | no | Array of extra column names carried from `root` to `out`. Defaults to `[]`. Each name must match `^[A-Z][A-Za-z0-9_]*$`, must not repeat, and must not be `"Root"`, `"Node"`, or `"Type"`. |
+
+```ts
+import { dl, reachesFrom, rule } from "@lintai/sdk";
+
+const fromEntry = reachesFrom({
+	root: "entry",
+	edge: "ts.calls",
+	out: "from_entry",
+});
+```
+
+#### `reachesTarget(options)`
+
+Generates target-propagated backward reachability over `edge(Parent, Child)`.
+
+| Option | Required | Value |
+|---|---|---|
+| `seed` | yes | Predicate whose first argument is a target node, followed by any columns named in `carry`. |
+| `edge` | yes | Binary edge predicate `edge(Parent, Child)`, for example `"ts.type_child"` or `"ts.calls"`. |
+| `out` | yes | Name of the predicate to define: `<out>(Node, ...carry)`. |
+| `includeSeed` | no | Boolean, `true` by default. When `true`, includes 0-step seed rows; when `false`, seeds via a first incoming edge so strict 1+ step reachability still reaches a seed on a nonempty cycle. |
+| `carry` | no | Array of extra column names carried from `seed` to `out`. Defaults to `[]`. Each name must match `^[A-Z][A-Za-z0-9_]*$`, must not repeat, and must not be `"Root"`, `"Node"`, or `"Type"`. |
+
+```ts
+import { reachesTarget } from "@lintai/sdk";
+
+const callsBad = reachesTarget({
+	seed: "bad_fn",
+	edge: "ts.calls",
+	out: "calls_bad",
+	includeSeed: false,
+});
+```
+
 ### Type propagation helper
 
-`@lintai/sdk/ts` also exports `typeReaches(options)` so rules can check whether a TypeScript type reaches a target type without building an all-pairs `ts.type_contains` closure. It follows the same naming and validation rules as the fail-closed helpers: pass one options object, use lowercase predicate names without `__`, declare the input `seed` predicate yourself, and expect a `TypeError` naming the option when any value is invalid.
+`@lintai/sdk/ts` also exports `typeReaches(options)` as a thin TypeScript-specific wrapper over `reachesTarget` so rules can check whether a TypeScript type reaches a target type without building an all-pairs `ts.type_contains` closure. It uses the same validation rules as `reachesTarget`: `out` must match `^[a-z][a-z0-9_]*$` without `__`, `seed` may be qualified without `__`, `out` must not match `seed`, and invalid options throw a `TypeError` naming the option.
 
 #### `typeReaches(options)`
 
@@ -301,7 +351,7 @@ Propagates a target `seed` predicate backward through the TypeScript type graph 
 | `seed` | yes | Your predicate whose first argument is a type, followed by any columns named in `carry`. |
 | `out` | yes | Name of the predicate to define: `<out>(Type, ...carry)`. |
 | `properties` | no | `"public"` (default) or `"all"`. `"public"` traverses type arguments, union/intersection members, function-type parameters and returns, and properties without `ts.type_prop_visibility` (skipping `/private` and `/protected` class properties). `"all"` traverses `ts.type_child`, including non-public class properties. |
-| `carry` | no | Array of extra column names carried from `seed` to `out`, for example `["Reason"]` or `["Capability", "App"]`. Defaults to `[]` for unary `<out>(Type)`. Each name must match `^[A-Z][A-Za-z0-9_]*$`, must not be `"Type"`, and must not repeat. |
+| `carry` | no | Array of extra column names carried from `seed` to `out`, for example `["Reason"]` or `["Capability", "App"]`. Defaults to `[]` for unary `<out>(Type)`. Each name must match `^[A-Z][A-Za-z0-9_]*$`, must not be `"Root"`, `"Node"`, or `"Type"`, and must not repeat. |
 
 The helper defines `<out>(Type, ...carry)`. When `properties` is `"public"`, it also defines `<out>__hidden_prop(Type, Name)` and `<out>__child(Type, Child)` for its own use. Cyclic types terminate at the Datalog fixpoint, and multiple seed rows on the same or different descendant types propagate all matching carried values to enclosing types.
 
@@ -340,7 +390,7 @@ export default rule("arch.no-forbidden-contract-types")
 1. In locked mode, the engine verifies the published pack, ABI, effective policy and suppression allowances before initializing any entry. Each entry initializes in its own runtime. The engine checks IDs and metadata, then parses the options of each enabled rule.
 2. `facts()` and `program()` run in Goja. Errors use phase `program`.
 3. Go parses the prelude and the program. Parse errors use phase `program_parse`.
-4. Go analyzes and stratifies the program, with the base relations and the `facts()` relations as extensional predicates. Errors use phase `program_analysis`. This includes: a redefined base or prelude predicate, a `.report()` or `.expectNonEmpty()` name that does not exist, a reported predicate without `Decl`, a `facts()` relation without an `extensional()` declaration, a wrong tuple arity, and unsafe negation. Once per compiled rule program, analysis also checks for unrestricted binary transitive closures whose external uses all filter only one side or project out an unrestricted side; any match is added to `engine.Result.Warnings` (never a diagnostic and never an exit-code change; printed to stderr by `lintai check`, logged by `lintai serve`, and reported separately by `lintai test-rules`). See [Performance: avoid all-pairs closures](rule-design.md#performance-avoid-all-pairs-closures).
+4. Go analyzes and stratifies the program, with the base relations and the `facts()` relations as extensional predicates. Errors use phase `program_analysis`. This includes: a redefined base or prelude predicate, a `.report()` or `.expectNonEmpty()` name that does not exist, a reported predicate without `Decl`, a `facts()` relation without an `extensional()` declaration, a wrong tuple arity, unsafe negation, a producer prelude clause or fact whose head is a base relation (deliberate behavior change: base relations are read-only during evaluation), and `Decl` descriptors that declare functional dependencies (`fundep`) or merge predicates (`merge`) (deliberate behavior change: LintAI rejects `fundep`/`merge` declarations at `program_analysis` instead of supporting in-place fact removal during evaluation). Once per compiled rule program, analysis also checks for unrestricted binary transitive closures whose external uses all filter only one side or project out an unrestricted side; any match is added to `engine.Result.Warnings` (never a diagnostic and never an exit-code change; printed to stderr by `lintai check`, logged by `lintai serve`, and reported separately by `lintai test-rules`). See [Performance: avoid all-pairs closures](rule-design.md#performance-avoid-all-pairs-closures).
 5. mangle-go evaluates the program with semi-naive bottom-up evaluation in deterministic order. Each rule reads the shared base facts and its own `facts()` tuples, and writes derived facts to its own store, so derived facts never leak between rules. Errors use phase `evaluation`. This includes reaching the fact limit.
 6. `expectNonEmpty` predicates are checked. Errors use phase `premise`.
 7. Each row of each reported predicate becomes a diagnostic. Anchor errors use phase `report`.
@@ -348,9 +398,9 @@ export default rule("arch.no-forbidden-contract-types")
 
 A failing rule contributes only its error diagnostic. Other rules still run. Diagnostics are sorted by file, start line, start column, rule id, assertion id and anchor, so the output is identical across runs.
 
-When at least two planned rules in one analysis require the identical complete producer-defined computation of `ts.calls_reach` or `ts.imports_reach` (including their required lower strata, such as the stratified import filters), the engine evaluates that computation once inside the worker pool and exposes only the predicates each consumer needs through an immutable read-only store. Eligibility requires validated producer ownership, identical definitions and transitive dependencies, namespace, predicate arity, evaluator settings and the current snapshot. Rule-local definitions, `facts()`, private initial facts, external callbacks and any rule-specific inputs are excluded. Each rule keeps its own writable store and original coverage, and all shared stores are released when the analysis finishes, including on errors or cancellation; nothing is cached across refreshes. On a shared computation failure, the incomplete result is discarded and affected consumers run their original private plans unless cancelled.
+The engine analyzes and stratifies the producer catalog once per catalog identity and schedules one shared catalog unit per demanded eligible strongly connected component (SCC) used by one or more planned rules, including transitive positive and negative dependencies and indivisible multi-predicate SCCs. Eligibility requires validated producer ownership and pure relational clauses with no transforms, external side effects, `fundep`/`merge` declarations, deferred/temporal/moded predicates, or rule-local `facts()`/initial facts. Each unit evaluates only its own SCC clauses over routed base relations and completed upstream catalog units via `RoutedFactStore`, and publishes an immutable read-only store on complete success. Store lifetimes are reference-counted: each unit's store is released as soon as all direct dependent catalog units and consumer rules finish (retaining transitive dependencies through explanation when `--explain` is enabled), including on failure or cancellation; nothing is cached across refreshes. On a catalog unit failure (fact-limit error, unexpected error, or panic), its partial store is discarded, downstream units are skipped, and affected consumer rules fail cleanly in phase `evaluation` with the deterministic root-cause error (first failed dependency by unit ID) without substituting an empty relation or falling back to private evaluation; unrelated rules still complete.
 
-`--fact-limit` remains a per-rule resource bound (default 5,000,000). Reordering safe joins from current base counts can reduce intermediate work, so a rule whose previous join order exceeded an intermediate limit may complete under the selected plan. Shared prelude rows do not grant extra budget: each consumer's distinct shared rows are subtracted from its remaining fact limit before evaluating its remaining strata. If that remaining budget is zero or less, the consumer evaluates its private plan from the outset so the exact strict-greater limit check is preserved. If an optimized evaluation (join-reordered or shared) hits a fact limit, the engine discards the attempt and runs the rule's original private plan once before reporting, without repeating JavaScript callbacks or suppression writes.
+`--fact-limit` is a per-rule resource guard (default 5,000,000, preserving `"lintai-policy-v1"` lock compatibility) that bounds per-premise intermediate solutions and delta stores during evaluation; it is not a strict peak-memory ceiling. Every catalog SCC unit and every rule's private clauses run Mangle with the full effective limit. For catalog consumers, if the sum of live rows across distinct transitive catalog SCC dependencies (`catalogRows`) is strictly greater than the limit (`catalogRows > effectiveLimit`), the rule fails immediately in phase `evaluation` without running private clauses (`catalogRows == effectiveLimit` still runs and passes if private clauses add 0 rows). After evaluation of every rule (both catalog consumers and private-only rules), the engine checks `catalogRows + privateDerivedRows <= effectiveLimit`, where `privateDerivedRows` counts all live newly derived rows in the rule's writable store (excluding preloaded initial facts, and including `do`-transform aggregate outputs and internal `__tmp` rows); if exceeded, the attempt is discarded and the rule fails in phase `evaluation`. Explicit behavior change: closing Mangle's `do`-aggregate limit bypass means rules using `do` transforms whose derived output exceeds `--fact-limit` now fail cleanly in phase `evaluation` rather than passing. Changing the number of rules sharing an eligible catalog unit never changes any rule's limit outcome (consumer-count invariance). Reordering safe joins from current base and catalog-unit counts can reduce intermediate work; if a join-reordered catalog unit hits `--fact-limit`, that unit retries its own original clause order once on the same routed inputs, and if a rule's join-reordered private clauses hit `--fact-limit`, only those pruned private clauses retry once in written order on the same routed catalog inputs without repeating JavaScript callbacks or suppression writes.
 
 Initialization, parsing and callbacks for a rule share state during its execution. The next actual analysis starts with fresh module state. Metadata listing drops each runtime after reading its declarations. When the producer catalog, generated program, typed facts and relevant declarations match, the engine can reuse the compiled Datalog plan.
 
@@ -828,7 +878,7 @@ An entry that fails to initialize, has an invalid shape, or shares an ID with an
 - `--timings`: emit one `lintai: timings <json>` timing report line on stderr after the engine operation returns. See [Timing report](#timing-report).
 - `--fact-limit`: the maximum number of facts that one rule may derive (default 5,000,000)
 
-  The engine may reorder joins in nonrecursive clauses using current base relation counts and variable connectivity. See [How lintai orders joins](rule-design.md#how-lintai-orders-joins). A clause can get a different join order when its closure is shared than when the rule evaluates it privately; the diagnostics are the same in both cases, and the choice depends on the set of planned rules and the facts, not on the worker count. A cheaper plan can now complete within `--fact-limit` where the written order exceeded it on intermediate candidates. If a reordered plan hits the limit, the engine discards that attempt, reruns the written order once in a fresh private store, and uses that result or its error.
+  The engine may reorder joins in nonrecursive clauses using current base, `.facts()`, and materialized eligible catalog-unit counts together with variable connectivity. See [How lintai orders joins](rule-design.md#how-lintai-orders-joins). Because every demanded eligible catalog SCC unit is evaluated once regardless of how many rules use it, join planning depends only on the rule and the facts, not on other planned rules or the worker count. A cheaper plan can complete within `--fact-limit` where the written order exceeded it on intermediate candidates. If a reordered catalog unit hits `--fact-limit`, that unit discards the attempt and retries only its own clauses once in written order on the same routed inputs; if a rule's reordered private clauses hit `--fact-limit`, the engine discards that attempt, reruns only those pruned private clauses once in written order on the same routed inputs, and uses that result or its error.
 - `--rule-workers N`: maximum concurrent rule jobs; `0` (the default) uses `GOMAXPROCS`, and `1` runs jobs sequentially
 - `--rules-lock <path>`: a rules lock file, relative to the workspace root, that `lintai lock` wrote. See "Rules lock".
 - `--suppress-all`, `--suppress-rule <id>`: record all or selected rules' current error findings. Repeat `--suppress-rule` for more rules.
@@ -979,20 +1029,20 @@ lintai check --rules-lock lintai-rules.lock.json --json --timings >diagnostics.j
 
 The line starts with `lintai: timings ` followed by a compact JSON object. Warnings, suppression write notices, exit summaries, and the `LINTAI_EXTRACT_TIMING=1` line stay separate on stderr, so parsers can match the `lintai: timings ` prefix directly. The line is still emitted when a rule fails. If execution stops before the engine operation starts (for example on invalid flags, a broken `lintai.toml`, or a failed pack rebuild), lintai prints only the existing error. Enabling `--timings` does not change stdout, diagnostics, exit status, lock checks, or suppression writes.
 
-Report version 1 uses monotonic elapsed time in integer microseconds. Empty collections are JSON arrays (`[]`). Unavailable measurements are `null`, while completed measurements below timer resolution are `0`.
+Report version 2 uses monotonic elapsed time in integer microseconds. Empty collections are JSON arrays (`[]`). Unavailable measurements are `null`, while completed measurements below timer resolution are `0`.
 
 | Field | Meaning |
 |---|---|
-| `version` | Report schema version (`1`). |
+| `version` | Report schema version (`2`). |
 | `complete` | `true` when the engine operation finished all scheduled work (including runs with violations or rule errors); `false` on cancellation or an engine-level error. |
 | `total_us` | Monotonic elapsed microseconds around the engine operation, excluding CLI setup and output formatting. |
 | `prepare_us` | Rule preparation through relation demand calculation, or `null` if preparation did not run. |
 | `collect_us` | Producer fact collection through base store indexing, or `null` if collection did not run. |
-| `dispatch_us` | Dispatch through worker completion (including shared prelude jobs), or `null` if dispatch did not run. |
+| `dispatch_us` | Dispatch through worker completion (including catalog SCC units), or `null` if dispatch did not run. |
 | `base` | Requested base predicates sorted by `name` then `arity`, each with `name`, `arity`, and stored `rows` (including zero). |
-| `rules` | Planned rule jobs sorted by `id` then `path`. Each entry has `id`, `path`, `status` (`completed`, `failed`, or `cancelled`), `elapsed_us` (worker pickup through reporting and messages), `evaluation_us` (around evaluation, including both attempts if a fallback runs), optional `fallback_us` (omitted normally; set to the elapsed microseconds of the retry attempt when a reordered or shared attempt hits `--fact-limit` and the rule is evaluated again privately in the written order), and `strata`. Pre-dispatch failures remain in diagnostics and are not listed here. |
-| `rules[].strata` | Evaluated strata from the final attempt in execution order, or `[]` when evaluation failed or the job was cancelled. Each entry has `predicates` (sorted by `name` then `arity`, each with `name`, `arity`, and exact derived `rows`, excluding Mangle's internal `__tmp` predicates), `elapsed_us` (`null` when `strategy` is `shared`), `strategy` (`"reordered"` when the join planner changed at least one clause in the stratum, `"original"` otherwise, or `"shared"`), and optional `shared_id` (present when `strategy` is `"shared"`, matching an entry in `shared[].id`). On a fallback retry, `strata` reports the final written-order attempt with `strategy` set to `"original"`. |
-| `shared` | Shared producer-prelude computations sorted by `id`, or `[]` when none were scheduled. Each entry has `id`, `predicates` (sorted by `name` then `arity`, each with `name`, `arity`, and derived `rows`), `consumers` (sorted consumer rule IDs), `rows` (total distinct derived rows across `predicates`), and `elapsed_us` (counted once for the shared job, or `null` if it did not run). |
+| `rules` | Planned rule jobs sorted by `id` then `path`. Each entry has `id`, `path`, `status` (`completed`, `failed`, or `cancelled`), `elapsed_us` (monotonic elapsed microseconds from after catalog-unit dependencies become ready through evaluation, reporting, explanation, and message formatting, excluding worker-queue and dependency-wait time; `null` if cancelled before starting), `evaluation_us` (around rule evaluation, including pre-private limit short-circuit and any join-order retry; `null` if cancelled or failed before evaluation such as on a failed catalog dependency), optional `fallback_us` (omitted normally; set to the elapsed microseconds of the retry attempt when join-reordered private clauses hit `--fact-limit` and retry in written order on the same routed inputs), and `strata`. Pre-dispatch failures remain in diagnostics and are not listed here. |
+| `rules[].strata` | Evaluated strata from the final attempt in execution order, or `[]` when evaluation failed or the job was cancelled. Each entry has `predicates` (sorted by `name` then `arity`, each with `name`, `arity`, and exact derived `rows`, excluding Mangle's internal `__tmp` predicates), `elapsed_us` (`null` when `strategy` is `shared`), `strategy` (`"reordered"` when the join planner changed at least one clause in the stratum, `"original"` otherwise, or `"shared"`), optional `shared_id` (present when `strategy` is `"shared"`, matching an entry in `shared[].id`), and `recursive` (`true` when the stratum is self-recursive or mutually recursive, `false` otherwise). On a private retry, shared catalog strata keep `strategy: "shared"` and `shared_id`, while retried private strata report `strategy: "original"`. |
+| `shared` | Scheduled catalog SCC units (each demanded by one or more planned rules) sorted by `id`, or `[]` when none were scheduled. Each entry has `id` (sorted comma-joined qualified `name/arity` list), `status` (`completed`, `failed`, `skipped`, or `cancelled`), `predicates` (sorted by `name` then `arity`, each with `name`, `arity`, and derived `rows`, zero when not completed), `consumers` (sorted rule IDs demanding the unit directly or transitively), `rows` (total distinct derived rows across `predicates`, zero when not completed), and `elapsed_us` (monotonic elapsed microseconds of the unit's own evaluation after its upstream catalog dependencies become ready, excluding wait time, or `null` when `skipped` or `cancelled`). |
 
 Every duration in the report is monotonic elapsed wall time, not a CPU sample. With `--rule-workers` greater than 1 (or the default `0`, which uses `GOMAXPROCS`), parallel rule jobs overlap in wall time, so the sum of `rules[].elapsed_us` can exceed `dispatch_us` and `total_us`, and contention or garbage collection can lengthen a job's elapsed duration without increasing its own CPU work. A multi-predicate stratum (such as mutually recursive predicates) reports one combined `elapsed_us` for the whole stratum rather than splitting time across predicates.
 

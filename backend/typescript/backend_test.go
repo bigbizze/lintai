@@ -41,7 +41,7 @@ func hasCompilerInput(snapshot *lintaiapi.Snapshot, path string) bool {
 		suffix = append(suffix, filepath.Base(prefix))
 		prefix = parent
 	}
-	return slices.ContainsFunc(snapshot.CompilerInputs, func(input lintaiapi.CompilerObservation) bool { return input.Path == path })
+	return slices.ContainsFunc(snapshot.CompilerInputs, func(input observe.Record) bool { return input.Path == path })
 }
 
 func hasGenerationObservation(generation *producerGeneration, path string) bool {

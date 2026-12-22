@@ -44,7 +44,7 @@ Generic rules need the same facts:
 * `internal/tsgo/internal/checker/checker.go`: `errorType` and `unresolvedType` (lines 1015-1016), `checkNonNullAssertion` (line 10867), `checkSatisfiesExpression` (line 10989), `checkAssertion` (line 12540), `isErrorType` (line 27260).
 * `internal/tsgo/internal/parser/reparser.go`: JSDoc cast reparsing (lines 384-393, 402-458, `makeNewCast` at 682); `parser/jsdoc.go` line 100 (reparse runs only in JavaScript files).
 * `specs/lintai-refactor-implementation-r6.md` sections 7.2 (site population), 7.4 (type roots) and 7.7 (demand).
-* `specs/lintai-0.11.2-implementation.md` sections 3 and 4 (demand oracle and gating table).
+* `specs/archive/lintai-0.11.2-implementation.md` sections 3 and 4 (demand oracle and gating table).
 
 ## 3. Current behaviour that the design depends on
 
