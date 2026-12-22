@@ -57,7 +57,7 @@ A third gap is in declaration facts. The `semantic-values` rule `semantic.writes
 * `internal/tsgo/internal/ast/utilities.go`: `IsAssignmentTarget` and `GetAssignmentTarget` (lines 229-275), `OEKSatisfies` (line 831), `OEKAll` (line 836), `SkipOuterExpressions` (line 868), `GetRootDeclaration` (line 1224), `IsVarConstLike` (line 1317), `IsThisParameter` (line 1422).
 * `internal/tsgo/internal/checker/checker.go`: `GetNonNullableType` (line 19116), `GetSymbolAtLocation` (line 32249). `checker/exports.go`: `GetSignaturesOfType` (line 189), `GetTypeOfSymbol` (line 197). `checker/services.go`: `GetShorthandAssignmentValueSymbol` (line 502). `checker/flow.go`: `isSymbolAssigned` (line 2663), which is not exported.
 * `specs/lintai-refactor-implementation-r6.md` sections 3.4 (identity), 3.5 (one lexical-owner relation), 7.2 (site population), 7.7 (demand) and 9 (invocations and callbacks).
-* `specs/lintai-0.11.2-implementation.md` sections 3 and 4 (demand oracle and gating table).
+* `specs/archive/lintai-0.11.2-implementation.md` sections 3 and 4 (demand oracle and gating table).
 * `specs/type-assertion-facts.md`: a proposal in the same series. Section 14 of this document covers the overlap.
 
 ## 3. Current behaviour that the design depends on

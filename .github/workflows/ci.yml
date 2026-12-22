@@ -99,6 +99,14 @@ jobs:
       - name: Build
         run: pnpm build
 
+      - name: Perf harness tests and live smoke
+        if: ${{ !matrix.node }}
+        run: |
+          test -x /usr/bin/time || (sudo apt-get update && sudo apt-get install -y time)
+          node --test scripts/perf/measure.test.mjs
+          node scripts/perf/measure.mjs --baseline-bin ./lintai --candidate-bin ./lintai \
+            --out-dir "$RUNNER_TEMP/perf-smoke" --workload small --pairs 1 --warmups 0
+
       - name: Go vet
         if: ${{ !matrix.node }}
         run: go vet $(go list ./... | grep -v /internal/tsgo/internal/)
