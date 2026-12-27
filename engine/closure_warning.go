@@ -368,10 +368,10 @@ func hasOnlyOneSidedExternalUses(
 		var class0, class1 map[ast.Variable]bool
 		var hasConst0, hasConst1 bool
 		if named0 {
-			class0, hasConst0 = eqClass(var0, clause.Premises, use.index)
+			class0, _, hasConst0 = eqClass(var0, clause.Premises, use.index)
 		}
 		if named1 {
-			class1, hasConst1 = eqClass(var1, clause.Premises, use.index)
+			class1, _, hasConst1 = eqClass(var1, clause.Premises, use.index)
 		}
 
 		if use.neg {
@@ -414,11 +414,12 @@ func hasOnlyOneSidedExternalUses(
 	return externalUses > 0
 }
 
-func eqClass(start ast.Variable, premises []ast.Term, skipIdx int) (map[ast.Variable]bool, bool) {
+func eqClass(start ast.Variable, premises []ast.Term, skipIdx int) (map[ast.Variable]bool, ast.Constant, bool) {
 	if isWildcard(start) {
-		return nil, false
+		return nil, ast.Constant{}, false
 	}
 	class := map[ast.Variable]bool{start: true}
+	var constVal ast.Constant
 	hasConst := false
 	for changed := true; changed; {
 		changed = false
@@ -442,17 +443,19 @@ func eqClass(start ast.Variable, premises []ast.Term, skipIdx int) (map[ast.Vari
 					changed = true
 				}
 			case okL && class[left]:
-				if _, isConst := eq.Right.(ast.Constant); isConst {
+				if c, isConst := eq.Right.(ast.Constant); isConst && !hasConst {
+					constVal = c
 					hasConst = true
 				}
 			case okR && class[right]:
-				if _, isConst := eq.Left.(ast.Constant); isConst {
+				if c, isConst := eq.Left.(ast.Constant); isConst && !hasConst {
+					constVal = c
 					hasConst = true
 				}
 			}
 		}
 	}
-	return class, hasConst
+	return class, constVal, hasConst
 }
 
 func expandConnectedVars(premises []ast.Term, skipIdx int, seen map[ast.Variable]bool, exclude ...ast.Variable) {
