@@ -1,10 +1,9 @@
 import { type Fragment, type Name, dl } from "./index.js";
 import {
-	buildReachesTarget,
+	buildPropagation,
 	carryColumns,
 	fragment,
-	inputPredicateName,
-	outputPredicateName,
+	predicateName,
 	readOptions,
 	rejectOutputAlias,
 	show,
@@ -63,8 +62,8 @@ export type TypeReachesOptions = {
 	/** The helper defines `out(Type, ...carry)`. */
 	readonly out: string;
 	/**
-	 * Which class properties to traverse: `"public"` (default) excludes properties with
-	 * `ts.type_prop_visibility`; `"all"` follows `ts.type_child`.
+	 * Which class properties to traverse: `"public"` (default) follows `ts.type_child_public`
+	 * (excluding properties with `ts.type_prop_visibility`); `"all"` follows `ts.type_child`.
 	 */
 	readonly properties?: "public" | "all";
 	/**
@@ -132,12 +131,12 @@ function typePropertiesMode(helper: string, value: unknown): "public" | "all" {
 export function resolveExportedDecl(options: ResolveExportedDeclOptions): Fragment {
 	const helper = "resolveExportedDecl";
 	const given = readOptions(helper, options);
-	const entries = outputPredicateName(helper, "entries", given.entries);
+	const entries = predicateName(helper, "entries", given.entries);
 	const space = exportSpace(helper, given.space);
 	const kinds = declarationKinds(helper, given.kinds);
-	const target = outputPredicateName(helper, "target", given.target);
-	const issue = outputPredicateName(helper, "issue", given.issue);
-	const uncertain = outputPredicateName(helper, "uncertain", given.uncertain);
+	const target = predicateName(helper, "target", given.target);
+	const issue = predicateName(helper, "issue", given.issue);
+	const uncertain = predicateName(helper, "uncertain", given.uncertain);
 	return fragment([
 		`Decl ${target}__binding(Entry, Export).`,
 		`${target}__binding(E, X) :- ${entries}(E, F, N), ts.module_path(M, F), ts.module_export(X, M, N, /${space}).`,
@@ -169,8 +168,8 @@ export function resolveExportedDecl(options: ResolveExportedDeclOptions): Fragme
 export function scopedCallSites(options: ScopedCallSitesOptions): Fragment {
 	const helper = "scopedCallSites";
 	const given = readOptions(helper, options);
-	const scope = outputPredicateName(helper, "scope", given.scope);
-	const out = outputPredicateName(helper, "out", given.out);
+	const scope = predicateName(helper, "scope", given.scope);
+	const out = predicateName(helper, "out", given.out);
 	return fragment([
 		`Decl ${out}(Site, File).`,
 		`${out}(S, F) :- ${scope}(F), ts.site(S, F), ts.call_site(S).`,
@@ -186,8 +185,8 @@ export function scopedCallSites(options: ScopedCallSitesOptions): Fragment {
 export function callDeclarationIssues(options: CallDeclarationIssuesOptions): Fragment {
 	const helper = "callDeclarationIssues";
 	const given = readOptions(helper, options);
-	const sites = outputPredicateName(helper, "sites", given.sites);
-	const issue = outputPredicateName(helper, "issue", given.issue);
+	const sites = predicateName(helper, "sites", given.sites);
+	const issue = predicateName(helper, "issue", given.issue);
 	return fragment([
 		`Decl ${issue}__declared(Site).`,
 		`${issue}__declared(S) :- ${sites}(S, _), ts.call_declaration(S, _).`,
@@ -202,32 +201,24 @@ export function callDeclarationIssues(options: CallDeclarationIssuesOptions): Fr
 /**
  * Propagates a target predicate backward through the TypeScript type graph without building an
  * all-pairs closure. Defines `out(Type, ...carry)`. When `properties` is `"public"` (the default),
- * also defines internal predicates `out__hidden_prop` and `out__child` that exclude non-public
- * (`/private` and `/protected`) class properties; when `properties` is `"all"`, traverses
- * `ts.type_child` directly.
+ * traverses `ts.type_child_public`, skipping non-public (`/private` and `/protected`) class
+ * properties; when `properties` is `"all"`, traverses `ts.type_child`.
  */
 export function typeReaches(options: TypeReachesOptions): Fragment {
 	const helper = "typeReaches";
 	const given = readOptions(helper, options);
-	const seed = inputPredicateName(helper, "seed", given.seed);
-	const out = outputPredicateName(helper, "out", given.out);
+	const seed = predicateName(helper, "seed", given.seed, "qualified");
+	const out = predicateName(helper, "out", given.out);
 	const properties = typePropertiesMode(helper, given.properties);
 	rejectOutputAlias(helper, out, "seed", seed);
 	const carry = carryColumns(helper, given.carry);
-	const edge = properties === "all" ? "ts.type_child" : `${out}__child`;
-	const target = buildReachesTarget(seed, edge, out, true, carry, "Type", "T");
-	if (properties === "all") {
-		return target;
-	}
-	return fragment([
-		`Decl ${out}__hidden_prop(Type, Name).`,
-		`${out}__hidden_prop(T, N) :- ts.type_prop_visibility(T, N, _).`,
-		`Decl ${out}__child(Type, Child).`,
-		`${out}__child(T, C) :- ts.type_arg(T, _, C).`,
-		`${out}__child(T, C) :- ts.type_member(T, C).`,
-		`${out}__child(T, C) :- ts.type_prop(T, N, C), !${out}__hidden_prop(T, N).`,
-		`${out}__child(T, C) :- ts.type_sig_param(T, _, C).`,
-		`${out}__child(T, C) :- ts.type_sig_returns(T, C).`,
-		target.text.trimEnd(),
-	]);
+	return buildPropagation({
+		seed,
+		edge: properties === "all" ? "ts.type_child" : "ts.type_child_public",
+		out,
+		direction: "backward",
+		includeSeed: true,
+		carry,
+		nodeColumn: "Type",
+	});
 }

@@ -1,7 +1,7 @@
 import type { Fragment } from "./index.js";
 
-const outputPredicatePattern = /^[a-z][a-z0-9_]*$/;
-const inputPredicatePattern = /^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)?$/;
+const unqualifiedPredicatePattern = /^[a-z][a-z0-9_]*$/;
+const qualifiedPredicatePattern = /^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)?$/;
 const columnNamePattern = /^[A-Z][A-Za-z0-9_]*$/;
 const reservedColumnNames = new Set(["Root", "Node", "Type"]);
 
@@ -72,19 +72,16 @@ export function readOptions(helper: string, value: unknown): Record<string, unkn
 	return value as Record<string, unknown>;
 }
 
-export function outputPredicateName(helper: string, option: string, value: unknown): string {
-	if (typeof value !== "string" || !outputPredicatePattern.test(value) || value.includes("__")) {
+export function predicateName(
+	helper: string,
+	option: string,
+	value: unknown,
+	kind: "unqualified" | "qualified" = "unqualified",
+): string {
+	const pattern = kind === "qualified" ? qualifiedPredicatePattern : unqualifiedPredicatePattern;
+	if (typeof value !== "string" || !pattern.test(value) || value.includes("__")) {
 		throw new TypeError(
-			`${helper}: option ${option} must be a predicate name that matches ${outputPredicatePattern} and has no "__", got ${show(value)}`,
-		);
-	}
-	return value;
-}
-
-export function inputPredicateName(helper: string, option: string, value: unknown): string {
-	if (typeof value !== "string" || !inputPredicatePattern.test(value) || value.includes("__")) {
-		throw new TypeError(
-			`${helper}: option ${option} must be a predicate name that matches ${inputPredicatePattern} and has no "__", got ${show(value)}`,
+			`${helper}: option ${option} must be a predicate name that matches ${pattern} and has no "__", got ${show(value)}`,
 		);
 	}
 	return value;
@@ -143,6 +140,42 @@ export function fragment(lines: readonly string[]): Fragment {
 	return Object.freeze({ __lintaiKind: "fragment", text: `${lines.join("\n")}\n` });
 }
 
+export type PropagationSpec = {
+	readonly seed: string;
+	readonly edge: string;
+	readonly out: string;
+	readonly direction: "forward" | "backward";
+	readonly includeSeed: boolean;
+	readonly keepSeed?: boolean;
+	readonly carry: readonly string[];
+	readonly nodeColumn?: string;
+};
+
+export function buildPropagation(spec: PropagationSpec): Fragment {
+	const {
+		seed,
+		edge,
+		out,
+		direction,
+		includeSeed,
+		keepSeed = false,
+		carry,
+		nodeColumn = "Node",
+	} = spec;
+	const clauseVars = carry.map((_, index) => `V${index + 1}`);
+	const declArgs = keepSeed ? ["Root", nodeColumn, ...carry] : [nodeColumn, ...carry];
+	const outArgs = (node: string) =>
+		(keepSeed ? ["R", node, ...clauseVars] : [node, ...clauseVars]).join(", ");
+	const seedArgs = ["R", ...clauseVars].join(", ");
+	const edgeAtom = (from: string, to: string) =>
+		direction === "forward" ? `${edge}(${from}, ${to})` : `${edge}(${to}, ${from})`;
+	const baseClause = includeSeed
+		? `${out}(${outArgs("R")}) :- ${seed}(${seedArgs}).`
+		: `${out}(${outArgs("Next")}) :- ${seed}(${seedArgs}), ${edgeAtom("R", "Next")}.`;
+	const recClause = `${out}(${outArgs("Next")}) :- ${out}(${outArgs("Curr")}), ${edgeAtom("Curr", "Next")}.`;
+	return fragment([`Decl ${out}(${declArgs.join(", ")}).`, baseClause, recClause]);
+}
+
 /**
  * Generates root-seeded forward reachability over `edge(From, To)` without building an all-pairs
  * closure. Defines `out(Root, Node, ...carry)` when `keepRoot` is `true` (default), or
@@ -151,49 +184,23 @@ export function fragment(lines: readonly string[]): Fragment {
 export function reachesFrom(options: ReachesFromOptions): Fragment {
 	const helper = "reachesFrom";
 	const given = readOptions(helper, options);
-	const root = inputPredicateName(helper, "root", given.root);
-	const edge = inputPredicateName(helper, "edge", given.edge);
-	const out = outputPredicateName(helper, "out", given.out);
+	const root = predicateName(helper, "root", given.root, "qualified");
+	const edge = predicateName(helper, "edge", given.edge, "qualified");
+	const out = predicateName(helper, "out", given.out);
 	rejectOutputAlias(helper, out, "root", root);
 	rejectOutputAlias(helper, out, "edge", edge);
 	const includeRoot = booleanOption(helper, "includeRoot", given.includeRoot, false);
 	const keepRoot = booleanOption(helper, "keepRoot", given.keepRoot, true);
 	const carry = carryColumns(helper, given.carry);
-	const clauseVars = carry.map((_, index) => `V${index + 1}`);
-	const declArgs = keepRoot ? ["Root", "Node", ...carry] : ["Node", ...carry];
-	const rootArgs = ["R", ...clauseVars].join(", ");
-	if (keepRoot) {
-		const baseClause = includeRoot
-			? `${out}(${["R", "R", ...clauseVars].join(", ")}) :- ${root}(${rootArgs}).`
-			: `${out}(${["R", "Next", ...clauseVars].join(", ")}) :- ${root}(${rootArgs}), ${edge}(R, Next).`;
-		const recClause = `${out}(${["R", "Next", ...clauseVars].join(", ")}) :- ${out}(${["R", "Curr", ...clauseVars].join(", ")}), ${edge}(Curr, Next).`;
-		return fragment([`Decl ${out}(${declArgs.join(", ")}).`, baseClause, recClause]);
-	}
-	const baseClause = includeRoot
-		? `${out}(${rootArgs}) :- ${root}(${rootArgs}).`
-		: `${out}(${["Next", ...clauseVars].join(", ")}) :- ${root}(${rootArgs}), ${edge}(R, Next).`;
-	const recClause = `${out}(${["Next", ...clauseVars].join(", ")}) :- ${out}(${["Curr", ...clauseVars].join(", ")}), ${edge}(Curr, Next).`;
-	return fragment([`Decl ${out}(${declArgs.join(", ")}).`, baseClause, recClause]);
-}
-
-export function buildReachesTarget(
-	seed: string,
-	edge: string,
-	out: string,
-	includeSeed: boolean,
-	carry: readonly string[],
-	nodeColumn = "Node",
-	parentVar = "P",
-): Fragment {
-	const clauseVars = carry.map((_, index) => `V${index + 1}`);
-	const declArgs = [nodeColumn, ...carry].join(", ");
-	const parentArgs = [parentVar, ...clauseVars].join(", ");
-	const childArgs = ["C", ...clauseVars].join(", ");
-	const baseClause = includeSeed
-		? `${out}(${parentArgs}) :- ${seed}(${parentArgs}).`
-		: `${out}(${parentArgs}) :- ${seed}(${childArgs}), ${edge}(${parentVar}, C).`;
-	const recClause = `${out}(${parentArgs}) :- ${out}(${childArgs}), ${edge}(${parentVar}, C).`;
-	return fragment([`Decl ${out}(${declArgs}).`, baseClause, recClause]);
+	return buildPropagation({
+		seed: root,
+		edge,
+		out,
+		direction: "forward",
+		includeSeed: includeRoot,
+		keepSeed: keepRoot,
+		carry,
+	});
 }
 
 /**
@@ -203,12 +210,19 @@ export function buildReachesTarget(
 export function reachesTarget(options: ReachesTargetOptions): Fragment {
 	const helper = "reachesTarget";
 	const given = readOptions(helper, options);
-	const seed = inputPredicateName(helper, "seed", given.seed);
-	const edge = inputPredicateName(helper, "edge", given.edge);
-	const out = outputPredicateName(helper, "out", given.out);
+	const seed = predicateName(helper, "seed", given.seed, "qualified");
+	const edge = predicateName(helper, "edge", given.edge, "qualified");
+	const out = predicateName(helper, "out", given.out);
 	rejectOutputAlias(helper, out, "seed", seed);
 	rejectOutputAlias(helper, out, "edge", edge);
 	const includeSeed = booleanOption(helper, "includeSeed", given.includeSeed, true);
 	const carry = carryColumns(helper, given.carry);
-	return buildReachesTarget(seed, edge, out, includeSeed, carry);
+	return buildPropagation({
+		seed,
+		edge,
+		out,
+		direction: "backward",
+		includeSeed,
+		carry,
+	});
 }
