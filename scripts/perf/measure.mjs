@@ -77,7 +77,7 @@ export function parseArgs(argv) {
 			workload: { type: "string", default: DEFAULT_WORKLOAD },
 			gomaxprocs: { type: "string", default: "4" },
 			"rule-workers": { type: "string", default: "4" },
-			"fact-limit": { type: "string", default: "" },
+			"fact-limit": { type: "string" },
 			gogc: { type: "string", default: "default" },
 			pairs: { type: "string", default: "5" },
 			warmups: { type: "string", default: "1" },
@@ -95,7 +95,9 @@ export function parseArgs(argv) {
 		gomaxprocs: parseIntArg("--gomaxprocs", values.gomaxprocs, 1),
 		ruleWorkers: parseIntArg("--rule-workers", values["rule-workers"], 1),
 		factLimit:
-			values["fact-limit"] === "" ? null : parseIntArg("--fact-limit", values["fact-limit"], 1),
+			values["fact-limit"] === undefined
+				? null
+				: parseIntArg("--fact-limit", values["fact-limit"], 1),
 		gogc: parseGogc(values.gogc),
 		pairs: parseIntArg("--pairs", values.pairs, 1),
 		warmups: parseIntArg("--warmups", values.warmups, 0),

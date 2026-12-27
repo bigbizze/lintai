@@ -595,29 +595,7 @@ export interface CleanModel {
 		writeRel(srcDir, `api/a${pad(i)}.ts`, lines.join("\n"));
 	}
 
-	const outRulesDir = path.join(outRoot, "rules");
-	rmSync(outRulesDir, { recursive: true, force: true });
-	mkdirSync(outRulesDir, { recursive: true });
-	for (const r of MANY_HELPER_RULES) {
-		const content = `import { dl, rule } from "@lintai/sdk";
-
-export default rule("perf.${r.name}")
-	.version(1)
-	.program(dl\`${r.program}\`)
-	.report("violation")
-	.message((row) => \`${r.message}\`);
-`;
-		writeRel(outRulesDir, `${r.name}.ts`, content);
-	}
-	copySdk(outRoot);
-
-	const entries = MANY_HELPER_RULES.map((r) => `\t"rules/${r.name}.ts",`).join("\n");
-	writeFileSync(
-		path.join(outRoot, "lintai.toml"),
-		`[rules]\nentries = [\n${entries}\n]\n\n[producers.ts]\nfiles = "tsconfig"\n`,
-		"utf8",
-	);
-	copyFileSync(path.join(templateRoot, "tsconfig.json"), path.join(outRoot, "tsconfig.json"));
+	writeRuleWorkspace(outRoot, MANY_HELPER_RULES);
 }
 
 function generateLayeredWorkload(outRoot, cfg) {
@@ -992,7 +970,7 @@ function generateVrChainMixedSources(srcDir) {
 	writeRel(
 		srcDir,
 		"chain/boot.ts",
-		['import { chain000 } from "./chain_00";', "", "export const bootSeed = chain000(1);", ""].join(
+		['import { chain020 } from "./chain_01";', "", "export const bootSeed = chain020(1);", ""].join(
 			"\n",
 		),
 	);
@@ -1015,42 +993,39 @@ function generateVrChainMixedSources(srcDir) {
 	}
 }
 
-function makeVrBroadRules(count) {
-	const rules = [];
-	for (let i = 1; i <= count; i++) {
-		const part = pad((i - 1) % 4);
-		rules.push({
-			name: `vr-broad-${pad(i)}`,
-			program: `
-		Decl broad_source(A).
-		broad_source(A) :- ts.fn(A, File, _), lintai.glob(File, "src/graph/**").
+function makeVrSelectiveRootRule(name, reversed) {
+	const body = reversed
+		? "ts.calls_reach(A, B),\n\t\t\tentrypoint(A)."
+		: "entrypoint(A),\n\t\t\tts.calls_reach(A, B).";
+	return {
+		name,
+		program: `
+		Decl entrypoint(A).
+		entrypoint(A) :- ts.fn(A, File, _), lintai.glob(File, "src/entry/**").
 
-		Decl reached_from(A).
-		reached_from(A) :-
-			broad_source(A),
-			ts.calls_reach(A, B),
-			B != A.
-
-		Decl violation(A).
-		violation(A) :-
-			reached_from(A),
-			ts.fn(A, "src/graph/g_l00_p${part}.ts", _).
+		Decl violation(A, B).
+		violation(A, B) :-
+			${body}
 	`,
-			message: `Broad consumer ${pad(i)} reached targets from \${row.A}`,
-		});
-	}
-	return rules;
+		message: "Entrypoint ${row.A} reaches ${row.B}",
+	};
 }
 
-function makeVrUnboundRules(count) {
+function makeVrFanoutRules(count, withBinder) {
+	const kind = withBinder ? "broad" : "unbound";
+	const label = withBinder ? "Broad" : "Unbound";
+	const decl = withBinder
+		? `\n\t\tDecl broad_source(A).\n\t\tbroad_source(A) :- ts.fn(A, File, _), lintai.glob(File, "src/graph/**").\n`
+		: "";
+	const binder = withBinder ? "\n\t\t\tbroad_source(A)," : "";
 	const rules = [];
 	for (let i = 1; i <= count; i++) {
 		const part = pad((i - 1) % 4);
 		rules.push({
-			name: `vr-unbound-${pad(i)}`,
-			program: `
+			name: `vr-${kind}-${pad(i)}`,
+			program: `${decl}
 		Decl reached_from(A).
-		reached_from(A) :-
+		reached_from(A) :-${binder}
 			ts.calls_reach(A, B),
 			B != A.
 
@@ -1059,7 +1034,7 @@ function makeVrUnboundRules(count) {
 			reached_from(A),
 			ts.fn(A, "src/graph/g_l00_p${part}.ts", _).
 	`,
-			message: `Unbound consumer ${pad(i)} reached targets from \${row.A}`,
+			message: `${label} consumer ${pad(i)} reached targets from \${row.A}`,
 		});
 	}
 	return rules;
@@ -1074,52 +1049,21 @@ function generateVrWorkload(outRoot, name, generateSources, rules) {
 const VR_WORKLOAD_SPECS = [
 	{
 		name: "vr-selective-root",
-		description: "Isolated selective root query (entrypoint(A), ts.calls_reach(A, B))",
-		generate: (outRoot) =>
-			generateVrWorkload(outRoot, "vr-selective-root", generateVrCallGraphSources, [
-				{
-					name: "vr-selective-root",
-					program: `
-		Decl entrypoint(A).
-		entrypoint(A) :- ts.fn(A, File, _), lintai.glob(File, "src/entry/**").
-
-		Decl violation(A, B).
-		violation(A, B) :-
-			entrypoint(A),
-			ts.calls_reach(A, B).
-	`,
-					message: "Entrypoint ${row.A} reaches ${row.B}",
-				},
-			]),
+		sources: generateVrCallGraphSources,
+		rules: [makeVrSelectiveRootRule("vr-selective-root", false)],
 	},
 	{
 		name: "vr-selective-root-reversed",
-		description: "Selective root query in reversed order (ts.calls_reach(A, B), entrypoint(A))",
-		generate: (outRoot) =>
-			generateVrWorkload(outRoot, "vr-selective-root-reversed", generateVrCallGraphSources, [
-				{
-					name: "vr-selective-root-reversed",
-					program: `
-		Decl entrypoint(A).
-		entrypoint(A) :- ts.fn(A, File, _), lintai.glob(File, "src/entry/**").
-
-		Decl violation(A, B).
-		violation(A, B) :-
-			ts.calls_reach(A, B),
-			entrypoint(A).
-	`,
-					message: "Entrypoint ${row.A} reaches ${row.B}",
-				},
-			]),
+		sources: generateVrCallGraphSources,
+		rules: [makeVrSelectiveRootRule("vr-selective-root-reversed", true)],
 	},
 	{
 		name: "vr-target-query",
-		description: "Selective target query (ts.calls_reach(A, B), sink(B))",
-		generate: (outRoot) =>
-			generateVrWorkload(outRoot, "vr-target-query", generateVrCallGraphSources, [
-				{
-					name: "vr-target-query",
-					program: `
+		sources: generateVrCallGraphSources,
+		rules: [
+			{
+				name: "vr-target-query",
+				program: `
 		Decl sink(B).
 		sink(B) :- ts.fn(B, File, _), lintai.glob(File, "src/sink/**").
 
@@ -1128,18 +1072,17 @@ const VR_WORKLOAD_SPECS = [
 			ts.calls_reach(A, B),
 			sink(B).
 	`,
-					message: "Caller ${row.A} reaches sink ${row.B}",
-				},
-			]),
+				message: "Caller ${row.A} reaches sink ${row.B}",
+			},
+		],
 	},
 	{
 		name: "vr-repeated-misses",
-		description: "Repeated membership and forward misses across disconnected/leaf functions",
-		generate: (outRoot) =>
-			generateVrWorkload(outRoot, "vr-repeated-misses", generateVrRepeatedMissesSources, [
-				{
-					name: "vr-repeated-misses-membership",
-					program: `
+		sources: generateVrRepeatedMissesSources,
+		rules: [
+			{
+				name: "vr-repeated-misses-membership",
+				program: `
 		Decl probe_source(A).
 		probe_source(A) :- ts.fn(A, File, _), lintai.glob(File, "src/comp_a/**").
 
@@ -1155,11 +1098,11 @@ const VR_WORKLOAD_SPECS = [
 			probe_pair(A, B),
 			ts.calls_reach(A, B).
 	`,
-					message: "Probe ${row.A} reaches target ${row.B}",
-				},
-				{
-					name: "vr-repeated-misses-forward",
-					program: `
+				message: "Probe ${row.A} reaches target ${row.B}",
+			},
+			{
+				name: "vr-repeated-misses-forward",
+				program: `
 		Decl dead_root(A).
 		dead_root(A) :- ts.fn(A, File, _), lintai.glob(File, "src/dead/**").
 		dead_root(A) :- ts.fn(A, "src/hit/hit_root.ts", _).
@@ -1169,18 +1112,17 @@ const VR_WORKLOAD_SPECS = [
 			dead_root(A),
 			ts.calls_reach(A, B).
 	`,
-					message: "Root ${row.A} reaches ${row.B}",
-				},
-			]),
+				message: "Root ${row.A} reaches ${row.B}",
+			},
+		],
 	},
 	{
 		name: "vr-overlapping-dense",
-		description: "Overlapping forward searches from multiple roots over dense call SCCs",
-		generate: (outRoot) =>
-			generateVrWorkload(outRoot, "vr-overlapping-dense", generateVrOverlappingDenseSources, [
-				{
-					name: "vr-overlapping-dense",
-					program: `
+		sources: generateVrOverlappingDenseSources,
+		rules: [
+			{
+				name: "vr-overlapping-dense",
+				program: `
 		Decl dense_root(A).
 		dense_root(A) :- ts.fn(A, File, _), lintai.glob(File, "src/entry/**").
 
@@ -1197,18 +1139,17 @@ const VR_WORKLOAD_SPECS = [
 			reached_from(A, B),
 			dense_target(B).
 	`,
-					message: "Dense root ${row.A} reaches ${row.B}",
-				},
-			]),
+				message: "Dense root ${row.A} reaches ${row.B}",
+			},
+		],
 	},
 	{
 		name: "vr-full-enum",
-		description: "Full enumeration control over ts.calls_reach without an endpoint binder",
-		generate: (outRoot) =>
-			generateVrWorkload(outRoot, "vr-full-enum", generateVrCallGraphSources, [
-				{
-					name: "vr-full-enum",
-					program: `
+		sources: generateVrCallGraphSources,
+		rules: [
+			{
+				name: "vr-full-enum",
+				program: `
 		Decl reach_count(A, N).
 		reach_count(A, N) :-
 			ts.calls_reach(A, _)
@@ -1220,41 +1161,27 @@ const VR_WORKLOAD_SPECS = [
 			ts.fn(A, "src/entry/entry_00.ts", _),
 			N > 0.
 	`,
-					message: "Full enumeration counted ${row.N} reachable callees from ${row.A}",
-				},
-			]),
+				message: "Full enumeration counted ${row.N} reachable callees from ${row.A}",
+			},
+		],
 	},
-	...[1, 4, 16].map((count) => ({
-		name: `vr-broad-${count}`,
-		description: `${count} broad virtual consumer(s) of ts.calls_reach selecting nearly all sources`,
-		generate: (outRoot) =>
-			generateVrWorkload(
-				outRoot,
-				`vr-broad-${count}`,
-				generateVrCallGraphSources,
-				makeVrBroadRules(count),
-			),
-	})),
-	...[1, 4, 16].map((count) => ({
-		name: `vr-unbound-${count}`,
-		description: `${count} unbound consumer(s) of ts.calls_reach sharing one materialized build`,
-		generate: (outRoot) =>
-			generateVrWorkload(
-				outRoot,
-				`vr-unbound-${count}`,
-				generateVrCallGraphSources,
-				makeVrUnboundRules(count),
-			),
-	})),
+	...[
+		["broad", true],
+		["unbound", false],
+	].flatMap(([kind, withBinder]) =>
+		[1, 4, 16].map((count) => ({
+			name: `vr-${kind}-${count}`,
+			sources: generateVrCallGraphSources,
+			rules: makeVrFanoutRules(count, withBinder),
+		})),
+	),
 	{
 		name: "vr-chain-mixed",
-		description:
-			"Chain workload with reverse membership, constant lookups, two graph atoms, and multi-hop binder",
-		generate: (outRoot) =>
-			generateVrWorkload(outRoot, "vr-chain-mixed", generateVrChainMixedSources, [
-				{
-					name: "vr-chain-reverse-membership",
-					program: `
+		sources: generateVrChainMixedSources,
+		rules: [
+			{
+				name: "vr-chain-reverse-membership",
+				program: `
 		Decl chain_entry(A).
 		chain_entry(A) :- ts.fn(A, "src/chain/chain_00.ts", "chain000").
 
@@ -1264,11 +1191,11 @@ const VR_WORKLOAD_SPECS = [
 			ts.calls_reach(A, B),
 			ts.calls_reach(B, A).
 	`,
-					message: "Chain entry ${row.A} shares a cycle with ${row.B}",
-				},
-				{
-					name: "vr-chain-constant",
-					program: `
+				message: "Chain entry ${row.A} shares a cycle with ${row.B}",
+			},
+			{
+				name: "vr-chain-constant",
+				program: `
 		Decl from_boot(B).
 		from_boot(B) :- ts.calls_reach("ts:module:src/chain/boot.ts", B).
 
@@ -1279,11 +1206,11 @@ const VR_WORKLOAD_SPECS = [
 		violation(B) :- from_boot(B), ts.fn(B, "src/chain/chain_11.ts", _).
 		violation(B) :- from_missing(B).
 	`,
-					message: "Boot module reaches chain tail ${row.B}",
-				},
-				{
-					name: "vr-chain-two-atoms",
-					program: `
+				message: "Boot module reaches chain tail ${row.B}",
+			},
+			{
+				name: "vr-chain-two-atoms",
+				program: `
 		Decl chain_entry(A).
 		chain_entry(A) :- ts.fn(A, "src/chain/chain_00.ts", "chain000").
 
@@ -1298,57 +1225,35 @@ const VR_WORKLOAD_SPECS = [
 			two_hop(A, B),
 			ts.fn(B, "src/chain/chain_11.ts", _).
 	`,
-					message: "Two-hop chain reach from ${row.A} to ${row.B}",
-				},
-				{
-					name: "vr-chain-multihop-binder",
-					program: `
+				message: "Two-hop chain reach from ${row.A} to ${row.B}",
+			},
+			{
+				name: "vr-chain-multihop-binder",
+				program: `
 		Decl violation(A, B, S).
 		violation(A, B, S) :-
 			ts.calls_reach(A, B),
 			ts.site_owner(S, B),
 			ts.ambient_key(S, _).
 	`,
-					message: "Caller ${row.A} reaches ambient site ${row.S} in ${row.B}",
-				},
-			]),
+				message: "Caller ${row.A} reaches ambient site ${row.S} in ${row.B}",
+			},
+		],
 	},
 ];
-
-const WORKLOAD_DESCRIPTIONS = new Map([
-	["default", "Full layered architecture benchmark suite (control)"],
-	["small", "Small layered architecture benchmark suite for quick checks"],
-	["many-small-catalog-helper", "12-rule catalog helper benchmark suite"],
-	...VR_WORKLOAD_SPECS.map((spec) => [spec.name, spec.description]),
-]);
 
 const WORKLOAD_GENERATORS = new Map([
 	["default", (outRoot) => generateLayeredWorkload(outRoot, LAYERED_CONFIGS.default)],
 	["small", (outRoot) => generateLayeredWorkload(outRoot, LAYERED_CONFIGS.small)],
 	["many-small-catalog-helper", generateManySmallCatalogHelperWorkload],
-	...VR_WORKLOAD_SPECS.map((spec) => [spec.name, spec.generate]),
+	...VR_WORKLOAD_SPECS.map((spec) => [
+		spec.name,
+		(outRoot) => generateVrWorkload(outRoot, spec.name, spec.sources, spec.rules),
+	]),
 ]);
 
 export const WORKLOADS = Object.freeze([...WORKLOAD_GENERATORS.keys()]);
 export const DEFAULT_WORKLOAD = WORKLOADS[0];
-
-function formatUsage() {
-	const lines = [
-		"Usage:",
-		"  node testdata/perf/generate.mjs <output-dir> [--workload <name>]",
-		"",
-		"Options:",
-		`  --workload <name>   Workload to generate (default: ${DEFAULT_WORKLOAD})`,
-		"  -h, --help          Show this help message",
-		"",
-		"Workloads:",
-	];
-	for (const name of WORKLOADS) {
-		const desc = WORKLOAD_DESCRIPTIONS.get(name) ?? "";
-		lines.push(`  ${name.padEnd(28)}${desc}`);
-	}
-	return lines.join("\n");
-}
 
 export function normalizeWorkload(name = DEFAULT_WORKLOAD) {
 	const canonical = String(name);
@@ -1374,20 +1279,15 @@ function parseCliArgs(argv) {
 		strict: true,
 		allowPositionals: true,
 		options: {
-			help: { type: "boolean", short: "h", default: false },
 			workload: { type: "string", default: DEFAULT_WORKLOAD },
 		},
 	});
-	if (values.help) {
-		return { help: true, outArg: "", workload: DEFAULT_WORKLOAD };
-	}
 	if (positionals.length !== 1) {
 		throw new Error(
 			`Usage: node testdata/perf/generate.mjs <output-dir> [--workload ${WORKLOADS.join("|")}]`,
 		);
 	}
 	return {
-		help: false,
 		outArg: positionals[0],
 		workload: values.workload,
 	};
@@ -1398,11 +1298,7 @@ const isMain =
 
 if (isMain) {
 	try {
-		const { help, outArg, workload } = parseCliArgs(process.argv.slice(2));
-		if (help) {
-			console.log(formatUsage());
-			process.exit(0);
-		}
+		const { outArg, workload } = parseCliArgs(process.argv.slice(2));
 		const result = generateWorkload(outArg, workload);
 		console.log(`Generated ${result.workload} perf workload in`, result.outRoot);
 	} catch (err) {

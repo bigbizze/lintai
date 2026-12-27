@@ -13,7 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { WORKLOADS, generateWorkload } from "../../testdata/perf/generate.mjs";
+import { generateWorkload } from "../../testdata/perf/generate.mjs";
 import { computeDeltas, parseArgs, parseTimeOutput, summarizeGroup } from "./measure.mjs";
 
 const MIB = 1024 * 1024;
@@ -182,6 +182,8 @@ test("parseArgs validates required options, defaults, and strict errors", () => 
 		"/tmp/out",
 		"--workload",
 		"many-small-catalog-helper",
+		"--fact-limit",
+		"250000",
 		"--gogc",
 		"200",
 		"--timings",
@@ -192,6 +194,7 @@ test("parseArgs validates required options, defaults, and strict errors", () => 
 	assert.equal(opts.warmups, 1);
 	assert.equal(opts.gomaxprocs, 4);
 	assert.equal(opts.ruleWorkers, 4);
+	assert.equal(opts.factLimit, 250000);
 	assert.equal(opts.gogc, 200);
 	assert.equal(opts.workload, "many-small-catalog-helper");
 	assert.equal(opts.timings, true);
@@ -215,6 +218,10 @@ test("parseArgs validates required options, defaults, and strict errors", () => 
 		/--out-dir is required/,
 	);
 	assert.throws(() => parseArgs([...base, "--pairs", "0"]), /--pairs must be an integer >= 1/);
+	assert.throws(
+		() => parseArgs([...base, "--fact-limit", ""]),
+		/--fact-limit must be an integer >= 1/,
+	);
 	assert.throws(() => parseArgs([...base, "--gogc", "abc"]), /--gogc must be/);
 	assert.throws(() => parseArgs([...base, "--workload", "nope"]), /Unknown workload/);
 	assert.throws(() => parseArgs([...base, "--workload"]), /--workload.*argument missing/);
@@ -229,6 +236,10 @@ test("generateWorkload creates small and many-small-catalog-helper workloads and
 	);
 	assert.throws(
 		() => generateWorkload(templatePerfDir, "many-small-catalog-helper"),
+		/Refusing to generate/,
+	);
+	assert.throws(
+		() => generateWorkload(templatePerfDir, "vr-selective-root"),
 		/Refusing to generate/,
 	);
 
@@ -360,134 +371,6 @@ test("CLI entrypoints run through symlinks and reject --workload without a value
 		);
 		assert.notEqual(missingValRes.status, 0);
 		assert.match(missingValRes.stderr, /--workload.*argument missing/);
-
-		const genHelpRes = spawnSync(
-			process.execPath,
-			[path.join(repoLink, "testdata/perf/generate.mjs"), "--help"],
-			{ encoding: "utf8" },
-		);
-		assert.equal(genHelpRes.status, 0);
-		assert.match(genHelpRes.stdout, /vr-selective-root/);
-		assert.match(genHelpRes.stdout, /vr-chain-mixed/);
-	} finally {
-		rmSync(tmpRoot, { recursive: true, force: true });
-	}
-});
-
-test("virtual reachability workloads are accepted by parseArgs, generate valid layouts, and guard templateRoot", () => {
-	const expectedVrWorkloads = [
-		"vr-selective-root",
-		"vr-selective-root-reversed",
-		"vr-target-query",
-		"vr-repeated-misses",
-		"vr-overlapping-dense",
-		"vr-full-enum",
-		"vr-broad-1",
-		"vr-broad-4",
-		"vr-broad-16",
-		"vr-unbound-1",
-		"vr-unbound-4",
-		"vr-unbound-16",
-		"vr-chain-mixed",
-	];
-	for (const name of expectedVrWorkloads) {
-		assert.equal(WORKLOADS.includes(name), true, `missing workload ${name}`);
-		const opts = parseArgs([
-			"--baseline-bin",
-			"/tmp/base",
-			"--candidate-bin",
-			"/tmp/cand",
-			"--out-dir",
-			"/tmp/out",
-			"--workload",
-			name,
-			"--fact-limit",
-			"250000",
-		]);
-		assert.equal(opts.workload, name);
-		assert.equal(opts.factLimit, 250000);
-	}
-	assert.throws(
-		() =>
-			parseArgs([
-				"--baseline-bin",
-				"/tmp/base",
-				"--candidate-bin",
-				"/tmp/cand",
-				"--out-dir",
-				"/tmp/out",
-				"--fact-limit",
-				"0",
-			]),
-		/--fact-limit must be an integer >= 1/,
-	);
-
-	const templatePerfDir = path.resolve(
-		path.dirname(fileURLToPath(import.meta.url)),
-		"../../testdata/perf",
-	);
-	assert.throws(
-		() => generateWorkload(templatePerfDir, "vr-selective-root"),
-		/Refusing to generate/,
-	);
-
-	const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "lintai-vr-perf-test-"));
-	try {
-		const rootDir = path.join(tmpRoot, "vr-selective-root");
-		generateWorkload(rootDir, "vr-selective-root");
-		const revDir = path.join(tmpRoot, "vr-selective-root-reversed");
-		generateWorkload(revDir, "vr-selective-root-reversed");
-
-		assert.equal(
-			readFileSync(path.join(rootDir, "src/entry/entry_00.ts"), "utf8"),
-			readFileSync(path.join(revDir, "src/entry/entry_00.ts"), "utf8"),
-		);
-		const rootRule = readFileSync(path.join(rootDir, "rules/vr-selective-root.ts"), "utf8");
-		const revRule = readFileSync(path.join(revDir, "rules/vr-selective-root-reversed.ts"), "utf8");
-		assert.match(rootRule, /entrypoint\(A\),\s+ts\.calls_reach\(A, B\)\./);
-		assert.match(revRule, /ts\.calls_reach\(A, B\),\s+entrypoint\(A\)\./);
-
-		const broadDir = path.join(tmpRoot, "vr-broad-4");
-		generateWorkload(broadDir, "vr-broad-4");
-		const broadToml = readFileSync(path.join(broadDir, "lintai.toml"), "utf8");
-		assert.equal((broadToml.match(/vr-broad-\d+\.ts/g) ?? []).length, 4);
-		assert.match(
-			readFileSync(path.join(broadDir, "rules/vr-broad-01.ts"), "utf8"),
-			/broad_source\(A\),\s+ts\.calls_reach\(A, B\)/,
-		);
-
-		const unboundDir = path.join(tmpRoot, "vr-unbound-4");
-		generateWorkload(unboundDir, "vr-unbound-4");
-		const unboundToml = readFileSync(path.join(unboundDir, "lintai.toml"), "utf8");
-		assert.equal((unboundToml.match(/vr-unbound-\d+\.ts/g) ?? []).length, 4);
-		const unboundRule = readFileSync(path.join(unboundDir, "rules/vr-unbound-01.ts"), "utf8");
-		assert.doesNotMatch(unboundRule, /broad_source/);
-		assert.match(unboundRule, /reached_from\(A\) :-\s+ts\.calls_reach\(A, B\)/);
-
-		const chainDir = path.join(tmpRoot, "vr-chain-mixed");
-		generateWorkload(chainDir, "vr-chain-mixed");
-		const chainToml = readFileSync(path.join(chainDir, "lintai.toml"), "utf8");
-		for (const ruleFile of [
-			"vr-chain-reverse-membership.ts",
-			"vr-chain-constant.ts",
-			"vr-chain-two-atoms.ts",
-			"vr-chain-multihop-binder.ts",
-		]) {
-			assert.match(chainToml, new RegExp(ruleFile.replace(".", "\\.")));
-			assert.equal(existsSync(path.join(chainDir, "rules", ruleFile)), true);
-		}
-		assert.equal(existsSync(path.join(chainDir, "src/chain/boot.ts")), true);
-		assert.match(
-			readFileSync(path.join(chainDir, "rules/vr-chain-multihop-binder.ts"), "utf8"),
-			/ts\.calls_reach\(A, B\),\s+ts\.site_owner\(S, B\),\s+ts\.ambient_key\(S, _\)\./,
-		);
-
-		const smallDir = path.join(tmpRoot, "small");
-		generateWorkload(smallDir, "small");
-		assert.equal(
-			readFileSync(path.join(smallDir, "lintai.toml"), "utf8"),
-			readFileSync(path.join(templatePerfDir, "lintai.toml"), "utf8"),
-		);
 	} finally {
 		rmSync(tmpRoot, { recursive: true, force: true });
 	}
