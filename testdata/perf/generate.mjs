@@ -65,6 +65,18 @@ function pad(n) {
 	return String(n).padStart(2, "0");
 }
 
+function pad3(n) {
+	return String(n).padStart(3, "0");
+}
+
+function guardNotTemplateRoot(outRoot, workloadName) {
+	if (sameFile(outRoot, templateRoot)) {
+		throw new Error(
+			`Refusing to generate "${workloadName}" workload directly into ${templateRoot} because it would delete tracked rules and overwrite lintai.toml`,
+		);
+	}
+}
+
 function importSpecifier(fromRel, toRel) {
 	const rel = path.posix.relative(path.posix.dirname(fromRel), toRel).replace(/\.ts$/, "");
 	return rel.startsWith(".") ? rel : `./${rel}`;
@@ -431,11 +443,7 @@ const MANY_HELPER_RULES = [
 ];
 
 function generateManySmallCatalogHelperWorkload(outRoot) {
-	if (sameFile(outRoot, templateRoot)) {
-		throw new Error(
-			`Refusing to generate "many-small-catalog-helper" workload directly into ${templateRoot} because it would delete tracked rules and overwrite lintai.toml`,
-		);
-	}
+	guardNotTemplateRoot(outRoot, "many-small-catalog-helper");
 	const srcDir = path.join(outRoot, "src");
 	rmSync(srcDir, { recursive: true, force: true });
 	mkdirSync(srcDir, { recursive: true });
@@ -617,14 +625,730 @@ function generateLayeredWorkload(outRoot, cfg) {
 	copyLayeredStaticInputs(outRoot);
 }
 
+function writeRuleWorkspace(outRoot, rules) {
+	const outRulesDir = path.join(outRoot, "rules");
+	rmSync(outRulesDir, { recursive: true, force: true });
+	mkdirSync(outRulesDir, { recursive: true });
+	for (const r of rules) {
+		const content = `import { dl, rule } from "@lintai/sdk";
+
+export default rule("perf.${r.name}")
+	.version(1)
+	.program(dl\`${r.program}\`)
+	.report("violation")
+	.message((row) => \`${r.message}\`);
+`;
+		writeRel(outRulesDir, `${r.name}.ts`, content);
+	}
+	copySdk(outRoot);
+
+	const entries = rules.map((r) => `\t"rules/${r.name}.ts",`).join("\n");
+	writeFileSync(
+		path.join(outRoot, "lintai.toml"),
+		`[rules]\nentries = [\n${entries}\n]\n\n[producers.ts]\nfiles = "tsconfig"\n`,
+		"utf8",
+	);
+	copyFileSync(path.join(templateRoot, "tsconfig.json"), path.join(outRoot, "tsconfig.json"));
+}
+
+function writeLayeredCallComponent(
+	srcDir,
+	{ dir, prefix, layers, filesPerLayer, fnsPerFile, fanoutOffsets, extraImports, extraCalls },
+) {
+	const width = filesPerLayer * fnsPerFile;
+	const fnName = (l, idx) => `${prefix}_l${pad(l)}_f${pad(idx)}`;
+	const fileRel = (l, fileIdx) => `${dir}/${prefix}_l${pad(l)}_p${pad(fileIdx)}.ts`;
+
+	for (let l = 0; l < layers; l++) {
+		const hasNext = l + 1 < layers;
+		for (let f = 0; f < filesPerLayer; f++) {
+			const rel = fileRel(l, f);
+			const lines = [];
+			const importedByFile = new Map();
+
+			if (hasNext) {
+				for (let local = 0; local < fnsPerFile; local++) {
+					const idx = f * fnsPerFile + local;
+					for (const off of fanoutOffsets) {
+						const targetIdx = (idx + off) % width;
+						const targetFile = Math.floor(targetIdx / fnsPerFile);
+						const targetName = fnName(l + 1, targetIdx);
+						if (!importedByFile.has(targetFile)) importedByFile.set(targetFile, new Set());
+						importedByFile.get(targetFile).add(targetName);
+					}
+				}
+				for (const targetFile of [...importedByFile.keys()].sort((a, b) => a - b)) {
+					const spec = importSpecifier(rel, fileRel(l + 1, targetFile));
+					const names = [...importedByFile.get(targetFile)].sort();
+					lines.push(`import { ${names.join(", ")} } from "${spec}";`);
+				}
+			}
+
+			if (extraImports) {
+				for (const imp of extraImports(l, f, rel)) {
+					lines.push(imp);
+				}
+			}
+			if (lines.length > 0) lines.push("");
+
+			for (let local = 0; local < fnsPerFile; local++) {
+				const idx = f * fnsPerFile + local;
+				lines.push(`export function ${fnName(l, idx)}(v: number): number {`);
+				lines.push(`\tlet acc = v + ${idx + 1};`);
+				if (hasNext) {
+					for (const off of fanoutOffsets) {
+						const targetIdx = (idx + off) % width;
+						lines.push(`\tacc += ${fnName(l + 1, targetIdx)}(acc);`);
+					}
+				}
+				if (extraCalls) {
+					for (const call of extraCalls(l, idx)) {
+						lines.push(`\t${call}`);
+					}
+				}
+				lines.push("\treturn acc;");
+				lines.push("}");
+				lines.push("");
+			}
+			writeRel(srcDir, rel, lines.join("\n"));
+		}
+	}
+}
+
+function generateVrCallGraphSources(srcDir) {
+	rmSync(srcDir, { recursive: true, force: true });
+	mkdirSync(srcDir, { recursive: true });
+
+	writeRel(
+		srcDir,
+		"sink/sink_00.ts",
+		[
+			"export function sink00(v: number): number {",
+			"\treturn v + 101;",
+			"}",
+			"",
+			"export function sink01(v: number): number {",
+			"\treturn v + 102;",
+			"}",
+			"",
+		].join("\n"),
+	);
+
+	writeLayeredCallComponent(srcDir, {
+		dir: "graph",
+		prefix: "g",
+		layers: 10,
+		filesPerLayer: 4,
+		fnsPerFile: 20,
+		fanoutOffsets: [0, 1, 7, 19],
+		extraImports: (l, f, rel) =>
+			l === 4 && f === 0
+				? [`import { sink00, sink01 } from "${importSpecifier(rel, "sink/sink_00.ts")}";`]
+				: [],
+		extraCalls: (l, idx) => {
+			if (l === 4 && idx === 0) return ["acc += sink00(acc);"];
+			if (l === 4 && idx === 1) return ["acc += sink01(acc);"];
+			return [];
+		},
+	});
+
+	writeRel(
+		srcDir,
+		"entry/entry_00.ts",
+		[
+			'import { g_l05_f00, g_l05_f01 } from "../graph/g_l05_p00";',
+			"",
+			"export function entry00(v: number): number {",
+			"\treturn g_l05_f00(v + 1);",
+			"}",
+			"",
+			"export function entry01(v: number): number {",
+			"\treturn g_l05_f01(v + 2);",
+			"}",
+			"",
+		].join("\n"),
+	);
+}
+
+function generateVrRepeatedMissesSources(srcDir) {
+	rmSync(srcDir, { recursive: true, force: true });
+	mkdirSync(srcDir, { recursive: true });
+
+	writeLayeredCallComponent(srcDir, {
+		dir: "bg",
+		prefix: "bg",
+		layers: 8,
+		filesPerLayer: 4,
+		fnsPerFile: 16,
+		fanoutOffsets: [0, 1, 5, 13],
+	});
+
+	writeRel(
+		srcDir,
+		"hit/hit_target.ts",
+		[
+			"export function hitTarget00(v: number): number {",
+			"\treturn v + 1;",
+			"}",
+			"",
+			"export function hitTarget01(v: number): number {",
+			"\treturn v + 2;",
+			"}",
+			"",
+		].join("\n"),
+	);
+
+	writeRel(
+		srcDir,
+		"hit/hit_root.ts",
+		[
+			'import { hitTarget00, hitTarget01 } from "./hit_target";',
+			"",
+			"export function hitRoot00(v: number): number {",
+			"\treturn hitTarget00(v);",
+			"}",
+			"",
+			"export function hitRoot01(v: number): number {",
+			"\treturn hitTarget01(v);",
+			"}",
+			"",
+		].join("\n"),
+	);
+
+	writeLayeredCallComponent(srcDir, {
+		dir: "comp_a",
+		prefix: "ca",
+		layers: 5,
+		filesPerLayer: 1,
+		fnsPerFile: 20,
+		fanoutOffsets: [0, 1, 5],
+		extraImports: (l, f, rel) =>
+			l === 0 && f === 0
+				? [
+						`import { hitTarget00, hitTarget01 } from "${importSpecifier(rel, "hit/hit_target.ts")}";`,
+					]
+				: [],
+		extraCalls: (l, idx) => {
+			if (l === 0 && idx === 0) return ["acc += hitTarget00(acc);"];
+			if (l === 0 && idx === 1) return ["acc += hitTarget01(acc);"];
+			return [];
+		},
+	});
+
+	writeLayeredCallComponent(srcDir, {
+		dir: "comp_b",
+		prefix: "cb",
+		layers: 5,
+		filesPerLayer: 1,
+		fnsPerFile: 20,
+		fanoutOffsets: [0, 1, 5],
+	});
+
+	for (let f = 0; f < 6; f++) {
+		const lines = [];
+		for (let i = 0; i < 40; i++) {
+			const idx = f * 40 + i;
+			lines.push(`export function deadLeaf${pad3(idx)}(v: number): number {`);
+			lines.push(`\treturn v + ${idx + 1};`);
+			lines.push("}");
+			lines.push("");
+		}
+		writeRel(srcDir, `dead/dead_${pad(f)}.ts`, lines.join("\n"));
+	}
+}
+
+function writeDenseComponent(srcDir, dir, prefix, filesCount, fnsPerFile, offsets) {
+	const total = filesCount * fnsPerFile;
+	const fnName = (idx) => `${prefix}_f${pad3(idx)}`;
+	const fileRel = (fileIdx) => `${dir}/${prefix}_${pad(fileIdx)}.ts`;
+
+	for (let f = 0; f < filesCount; f++) {
+		const rel = fileRel(f);
+		const lines = [];
+		const importedByFile = new Map();
+
+		for (let local = 0; local < fnsPerFile; local++) {
+			const idx = f * fnsPerFile + local;
+			for (const off of offsets) {
+				const targetIdx = (idx + off) % total;
+				const targetFile = Math.floor(targetIdx / fnsPerFile);
+				if (targetFile === f) continue;
+				if (!importedByFile.has(targetFile)) importedByFile.set(targetFile, new Set());
+				importedByFile.get(targetFile).add(fnName(targetIdx));
+			}
+		}
+
+		for (const targetFile of [...importedByFile.keys()].sort((a, b) => a - b)) {
+			const spec = importSpecifier(rel, fileRel(targetFile));
+			const names = [...importedByFile.get(targetFile)].sort();
+			lines.push(`import { ${names.join(", ")} } from "${spec}";`);
+		}
+		if (lines.length > 0) lines.push("");
+
+		for (let local = 0; local < fnsPerFile; local++) {
+			const idx = f * fnsPerFile + local;
+			lines.push(`export function ${fnName(idx)}(depth: number): number {`);
+			lines.push(`\tif (depth <= 0) return ${idx};`);
+			lines.push("\tlet acc = depth;");
+			for (const off of offsets) {
+				const targetIdx = (idx + off) % total;
+				lines.push(`\tacc += ${fnName(targetIdx)}(depth - 1);`);
+			}
+			lines.push("\treturn acc;");
+			lines.push("}");
+			lines.push("");
+		}
+		writeRel(srcDir, rel, lines.join("\n"));
+	}
+}
+
+function generateVrOverlappingDenseSources(srcDir) {
+	rmSync(srcDir, { recursive: true, force: true });
+	mkdirSync(srcDir, { recursive: true });
+
+	const offsets = [1, 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67];
+	writeDenseComponent(srcDir, "dense_a", "da", 8, 20, offsets);
+	writeDenseComponent(srcDir, "dense_b", "db", 8, 20, offsets);
+
+	for (let f = 0; f < 2; f++) {
+		const rel = `entry/entry_${pad(f)}.ts`;
+		const lines = [];
+		const importedByFile = new Map();
+		for (let local = 0; local < 20; local++) {
+			const idx = f * 20 + local;
+			const t0 = (idx * 3) % 160;
+			const t1 = (idx * 7 + 1) % 160;
+			for (const t of [t0, t1]) {
+				const tf = Math.floor(t / 20);
+				if (!importedByFile.has(tf)) importedByFile.set(tf, new Set());
+				importedByFile.get(tf).add(`da_f${pad3(t)}`);
+			}
+		}
+		for (const tf of [...importedByFile.keys()].sort((a, b) => a - b)) {
+			const spec = importSpecifier(rel, `dense_a/da_${pad(tf)}.ts`);
+			const names = [...importedByFile.get(tf)].sort();
+			lines.push(`import { ${names.join(", ")} } from "${spec}";`);
+		}
+		lines.push("");
+		for (let local = 0; local < 20; local++) {
+			const idx = f * 20 + local;
+			const t0 = (idx * 3) % 160;
+			const t1 = (idx * 7 + 1) % 160;
+			lines.push(`export function denseEntry${pad(idx)}(depth: number): number {`);
+			lines.push(`\treturn da_f${pad3(t0)}(depth) + da_f${pad3(t1)}(depth);`);
+			lines.push("}");
+			lines.push("");
+		}
+		writeRel(srcDir, rel, lines.join("\n"));
+	}
+}
+
+function generateVrChainMixedSources(srcDir) {
+	rmSync(srcDir, { recursive: true, force: true });
+	mkdirSync(srcDir, { recursive: true });
+
+	writeRel(
+		srcDir,
+		"globals.d.ts",
+		"declare var process: { env: Record<string, string | undefined> };\n",
+	);
+
+	const chainFiles = 12;
+	const fnsPerFile = 20;
+	const totalChain = chainFiles * fnsPerFile;
+
+	for (let f = 0; f < chainFiles; f++) {
+		const rel = `chain/chain_${pad(f)}.ts`;
+		const lines = [];
+		const lastInFile = (f + 1) * fnsPerFile - 1;
+		if (lastInFile + 1 < totalChain) {
+			lines.push(`import { chain${pad3(lastInFile + 1)} } from "./chain_${pad(f + 1)}";`);
+			lines.push("");
+		}
+		for (let local = 0; local < fnsPerFile; local++) {
+			const idx = f * fnsPerFile + local;
+			lines.push(`export function chain${pad3(idx)}(depth: number): number {`);
+			lines.push(`\tif (depth <= 0) return ${idx};`);
+			lines.push("\tlet acc = depth;");
+			if (idx === 19) {
+				lines.push("\tacc += chain000(depth - 1);");
+			}
+			if (idx === 25) {
+				lines.push("\tif (process.env.VR_CHAIN_USE_0) acc += 1;");
+			}
+			if (idx === 30) {
+				lines.push("\tif (process.env.VR_CHAIN_USE_1) acc += 1;");
+			}
+			if (idx + 1 < totalChain) {
+				lines.push(`\tacc += chain${pad3(idx + 1)}(depth - 1);`);
+			}
+			lines.push("\treturn acc;");
+			lines.push("}");
+			lines.push("");
+		}
+		writeRel(srcDir, rel, lines.join("\n"));
+	}
+
+	writeRel(
+		srcDir,
+		"chain/boot.ts",
+		['import { chain000 } from "./chain_00";', "", "export const bootSeed = chain000(1);", ""].join(
+			"\n",
+		),
+	);
+
+	// Populate ts.site_owner with ~12,000 rows while keeping ts.calls_reach small
+	// so vr-chain-multihop-binder exercises a large owner relation vs 2 use sites.
+	for (let f = 0; f < 12; f++) {
+		const lines = ["function bump(v: number): number {", "\treturn v + 1;", "}", ""];
+		for (let k = 0; k < 10; k++) {
+			lines.push(`export function siteBulk${pad(f)}_${pad(k)}(v: number): number {`);
+			lines.push("\tlet acc = v;");
+			for (let s = 0; s < 100; s++) {
+				lines.push("\tacc = bump(acc);");
+			}
+			lines.push("\treturn acc;");
+			lines.push("}");
+			lines.push("");
+		}
+		writeRel(srcDir, `sites/bulk_${pad(f)}.ts`, lines.join("\n"));
+	}
+}
+
+function makeVrBroadRules(count) {
+	const rules = [];
+	for (let i = 1; i <= count; i++) {
+		const part = pad((i - 1) % 4);
+		rules.push({
+			name: `vr-broad-${pad(i)}`,
+			program: `
+		Decl broad_source(A).
+		broad_source(A) :- ts.fn(A, File, _), lintai.glob(File, "src/graph/**").
+
+		Decl reached_from(A).
+		reached_from(A) :-
+			broad_source(A),
+			ts.calls_reach(A, B),
+			B != A.
+
+		Decl violation(A).
+		violation(A) :-
+			reached_from(A),
+			ts.fn(A, "src/graph/g_l00_p${part}.ts", _).
+	`,
+			message: `Broad consumer ${pad(i)} reached targets from \${row.A}`,
+		});
+	}
+	return rules;
+}
+
+function makeVrUnboundRules(count) {
+	const rules = [];
+	for (let i = 1; i <= count; i++) {
+		const part = pad((i - 1) % 4);
+		rules.push({
+			name: `vr-unbound-${pad(i)}`,
+			program: `
+		Decl reached_from(A).
+		reached_from(A) :-
+			ts.calls_reach(A, B),
+			B != A.
+
+		Decl violation(A).
+		violation(A) :-
+			reached_from(A),
+			ts.fn(A, "src/graph/g_l00_p${part}.ts", _).
+	`,
+			message: `Unbound consumer ${pad(i)} reached targets from \${row.A}`,
+		});
+	}
+	return rules;
+}
+
+function generateVrWorkload(outRoot, name, generateSources, rules) {
+	guardNotTemplateRoot(outRoot, name);
+	generateSources(path.join(outRoot, "src"));
+	writeRuleWorkspace(outRoot, rules);
+}
+
+const VR_WORKLOAD_SPECS = [
+	{
+		name: "vr-selective-root",
+		description: "Isolated selective root query (entrypoint(A), ts.calls_reach(A, B))",
+		generate: (outRoot) =>
+			generateVrWorkload(outRoot, "vr-selective-root", generateVrCallGraphSources, [
+				{
+					name: "vr-selective-root",
+					program: `
+		Decl entrypoint(A).
+		entrypoint(A) :- ts.fn(A, File, _), lintai.glob(File, "src/entry/**").
+
+		Decl violation(A, B).
+		violation(A, B) :-
+			entrypoint(A),
+			ts.calls_reach(A, B).
+	`,
+					message: "Entrypoint ${row.A} reaches ${row.B}",
+				},
+			]),
+	},
+	{
+		name: "vr-selective-root-reversed",
+		description: "Selective root query in reversed order (ts.calls_reach(A, B), entrypoint(A))",
+		generate: (outRoot) =>
+			generateVrWorkload(outRoot, "vr-selective-root-reversed", generateVrCallGraphSources, [
+				{
+					name: "vr-selective-root-reversed",
+					program: `
+		Decl entrypoint(A).
+		entrypoint(A) :- ts.fn(A, File, _), lintai.glob(File, "src/entry/**").
+
+		Decl violation(A, B).
+		violation(A, B) :-
+			ts.calls_reach(A, B),
+			entrypoint(A).
+	`,
+					message: "Entrypoint ${row.A} reaches ${row.B}",
+				},
+			]),
+	},
+	{
+		name: "vr-target-query",
+		description: "Selective target query (ts.calls_reach(A, B), sink(B))",
+		generate: (outRoot) =>
+			generateVrWorkload(outRoot, "vr-target-query", generateVrCallGraphSources, [
+				{
+					name: "vr-target-query",
+					program: `
+		Decl sink(B).
+		sink(B) :- ts.fn(B, File, _), lintai.glob(File, "src/sink/**").
+
+		Decl violation(A, B).
+		violation(A, B) :-
+			ts.calls_reach(A, B),
+			sink(B).
+	`,
+					message: "Caller ${row.A} reaches sink ${row.B}",
+				},
+			]),
+	},
+	{
+		name: "vr-repeated-misses",
+		description: "Repeated membership and forward misses across disconnected/leaf functions",
+		generate: (outRoot) =>
+			generateVrWorkload(outRoot, "vr-repeated-misses", generateVrRepeatedMissesSources, [
+				{
+					name: "vr-repeated-misses-membership",
+					program: `
+		Decl probe_source(A).
+		probe_source(A) :- ts.fn(A, File, _), lintai.glob(File, "src/comp_a/**").
+
+		Decl probe_target(B).
+		probe_target(B) :- ts.fn(B, File, _), lintai.glob(File, "src/comp_b/**").
+		probe_target(B) :- ts.fn(B, "src/hit/hit_target.ts", _).
+
+		Decl probe_pair(A, B).
+		probe_pair(A, B) :- probe_source(A), probe_target(B).
+
+		Decl violation(A, B).
+		violation(A, B) :-
+			probe_pair(A, B),
+			ts.calls_reach(A, B).
+	`,
+					message: "Probe ${row.A} reaches target ${row.B}",
+				},
+				{
+					name: "vr-repeated-misses-forward",
+					program: `
+		Decl dead_root(A).
+		dead_root(A) :- ts.fn(A, File, _), lintai.glob(File, "src/dead/**").
+		dead_root(A) :- ts.fn(A, "src/hit/hit_root.ts", _).
+
+		Decl violation(A, B).
+		violation(A, B) :-
+			dead_root(A),
+			ts.calls_reach(A, B).
+	`,
+					message: "Root ${row.A} reaches ${row.B}",
+				},
+			]),
+	},
+	{
+		name: "vr-overlapping-dense",
+		description: "Overlapping forward searches from multiple roots over dense call SCCs",
+		generate: (outRoot) =>
+			generateVrWorkload(outRoot, "vr-overlapping-dense", generateVrOverlappingDenseSources, [
+				{
+					name: "vr-overlapping-dense",
+					program: `
+		Decl dense_root(A).
+		dense_root(A) :- ts.fn(A, File, _), lintai.glob(File, "src/entry/**").
+
+		Decl dense_target(B).
+		dense_target(B) :- ts.fn(B, "src/dense_a/da_00.ts", _).
+
+		Decl reached_from(A, B).
+		reached_from(A, B) :-
+			dense_root(A),
+			ts.calls_reach(A, B).
+
+		Decl violation(A, B).
+		violation(A, B) :-
+			reached_from(A, B),
+			dense_target(B).
+	`,
+					message: "Dense root ${row.A} reaches ${row.B}",
+				},
+			]),
+	},
+	{
+		name: "vr-full-enum",
+		description: "Full enumeration control over ts.calls_reach without an endpoint binder",
+		generate: (outRoot) =>
+			generateVrWorkload(outRoot, "vr-full-enum", generateVrCallGraphSources, [
+				{
+					name: "vr-full-enum",
+					program: `
+		Decl reach_count(A, N).
+		reach_count(A, N) :-
+			ts.calls_reach(A, _)
+			|> do fn:group_by(A), let N = fn:count().
+
+		Decl violation(A, N).
+		violation(A, N) :-
+			reach_count(A, N),
+			ts.fn(A, "src/entry/entry_00.ts", _),
+			N > 0.
+	`,
+					message: "Full enumeration counted ${row.N} reachable callees from ${row.A}",
+				},
+			]),
+	},
+	...[1, 4, 16].map((count) => ({
+		name: `vr-broad-${count}`,
+		description: `${count} broad virtual consumer(s) of ts.calls_reach selecting nearly all sources`,
+		generate: (outRoot) =>
+			generateVrWorkload(
+				outRoot,
+				`vr-broad-${count}`,
+				generateVrCallGraphSources,
+				makeVrBroadRules(count),
+			),
+	})),
+	...[1, 4, 16].map((count) => ({
+		name: `vr-unbound-${count}`,
+		description: `${count} unbound consumer(s) of ts.calls_reach sharing one materialized build`,
+		generate: (outRoot) =>
+			generateVrWorkload(
+				outRoot,
+				`vr-unbound-${count}`,
+				generateVrCallGraphSources,
+				makeVrUnboundRules(count),
+			),
+	})),
+	{
+		name: "vr-chain-mixed",
+		description:
+			"Chain workload with reverse membership, constant lookups, two graph atoms, and multi-hop binder",
+		generate: (outRoot) =>
+			generateVrWorkload(outRoot, "vr-chain-mixed", generateVrChainMixedSources, [
+				{
+					name: "vr-chain-reverse-membership",
+					program: `
+		Decl chain_entry(A).
+		chain_entry(A) :- ts.fn(A, "src/chain/chain_00.ts", "chain000").
+
+		Decl violation(A, B).
+		violation(A, B) :-
+			chain_entry(A),
+			ts.calls_reach(A, B),
+			ts.calls_reach(B, A).
+	`,
+					message: "Chain entry ${row.A} shares a cycle with ${row.B}",
+				},
+				{
+					name: "vr-chain-constant",
+					program: `
+		Decl from_boot(B).
+		from_boot(B) :- ts.calls_reach("ts:module:src/chain/boot.ts", B).
+
+		Decl from_missing(B).
+		from_missing(B) :- ts.calls_reach("ts:module:src/chain/nonexistent.ts", B).
+
+		Decl violation(B).
+		violation(B) :- from_boot(B), ts.fn(B, "src/chain/chain_11.ts", _).
+		violation(B) :- from_missing(B).
+	`,
+					message: "Boot module reaches chain tail ${row.B}",
+				},
+				{
+					name: "vr-chain-two-atoms",
+					program: `
+		Decl chain_entry(A).
+		chain_entry(A) :- ts.fn(A, "src/chain/chain_00.ts", "chain000").
+
+		Decl two_hop(A, B).
+		two_hop(A, B) :-
+			chain_entry(A),
+			ts.calls_reach(A, Mid),
+			ts.calls_reach(Mid, B).
+
+		Decl violation(A, B).
+		violation(A, B) :-
+			two_hop(A, B),
+			ts.fn(B, "src/chain/chain_11.ts", _).
+	`,
+					message: "Two-hop chain reach from ${row.A} to ${row.B}",
+				},
+				{
+					name: "vr-chain-multihop-binder",
+					program: `
+		Decl violation(A, B, S).
+		violation(A, B, S) :-
+			ts.calls_reach(A, B),
+			ts.site_owner(S, B),
+			ts.ambient_key(S, _).
+	`,
+					message: "Caller ${row.A} reaches ambient site ${row.S} in ${row.B}",
+				},
+			]),
+	},
+];
+
+const WORKLOAD_DESCRIPTIONS = new Map([
+	["default", "Full layered architecture benchmark suite (control)"],
+	["small", "Small layered architecture benchmark suite for quick checks"],
+	["many-small-catalog-helper", "12-rule catalog helper benchmark suite"],
+	...VR_WORKLOAD_SPECS.map((spec) => [spec.name, spec.description]),
+]);
+
 const WORKLOAD_GENERATORS = new Map([
 	["default", (outRoot) => generateLayeredWorkload(outRoot, LAYERED_CONFIGS.default)],
 	["small", (outRoot) => generateLayeredWorkload(outRoot, LAYERED_CONFIGS.small)],
 	["many-small-catalog-helper", generateManySmallCatalogHelperWorkload],
+	...VR_WORKLOAD_SPECS.map((spec) => [spec.name, spec.generate]),
 ]);
 
 export const WORKLOADS = Object.freeze([...WORKLOAD_GENERATORS.keys()]);
 export const DEFAULT_WORKLOAD = WORKLOADS[0];
+
+function formatUsage() {
+	const lines = [
+		"Usage:",
+		"  node testdata/perf/generate.mjs <output-dir> [--workload <name>]",
+		"",
+		"Options:",
+		`  --workload <name>   Workload to generate (default: ${DEFAULT_WORKLOAD})`,
+		"  -h, --help          Show this help message",
+		"",
+		"Workloads:",
+	];
+	for (const name of WORKLOADS) {
+		const desc = WORKLOAD_DESCRIPTIONS.get(name) ?? "";
+		lines.push(`  ${name.padEnd(28)}${desc}`);
+	}
+	return lines.join("\n");
+}
 
 export function normalizeWorkload(name = DEFAULT_WORKLOAD) {
 	const canonical = String(name);
@@ -650,15 +1374,20 @@ function parseCliArgs(argv) {
 		strict: true,
 		allowPositionals: true,
 		options: {
+			help: { type: "boolean", short: "h", default: false },
 			workload: { type: "string", default: DEFAULT_WORKLOAD },
 		},
 	});
+	if (values.help) {
+		return { help: true, outArg: "", workload: DEFAULT_WORKLOAD };
+	}
 	if (positionals.length !== 1) {
 		throw new Error(
 			`Usage: node testdata/perf/generate.mjs <output-dir> [--workload ${WORKLOADS.join("|")}]`,
 		);
 	}
 	return {
+		help: false,
 		outArg: positionals[0],
 		workload: values.workload,
 	};
@@ -669,7 +1398,11 @@ const isMain =
 
 if (isMain) {
 	try {
-		const { outArg, workload } = parseCliArgs(process.argv.slice(2));
+		const { help, outArg, workload } = parseCliArgs(process.argv.slice(2));
+		if (help) {
+			console.log(formatUsage());
+			process.exit(0);
+		}
 		const result = generateWorkload(outArg, workload);
 		console.log(`Generated ${result.workload} perf workload in`, result.outRoot);
 	} catch (err) {
