@@ -789,7 +789,7 @@ func dispatchRuleJobs(ctx context.Context, jobs []*ruleRecord, producers produce
 						}
 						sharedInputs = inputs
 					}
-					outcomes[index] = runPreparedRule(rule, assembled, options, hooks, jobTiming, sharedInputs)
+					outcomes[index] = runPreparedRule(ctx, rule, assembled, options, hooks, jobTiming, sharedInputs)
 				}()
 			}
 		}()
@@ -866,7 +866,7 @@ func awaitConsumerInputs(ctx context.Context, cp consumerRulePlan) ([]consumerSh
 	return inputs, nil, false
 }
 
-func runPreparedRule(rule *ruleRecord, assembled composedFacts, options Config, hooks testHooks, jobTiming *RuleTiming, sharedInputs []consumerSharedInput) (outcome ruleOutcome) {
+func runPreparedRule(ctx context.Context, rule *ruleRecord, assembled composedFacts, options Config, hooks testHooks, jobTiming *RuleTiming, sharedInputs []consumerSharedInput) (outcome ruleOutcome) {
 	if jobTiming != nil {
 		jobStart := time.Now()
 		defer func() {
@@ -880,7 +880,7 @@ func runPreparedRule(rule *ruleRecord, assembled composedFacts, options Config, 
 	}
 	outcome = ruleOutcome{ruleID: rule.metadata.ID}
 	violations, perr := rule.plan.evaluate(assembled.base, assembled.factCounts, assembled.anchors, assembled.reportable, evalOptions{
-		factLimit: options.FactLimit, explain: options.Explain, beforeEvaluation: hooks.beforeEvaluation,
+		ctx: ctx, factLimit: options.FactLimit, explain: options.Explain, beforeEvaluation: hooks.beforeEvaluation,
 		timing: jobTiming, disableJoinReorder: hooks.disableJoinReorder, shared: sharedInputs,
 	})
 	if perr != nil {
