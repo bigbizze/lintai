@@ -133,6 +133,7 @@ type testHooks struct {
 	beforeWrite            func()
 	disableJoinReorder     bool
 	disableSharedPrelude   bool
+	disableDemandRewrite   bool
 }
 
 // Open binds each producer's validated description once. On success, the
@@ -881,7 +882,7 @@ func runPreparedRule(rule *ruleRecord, assembled composedFacts, options Config, 
 	outcome = ruleOutcome{ruleID: rule.metadata.ID}
 	violations, perr := rule.plan.evaluate(assembled.base, assembled.factCounts, assembled.anchors, assembled.reportable, evalOptions{
 		factLimit: options.FactLimit, explain: options.Explain, beforeEvaluation: hooks.beforeEvaluation,
-		timing: jobTiming, disableJoinReorder: hooks.disableJoinReorder, shared: sharedInputs,
+		timing: jobTiming, disableJoinReorder: hooks.disableJoinReorder, disableDemandRewrite: hooks.disableDemandRewrite, shared: sharedInputs,
 	})
 	if perr != nil {
 		outcome.diagnostics = []diagnostics.Diagnostic{errorDiagnostic(rule.metadata.ID, perr.phase, rule.metadata.Version, "", nil, perr.Error())}

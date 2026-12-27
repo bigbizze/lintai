@@ -72,10 +72,11 @@ type evalOptions struct {
 	explain   bool
 	// beforeEvaluation is an in-package synchronization point for tests. It is
 	// called from the production evaluator immediately before Mangle runs.
-	beforeEvaluation   func()
-	timing             *RuleTiming
-	disableJoinReorder bool
-	shared             []consumerSharedInput
+	beforeEvaluation     func()
+	timing               *RuleTiming
+	disableJoinReorder   bool
+	disableDemandRewrite bool
+	shared               []consumerSharedInput
 }
 
 type suppressionPolicy struct {
@@ -90,6 +91,7 @@ type rulePlan struct {
 	strata           []mangleanalysis.Nodeset
 	predToStratum    map[ast.PredicateSym]int
 	private          *privateRulePlan
+	demand           *demandRulePlan
 	ruleFacts        factstore.ReadOnlyFactStore
 	ruleFactCounts   map[ast.PredicateSym]int
 	basePredicates   map[ast.PredicateSym]struct{}
@@ -216,10 +218,12 @@ func prepareProgram(catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym
 	if perr != nil {
 		return nil, perr
 	}
+	demandPlan := buildDemandRulePlan(catalogView, unit, info, strata, predToStratum, schemaDecls, graph, reportDecls, expectSyms, privatePlan)
 	allPairsClosures := analyzeAllPairsClosures(info, strata, predToStratum, reportDecls, expectSyms)
 	return &rulePlan{
 		info: info, strata: strata, predToStratum: predToStratum,
 		private:        privatePlan,
+		demand:         demandPlan,
 		ruleFacts:      ruleFacts,
 		ruleFactCounts: ruleFactCounts, basePredicates: basePredicates, reportDecls: reportDecls,
 		expectSyms: expectSyms, suppressionRules: policies, configSyms: configSyms, allPairsClosures: allPairsClosures,
@@ -426,11 +430,18 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 	physInfo := plan.info
 	physStrata := plan.strata
 	physPredToStratum := plan.predToStratum
+	activePrivate := plan.private
+	if !options.explain && !options.disableDemandRewrite && plan.demand != nil {
+		physInfo = plan.demand.info
+		physStrata = plan.demand.strata
+		physPredToStratum = plan.demand.predToStratum
+		activePrivate = plan.demand.private
+	}
 	usedShared := false
 	catalogRows := 0
 	var sharedCounts map[ast.PredicateSym]int
 
-	if plan.private != nil && len(options.shared) > 0 {
+	if activePrivate != nil && len(options.shared) > 0 {
 		inputByID := make(map[string]consumerSharedInput, len(options.shared))
 		for _, input := range options.shared {
 			if _, exists := inputByID[input.id]; !exists {
@@ -438,18 +449,18 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 			}
 		}
 		if options.timing != nil {
-			sharedCounts = make(map[ast.PredicateSym]int, len(plan.private.sharedPredicates))
+			sharedCounts = make(map[ast.PredicateSym]int, len(activePrivate.sharedPredicates))
 		}
-		for _, unitID := range plan.private.transitiveUnitIDs {
+		for _, unitID := range activePrivate.transitiveUnitIDs {
 			input, ok := inputByID[unitID]
 			if !ok {
 				return nil, failPhase("evaluation", "shared unit %s input is unavailable", unitID)
 			}
-			if input.store == nil && (slices.Contains(plan.private.directUnitIDs, unitID) || options.explain) {
+			if input.store == nil && (slices.Contains(activePrivate.directUnitIDs, unitID) || options.explain) {
 				return nil, failPhase("evaluation", "shared unit %s store is unavailable", unitID)
 			}
 			for sym := range input.predicates {
-				if _, needed := plan.private.sharedPredicates[sym]; !needed {
+				if _, needed := activePrivate.sharedPredicates[sym]; !needed {
 					continue
 				}
 				var n int
@@ -468,9 +479,9 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 			}
 		}
 		usedShared = true
-		physInfo = plan.private.info
-		physStrata = plan.private.strata
-		physPredToStratum = plan.private.predToStratum
+		physInfo = activePrivate.info
+		physStrata = activePrivate.strata
+		physPredToStratum = activePrivate.predToStratum
 	}
 
 	evalRes, evaluationErr := evalStratifiedWithRetry(stratifiedEvalParams{
@@ -493,7 +504,7 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 			recursiveStrata := computeRecursiveStrata(physInfo, physStrata, physPredToStratum)
 			if usedShared {
 				options.timing.Strata = buildMergedStrataTimings(
-					plan.private.stratumLayout,
+					activePrivate.stratumLayout,
 					sharedCounts,
 					evalRes.stats,
 					evalRes.counts,
