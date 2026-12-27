@@ -649,3 +649,240 @@ func TestRoutedFactStoreDifferentialParityWithMergedStoreRace(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRoutedFactStoreVirtualRegistrationOverlayAndEstimate(t *testing.T) {
+	baseRaw := factstore.NewMultiIndexedArrayInMemoryStore()
+	baseRaw.Add(ast.NewAtom("base_a", ast.String("b1")))
+	baseRaw.Add(ast.NewAtom("unknown_mat", ast.String("u1")))
+	baseSym := ast.PredicateSym{Symbol: "base_a", Arity: 1}
+	unknownMatSym := ast.PredicateSym{Symbol: "unknown_mat", Arity: 1}
+	missingSym := ast.PredicateSym{Symbol: "never_registered", Arity: 1}
+	virtualSym := ast.PredicateSym{Symbol: "calls_reach", Arity: 2}
+	reservedSym := ast.PredicateSym{Symbol: "imports_reach", Arity: 2}
+
+	edgeRaw := buildEdgeStore("edge", strEdges(
+		[2]string{"a", "b"},
+		[2]string{"b", "c"},
+	))
+	graph, err := buildVirtualGraph(nil, []virtualEdgeSource{
+		{store: edgeRaw, pred: ast.PredicateSym{Symbol: "edge", Arity: 2}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	virtualSpy := &spyReadStore{
+		ReadOnlyFactStore: newVirtualGraphView(virtualGraphViewConfig{
+			pred:  virtualSym,
+			graph: graph,
+		}),
+	}
+	unknownSpy := &spyReadStore{ReadOnlyFactStore: baseRaw}
+
+	reads, err := newRoutedReadSet(baseRaw, map[ast.PredicateSym]struct{}{baseSym: {}}, map[ast.PredicateSym]int{baseSym: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reads.addMaterializedUnknown(unknownMatSym, unknownSpy); err != nil {
+		t.Fatal(err)
+	}
+	if err := reads.addVirtual(virtualSym, nil); err == nil {
+		t.Fatal("expected nil virtual store registration to fail")
+	}
+	if err := reads.addVirtual(virtualSym, virtualSpy); err != nil {
+		t.Fatal(err)
+	}
+	if err := reads.reserveVirtual(reservedSym); err != nil {
+		t.Fatal(err)
+	}
+	if err := reads.addVirtual(baseSym, virtualSpy); err == nil {
+		t.Fatal("expected duplicate virtual registration on base predicate to fail")
+	}
+
+	// Virtual and unknown-count registration must never scan the underlying stores.
+	if virtualSpy.getCalls.Load() != 0 || virtualSpy.containsCalls.Load() != 0 || virtualSpy.listCalls.Load() != 0 || virtualSpy.estimateCalls.Load() != 0 {
+		t.Fatalf("virtual registration touched store: get=%d contains=%d list=%d est=%d",
+			virtualSpy.getCalls.Load(), virtualSpy.containsCalls.Load(), virtualSpy.listCalls.Load(), virtualSpy.estimateCalls.Load())
+	}
+	if unknownSpy.getCalls.Load() != 0 {
+		t.Fatalf("unknown-count materialized registration scanned store: get=%d", unknownSpy.getCalls.Load())
+	}
+
+	// Distinguish known materialized counts, missing materialized counts, and virtual relations.
+	if reads.relationKind(baseSym) != routedRelationKnownCount {
+		t.Fatalf("baseSym kind = %v, want known count", reads.relationKind(baseSym))
+	}
+	if reads.relationKind(unknownMatSym) != routedRelationMissingCount {
+		t.Fatalf("unknownMatSym kind = %v, want missing count", reads.relationKind(unknownMatSym))
+	}
+	if reads.relationKind(missingSym) != routedRelationMissing {
+		t.Fatalf("missingSym kind = %v, want missing", reads.relationKind(missingSym))
+	}
+	if !reads.isVirtual(virtualSym) || !reads.isVirtual(reservedSym) || reads.isVirtual(baseSym) {
+		t.Fatalf("isVirtual mismatch: virtual=%v reserved=%v base=%v",
+			reads.isVirtual(virtualSym), reads.isVirtual(reservedSym), reads.isVirtual(baseSym))
+	}
+	if n, ok := reads.knownRowCount(baseSym); !ok || n != 1 {
+		t.Fatalf("knownRowCount(baseSym) = (%d, %v), want (1, true)", n, ok)
+	}
+	if _, ok := reads.knownRowCount(virtualSym); ok {
+		t.Fatal("virtual predicate must not report a known materialized row count")
+	}
+	if _, ok := reads.knownRowCount(unknownMatSym); ok {
+		t.Fatal("unknown-count materialized predicate must not report a known row count")
+	}
+	if got := reads.knownCounts(); !reflect.DeepEqual(got, map[ast.PredicateSym]int{baseSym: 1}) {
+		t.Fatalf("knownCounts = %v, want only base_a=1", got)
+	}
+
+	// Private per-attempt overlays leave shared reads.readOnly unmutated.
+	writable1 := factstore.NewMultiIndexedArrayInMemoryStore()
+	budget1 := newVirtualAttemptBudget(10, 0, writable1, 0)
+	view1 := newVirtualGraphView(virtualGraphViewConfig{pred: reservedSym, graph: graph, budget: budget1})
+	overrideView1 := newVirtualGraphView(virtualGraphViewConfig{pred: virtualSym, graph: graph, budget: budget1})
+
+	store1, err := reads.storeWithVirtualOverlay(writable1, map[ast.PredicateSym]factstore.ReadOnlyFactStore{
+		reservedSym: view1,
+		virtualSym:  overrideView1,
+	}, budget1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Shadowing a materialized predicate in the overlay must fail.
+	if err := store1.bindVirtual(baseSym, view1); err == nil {
+		t.Fatal("expected binding virtual overlay over materialized predicate to fail")
+	}
+	// Shared reads.readOnly must still point to the original virtualSpy and nil reserved store.
+	if reads.readOnly[virtualSym].store != virtualSpy || reads.readOnly[reservedSym].store != nil {
+		t.Fatal("per-attempt overlay mutated shared reads.readOnly map")
+	}
+
+	// Add and Merge skip virtual predicates without scanning them.
+	if store1.Add(ast.NewAtom("imports_reach", ast.String("x"), ast.String("y"))) {
+		t.Fatal("Add on virtual overlay predicate returned true, want false")
+	}
+	other := factstore.NewMultiIndexedArrayInMemoryStore()
+	other.Add(ast.NewAtom("imports_reach", ast.String("x"), ast.String("y")))
+	other.Add(ast.NewAtom("priv", ast.String("p1")))
+	store1.Merge(other)
+	if writable1.Contains(ast.NewAtom("imports_reach", ast.String("x"), ast.String("y"))) {
+		t.Fatal("Merge leaked virtual predicate into writable")
+	}
+	if !store1.Contains(ast.NewAtom("priv", ast.String("p1"))) {
+		t.Fatal("Merge did not copy non-routed predicate")
+	}
+
+	// ListPredicates deduplicates across readOnly, virtualOverlay, and writable in sorted order
+	// without querying any virtual or read-only store.
+	wantPreds := []ast.PredicateSym{
+		baseSym,
+		virtualSym,
+		reservedSym,
+		{Symbol: "priv", Arity: 1},
+		unknownMatSym,
+	}
+	slices.SortFunc(wantPreds, comparePredicateSym)
+	if got := store1.ListPredicates(); !reflect.DeepEqual(got, wantPreds) {
+		t.Fatalf("ListPredicates = %v, want %v", got, wantPreds)
+	}
+	if virtualSpy.getCalls.Load() != 0 || virtualSpy.listCalls.Load() != 0 {
+		t.Fatalf("ListPredicates/Merge scanned virtualSpy: get=%d list=%d",
+			virtualSpy.getCalls.Load(), virtualSpy.listCalls.Load())
+	}
+
+	// hasVirtualNonEmpty answers without traversing.
+	if nonEmpty, isVirt := store1.hasVirtualNonEmpty(reservedSym); !isVirt || !nonEmpty {
+		t.Fatalf("hasVirtualNonEmpty(reservedSym) = (%v, %v), want (true, true)", nonEmpty, isVirt)
+	}
+	if view1.Counters().Traversals != 0 || budget1.MemoPairs() != 0 {
+		t.Fatalf("hasVirtualNonEmpty traversed graph: counters=%+v M=%d", view1.Counters(), budget1.MemoPairs())
+	}
+
+	// EstimateFactCount starts at readOnlyTotal(1) + writable(1) + M(0) = 2.
+	if got := store1.EstimateFactCount(); got != 2 {
+		t.Fatalf("EstimateFactCount before queries = %d, want 2", got)
+	}
+	// Querying through store1 updates M and is reflected immediately in EstimateFactCount.
+	if !store1.Contains(ast.NewAtom("imports_reach", ast.String("a"), ast.String("c"))) {
+		t.Fatal("expected Contains(imports_reach(a, c)) to be true")
+	}
+	// Right-recursive membership for (a, c) runs reverse from c -> discovers (b, c) and (a, c) => M=2.
+	if got := store1.EstimateFactCount(); got != 4 {
+		t.Fatalf("EstimateFactCount after membership = %d, want 4 (1 base + 1 priv + 2 memo)", got)
+	}
+	// Original virtualSpy was bypassed by store1's private overlay.
+	if virtualSpy.getCalls.Load() != 0 || virtualSpy.containsCalls.Load() != 0 {
+		t.Fatalf("store1 touched shared virtualSpy instead of private overlay")
+	}
+
+	// Clone for retry/explain shares readOnly without sharing overlay or budget.
+	writable2 := factstore.NewMultiIndexedArrayInMemoryStore()
+	budget2 := newVirtualAttemptBudget(1, 0, writable2, 0)
+	view2 := newVirtualGraphView(virtualGraphViewConfig{
+		pred:         reservedSym,
+		graph:        graph,
+		budget:       budget2,
+		abortOnError: true,
+	})
+	store2, err := store1.cloneWithVirtualOverlay(writable2, map[ast.PredicateSym]factstore.ReadOnlyFactStore{
+		reservedSym: view2,
+	}, budget2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store2.EstimateFactCount() != 1 {
+		t.Fatalf("cloned store2 EstimateFactCount = %d, want 1 (1 base + 0 writable + 0 memo)", store2.EstimateFactCount())
+	}
+	// Abort panic propagates through RoutedFactStore.Contains.
+	var panicked any
+	func() {
+		defer func() { panicked = recover() }()
+		_ = store2.Contains(ast.NewAtom("imports_reach", ast.String("a"), ast.String("c")))
+	}()
+	if abort, ok := panicked.(virtualAbortPanic); !ok || !isFactLimitError(abort.err) {
+		t.Fatalf("RoutedFactStore.Contains recovered = %#v, want virtualAbortPanic with fact limit error", panicked)
+	}
+
+	// Concurrent goroutines sharing reads + graph with isolated private overlays under -race.
+	const workers = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			w := factstore.NewMultiIndexedArrayInMemoryStore()
+			b := newVirtualAttemptBudget(100, 0, w, 0)
+			v := newVirtualGraphView(virtualGraphViewConfig{pred: reservedSym, graph: graph, budget: b})
+			s, err := reads.storeWithVirtualOverlay(w, map[ast.PredicateSym]factstore.ReadOnlyFactStore{
+				reservedSym: v,
+			}, b)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if !s.Contains(ast.NewAtom("imports_reach", ast.String("a"), ast.String("c"))) {
+				errs <- failPhase("test", "worker %d missed imports_reach(a, c)", id)
+				return
+			}
+			var count int
+			if err := s.GetFacts(ast.NewAtom("imports_reach", ast.String("a"), ast.Variable{Symbol: "X"}), func(ast.Atom) error {
+				count++
+				return nil
+			}); err != nil {
+				errs <- err
+				return
+			}
+			if count != 2 {
+				errs <- failPhase("test", "worker %d got %d rows, want 2", id, count)
+				return
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+}
