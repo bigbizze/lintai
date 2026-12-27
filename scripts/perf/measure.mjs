@@ -38,10 +38,7 @@ function formatUsage() {
 }
 
 function parseIntArg(flag, raw, min = 1) {
-	if (raw === undefined || raw === "") {
-		throw new Error(`${flag} requires an integer value`);
-	}
-	const val = Number(raw);
+	const val = raw === "" ? Number.NaN : Number(raw);
 	if (!Number.isInteger(val) || val < min) {
 		throw new Error(`${flag} must be an integer >= ${min}; got "${raw}"`);
 	}
@@ -49,9 +46,6 @@ function parseIntArg(flag, raw, min = 1) {
 }
 
 function parseGogc(raw) {
-	if (raw === undefined || raw === "") {
-		throw new Error("--gogc requires a value (default, off, or positive integer)");
-	}
 	if (raw === "default") return null;
 	if (raw === "off") return "off";
 	const val = Number(raw);
@@ -72,19 +66,15 @@ export function parseArgs(argv) {
 			"candidate-bin": { type: "string", default: "" },
 			"work-dir": { type: "string", default: "" },
 			"out-dir": { type: "string", default: "" },
-			workload: { type: "string" },
-			gomaxprocs: { type: "string" },
-			"rule-workers": { type: "string" },
-			gogc: { type: "string" },
-			pairs: { type: "string" },
-			warmups: { type: "string" },
+			workload: { type: "string", default: DEFAULT_WORKLOAD },
+			gomaxprocs: { type: "string", default: "4" },
+			"rule-workers": { type: "string", default: "4" },
+			gogc: { type: "string", default: "default" },
+			pairs: { type: "string", default: "5" },
+			warmups: { type: "string", default: "1" },
 			timings: { type: "boolean", default: false },
 		},
 	});
-
-	if (values.workload === "") {
-		throw new Error("--workload requires a value");
-	}
 
 	const opts = {
 		help: values.help,
@@ -92,16 +82,12 @@ export function parseArgs(argv) {
 		candidateBin: values["candidate-bin"],
 		workDir: values["work-dir"],
 		outDir: values["out-dir"],
-		workload: values.workload !== undefined ? normalizeWorkload(values.workload) : DEFAULT_WORKLOAD,
-		gomaxprocs:
-			values.gomaxprocs !== undefined ? parseIntArg("--gomaxprocs", values.gomaxprocs, 1) : 4,
-		ruleWorkers:
-			values["rule-workers"] !== undefined
-				? parseIntArg("--rule-workers", values["rule-workers"], 1)
-				: 4,
-		gogc: values.gogc !== undefined ? parseGogc(values.gogc) : null,
-		pairs: values.pairs !== undefined ? parseIntArg("--pairs", values.pairs, 1) : 5,
-		warmups: values.warmups !== undefined ? parseIntArg("--warmups", values.warmups, 0) : 1,
+		workload: normalizeWorkload(values.workload),
+		gomaxprocs: parseIntArg("--gomaxprocs", values.gomaxprocs, 1),
+		ruleWorkers: parseIntArg("--rule-workers", values["rule-workers"], 1),
+		gogc: parseGogc(values.gogc),
+		pairs: parseIntArg("--pairs", values.pairs, 1),
+		warmups: parseIntArg("--warmups", values.warmups, 0),
 		timings: values.timings,
 	};
 
@@ -184,34 +170,17 @@ function parseTimeGnu(stderr) {
 	};
 }
 
-const PLATFORM_TIME_FORMAT = {
-	darwin: "bsd",
-	linux: "gnu",
-};
-
 const TIME_FORMATS = {
 	bsd: { flag: "-l", parse: parseTimeBsd },
 	gnu: { flag: "-v", parse: parseTimeGnu },
 };
 
-function getTimeFormatSpec(format) {
+export function parseTimeOutput(stderr, format) {
 	const spec = TIME_FORMATS[format];
 	if (!spec) {
 		throw new Error(`Unsupported time format: ${format}`);
 	}
-	return spec;
-}
-
-function detectTimeFormat(platform = process.platform) {
-	const format = PLATFORM_TIME_FORMAT[platform];
-	if (!format) {
-		throw new Error(`Unsupported platform "${platform}" for /usr/bin/time`);
-	}
-	return format;
-}
-
-export function parseTimeOutput(stderr, format) {
-	return getTimeFormatSpec(format).parse(stderr);
+	return spec.parse(stderr);
 }
 
 function parseTimingReport(stderr) {
@@ -335,7 +304,7 @@ function runCheck(opts, binary, label) {
 	if (opts.gogc !== null) env.GOGC = String(opts.gogc);
 	else delete env.GOGC;
 
-	const timeFormat = getTimeFormatSpec(opts.resolvedTimeFormat);
+	const timeFormat = TIME_FORMATS[opts.resolvedTimeFormat];
 	const timeArgs = [timeFormat.flag, binary, ...lintaiArgs];
 	const startNs = process.hrtime.bigint();
 	const res = spawnSync("/usr/bin/time", timeArgs, {
@@ -521,7 +490,11 @@ function main() {
 	const baseline = describeBinary("--baseline-bin", opts.baselineBin);
 	const candidate = describeBinary("--candidate-bin", opts.candidateBin);
 
-	const resolvedTimeFormat = detectTimeFormat(process.platform);
+	const resolvedTimeFormat =
+		process.platform === "darwin" ? "bsd" : process.platform === "linux" ? "gnu" : null;
+	if (!resolvedTimeFormat) {
+		throw new Error(`Unsupported platform "${process.platform}" for /usr/bin/time`);
+	}
 	mkdirSync(opts.outDir, { recursive: true });
 
 	const workDir = opts.workDir

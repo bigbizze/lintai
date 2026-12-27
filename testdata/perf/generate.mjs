@@ -626,8 +626,7 @@ const WORKLOAD_GENERATORS = new Map([
 export const WORKLOADS = Object.freeze([...WORKLOAD_GENERATORS.keys()]);
 export const DEFAULT_WORKLOAD = WORKLOADS[0];
 
-export function normalizeWorkload(name) {
-	if (name === undefined || name === null || name === "") return DEFAULT_WORKLOAD;
+export function normalizeWorkload(name = DEFAULT_WORKLOAD) {
 	const canonical = String(name);
 	if (!WORKLOAD_GENERATORS.has(canonical)) {
 		throw new Error(`Unknown workload "${name}". Expected one of: ${WORKLOADS.join(", ")}`);
@@ -648,12 +647,9 @@ function parseCliArgs(argv) {
 		strict: true,
 		allowPositionals: true,
 		options: {
-			workload: { type: "string" },
+			workload: { type: "string", default: DEFAULT_WORKLOAD },
 		},
 	});
-	if (values.workload === "") {
-		throw new Error("--workload requires a value");
-	}
 	if (positionals.length !== 1) {
 		throw new Error(
 			`Usage: node testdata/perf/generate.mjs <output-dir> [--workload ${WORKLOADS.join("|")}]`,
@@ -661,7 +657,7 @@ function parseCliArgs(argv) {
 	}
 	return {
 		outArg: positionals[0],
-		workload: values.workload !== undefined ? normalizeWorkload(values.workload) : DEFAULT_WORKLOAD,
+		workload: values.workload,
 	};
 }
 

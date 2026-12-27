@@ -171,6 +171,29 @@ test("computeDeltas computes even-pair median, min, and max under linear drift",
 	assert.deepEqual(deltas.max_rss_mib_delta, { median: -17.5, min: -25, max: -10 });
 });
 
+test("computeDeltas returns null for percentage fields when any pair has a zero baseline", () => {
+	const pairs = [
+		{
+			index: 1,
+			order: ["baseline", "candidate"],
+			baseline: makeMetrics({ real: 1.0, user: 1.0, sys: 0, rssMiB: 100 }),
+			candidate: makeMetrics({ real: 0.9, user: 0.9, sys: 0.1, rssMiB: 90 }),
+		},
+		{
+			index: 2,
+			order: ["candidate", "baseline"],
+			baseline: makeMetrics({ real: 2.0, user: 2.0, sys: 0.5, rssMiB: 120 }),
+			candidate: makeMetrics({ real: 1.8, user: 1.8, sys: 0.4, rssMiB: 100 }),
+		},
+	];
+
+	const deltas = computeDeltas(pairs);
+	assert.equal(deltas.sys_s_pct, null);
+	assert.deepEqual(deltas.real_s_pct, { median: -10, min: -10, max: -10 });
+	assert.deepEqual(deltas.user_s_pct, { median: -10, min: -10, max: -10 });
+	assert.deepEqual(deltas.max_rss_mib_delta, { median: -15, min: -20, max: -10 });
+});
+
 test("parseArgs validates required options, defaults, and strict errors", () => {
 	const opts = parseArgs([
 		"--baseline-bin",
@@ -217,7 +240,7 @@ test("parseArgs validates required options, defaults, and strict errors", () => 
 	assert.throws(() => parseArgs([...base, "--gogc", "abc"]), /--gogc must be/);
 	assert.throws(() => parseArgs([...base, "--workload", "nope"]), /Unknown workload/);
 	assert.throws(() => parseArgs([...base, "--workload"]), /--workload.*argument missing/);
-	assert.throws(() => parseArgs([...base, "--workload", ""]), /--workload requires a value/);
+	assert.throws(() => parseArgs([...base, "--workload", ""]), /Unknown workload/);
 	assert.throws(() => parseArgs(["--unknown-flag"]), /Unknown option/);
 });
 
