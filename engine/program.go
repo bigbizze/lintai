@@ -122,7 +122,7 @@ type rulePlan struct {
 }
 
 func evaluateProgram(base factstore.ReadOnlyFactStore, catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym]ast.Decl, anchors map[string]facts.AnchorSupport, reportable map[facts.Predicate]map[string]struct{}, namespaces []string, output runtime.ProgramOutput, report, expectNonEmpty []string, options evalOptions) ([]violation, *phaseError) {
-	plan, perr := prepareProgram(catalog, schemaDecls, nil, namespaces, output, report, nil, expectNonEmpty, nil)
+	plan, perr := prepareProgram(catalog, schemaDecls, nil, namespaces, output, report, nil, expectNonEmpty, nil, false)
 	if perr != nil {
 		return nil, perr
 	}
@@ -132,11 +132,7 @@ func evaluateProgram(base factstore.ReadOnlyFactStore, catalog []parse.SourceUni
 // prepareProgram compiles a generated program. reportConfig lists the
 // reported predicates that are configuration predicates; each one is also in
 // report.
-func prepareProgram(catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym]ast.Decl, graph *catalogGraph, namespaces []string, output runtime.ProgramOutput, report, reportConfig, expectNonEmpty []string, suppressionDeclarations []runtime.SuppressionDeclaration) (*rulePlan, *phaseError) {
-	return prepareProgramWithVirtual(catalog, schemaDecls, graph, namespaces, output, report, reportConfig, expectNonEmpty, suppressionDeclarations, false)
-}
-
-func prepareProgramWithVirtual(catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym]ast.Decl, graph *catalogGraph, namespaces []string, output runtime.ProgramOutput, report, reportConfig, expectNonEmpty []string, suppressionDeclarations []runtime.SuppressionDeclaration, enableVirtual bool) (*rulePlan, *phaseError) {
+func prepareProgram(catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym]ast.Decl, graph *catalogGraph, namespaces []string, output runtime.ProgramOutput, report, reportConfig, expectNonEmpty []string, suppressionDeclarations []runtime.SuppressionDeclaration, enableVirtual bool) (*rulePlan, *phaseError) {
 	unit, err := parse.Unit(strings.NewReader(splitConstantTerminators(output.Text)))
 	if err != nil {
 		return nil, failPhase("program_parse", "%v", err)
@@ -484,24 +480,15 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 			if !ok {
 				return nil, failPhase("evaluation", "shared unit %s input is unavailable", unitID)
 			}
-			if input.virtual {
-				if input.graph == nil && slices.Contains(plan.private.directUnitIDs, unitID) {
-					return nil, failPhase("evaluation", "shared unit %s graph is unavailable", unitID)
-				}
+			if input.virtual != nil {
 				for sym := range input.predicates {
-					if _, needed := plan.private.sharedPredicates[sym]; !needed {
-						continue
-					}
 					if err := reads.reserveVirtual(sym); err != nil {
 						return nil, failPhase("evaluation", "%v", err)
 					}
 					if virtualGraphs == nil {
 						virtualGraphs = make(map[ast.PredicateSym]virtualGraphBinding, len(plan.private.virtualPredicates))
 					}
-					virtualGraphs[sym] = virtualGraphBinding{
-						graph:       input.graph,
-						orientation: input.orientation,
-					}
+					virtualGraphs[sym] = *input.virtual
 				}
 				continue
 			}

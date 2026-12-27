@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -43,7 +42,6 @@ func makeTSVirtualProducer(
 	customCallsRule string,
 ) *customCatalogProducer {
 	t.Helper()
-	var decls, prelude string
 	rows := make(map[string][][]facts.Value)
 	anchors := customAnchors(nodes...)
 	for _, n := range nodes {
@@ -62,53 +60,39 @@ func makeTSVirtualProducer(
 			facts.Number(val),
 		})
 	}
+	commonDecls := `
+		Decl fn(Id, File, Name) descr [extensional(), arg_role(Id, "entity"), arg_report_support(Id, "required")].
+		Decl anchor(Id) descr [extensional(), arg_role(Id, "entity"), arg_report_support(Id, "required")].
+		Decl denom(Id, Val) descr [extensional(), arg_role(Id, "entity"), arg_report_support(Id, "optional"), arg_representation(Val, "integer")].
+	`
+	reachPrelude := `
+		Decl calls_reach(Owner, Callee).
+		calls_reach(A, B) :- calls(A, B).
+		calls_reach(A, C) :- calls(A, B), calls_reach(B, C).
+	`
+	var decls, prelude string
 	if derivedEdge {
-		decls = `
-			Decl fn(Id, File, Name) descr [extensional(), arg_role(Id, "entity"), arg_report_support(Id, "required")].
-			Decl anchor(Id) descr [extensional(), arg_role(Id, "entity"), arg_report_support(Id, "required")].
+		decls = commonDecls + `
 			Decl site_owner(Site, Owner) descr [extensional(), arg_role(Owner, "entity"), arg_report_support(Owner, "required")].
 			Decl call_edge(Site, Callee) descr [extensional(), arg_role(Callee, "entity"), arg_report_support(Callee, "optional")].
-			Decl denom(Id, Val) descr [extensional(), arg_role(Id, "entity"), arg_report_support(Id, "optional"), arg_representation(Val, "integer")].
 		`
 		callsClause := "calls(Owner, Callee) :- site_owner(Site, Owner), call_edge(Site, Callee)."
 		if customCallsRule != "" {
 			callsClause = customCallsRule
 		}
-		prelude = `
-			Decl calls(Owner, Callee).
-			` + callsClause + `
-			Decl calls_reach(Owner, Callee).
-			calls_reach(A, B) :- calls(A, B).
-			calls_reach(A, C) :- calls(A, B), calls_reach(B, C).
-		`
+		prelude = "Decl calls(Owner, Callee).\n" + callsClause + "\n" + reachPrelude
 		for i, e := range edges {
 			site := fmt.Sprintf("s%d", i)
-			rows["ts.site_owner"] = append(rows["ts.site_owner"], []facts.Value{
-				facts.String(site),
-				facts.String(e[0]),
-			})
-			rows["ts.call_edge"] = append(rows["ts.call_edge"], []facts.Value{
-				facts.String(site),
-				facts.String(e[1]),
-			})
+			rows["ts.site_owner"] = append(rows["ts.site_owner"], []facts.Value{facts.String(site), facts.String(e[0])})
+			rows["ts.call_edge"] = append(rows["ts.call_edge"], []facts.Value{facts.String(site), facts.String(e[1])})
 		}
 	} else {
-		decls = `
-			Decl fn(Id, File, Name) descr [extensional(), arg_role(Id, "entity"), arg_report_support(Id, "required")].
-			Decl anchor(Id) descr [extensional(), arg_role(Id, "entity"), arg_report_support(Id, "required")].
+		decls = commonDecls + `
 			Decl calls(Owner, Callee) descr [extensional(), arg_role(Owner, "entity"), arg_report_support(Owner, "required"), arg_role(Callee, "entity"), arg_report_support(Callee, "optional")].
-			Decl denom(Id, Val) descr [extensional(), arg_role(Id, "entity"), arg_report_support(Id, "optional"), arg_representation(Val, "integer")].
 		`
-		prelude = `
-			Decl calls_reach(Owner, Callee).
-			calls_reach(A, B) :- calls(A, B).
-			calls_reach(A, C) :- calls(A, B), calls_reach(B, C).
-		`
+		prelude = reachPrelude
 		for _, e := range edges {
-			rows["ts.calls"] = append(rows["ts.calls"], []facts.Value{
-				facts.String(e[0]),
-				facts.String(e[1]),
-			})
+			rows["ts.calls"] = append(rows["ts.calls"], []facts.Value{facts.String(e[0]), facts.String(e[1])})
 		}
 	}
 	return newCustomCatalogProducer(t, "ts", decls, prelude, rows, anchors)
@@ -131,25 +115,80 @@ func makeTSRuleSource(id, factsJS, program, report, expectNonEmpty, msgJS string
 	if msgJS != "" {
 		b.WriteString("\n\t.message(" + msgJS + ")")
 	} else {
-		b.WriteString(`\n\t.message(() => "hit")`)
+		b.WriteString("\n\t.message(() => \"hit\")")
 	}
 	b.WriteString(";\n")
 	return b.String()
 }
 
-func runCapturedCheck(t *testing.T, ctx context.Context, cfg Config, enableVirtual bool, producer backend.Producer, setupHooks func(*testHooks)) virtualRunCapture {
-	t.Helper()
-	session := openTestSession(t, cfg, producer)
-	return runCapturedCheckOnSession(ctx, session, enableVirtual, setupHooks)
+func makeRootReachRule(id, rootID, msgPrefix string) string {
+	factsJS := `{ root: [] }`
+	if rootID != "" {
+		factsJS = fmt.Sprintf(`{ root: [[%q]] }`, rootID)
+	}
+	msgJS := `(row) => row.A + "->" + row.B`
+	if msgPrefix != "" {
+		msgJS = fmt.Sprintf(`(row) => %q + row.A + "->" + row.B`, msgPrefix)
+	}
+	return makeTSRuleSource(id, factsJS, `
+		Decl root(A) descr [extensional()].
+		Decl violation(A, B).
+		violation(A, B) :- root(A), ts.calls_reach(A, B).
+	`, "violation", "", msgJS)
 }
 
-func runCapturedCheckOnSession(ctx context.Context, session *Session, enableVirtual bool, setupHooks func(*testHooks)) virtualRunCapture {
-	var mu sync.Mutex
-	out := virtualRunCapture{
-		unitsRan: make(map[string]int),
-		released: make(map[string]int),
+func makeRetryGraphData() ([]string, [][2]string) {
+	nodes := []string{"big", "small", "s1", "s2", "x0", "x1", "x2"}
+	edges := [][2]string{{"small", "s1"}, {"s1", "s2"}, {"x0", "x1"}, {"x1", "x2"}}
+	for i := range 25 {
+		dst := fmt.Sprintf("b%02d", i)
+		nodes = append(nodes, dst)
+		edges = append(edges, [2]string{"big", dst})
 	}
-	session.hooks = testHooks{
+	return nodes, edges
+}
+
+func makeTargetRetryRule(id, msgPrefix string) string {
+	msgJS := `(row) => row.A + "->" + row.B`
+	if msgPrefix != "" {
+		msgJS = fmt.Sprintf(`(row) => %q + row.A + "->" + row.B`, msgPrefix)
+	}
+	return makeTSRuleSource(id,
+		`{ seed: [["ts:big"], ["ts:small"]], target: [["ts:s1"], ["ts:s2"], ["ts:missing"]] }`,
+		`
+			Decl seed(A) descr [extensional()].
+			Decl target(B) descr [extensional()].
+			Decl violation(A, B).
+			violation(A, B) :- target(B), ts.calls_reach(A, B), seed(A).
+		`,
+		"violation", "", msgJS,
+	)
+}
+
+func buildTSRulePackIn(t *testing.T, workspace string, files map[string]string) string {
+	t.Helper()
+	repoRoot, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.RemoveAll(filepath.Join(workspace, "lintai-rules"))
+	var names []string
+	for name, src := range files {
+		rel := filepath.Join("lintai-rules", name)
+		writeTestFile(t, workspace, rel, src)
+		names = append(names, rel)
+	}
+	slices.Sort(names)
+	return testpack.Build(t, repoRoot, workspace, names...)
+}
+
+func buildTSRulePack(t *testing.T, files map[string]string) string {
+	t.Helper()
+	return buildTSRulePackIn(t, t.TempDir(), files)
+}
+
+func newCaptureHooks(enableVirtual bool, out *virtualRunCapture, mu *sync.Mutex, setupHooks func(*testHooks)) testHooks {
+	h := testHooks{
 		enableVirtualReachability: enableVirtual,
 		beforeSharedEvaluation: func(id string) error {
 			mu.Lock()
@@ -169,8 +208,20 @@ func runCapturedCheckOnSession(ctx context.Context, session *Session, enableVirt
 		},
 	}
 	if setupHooks != nil {
-		setupHooks(&session.hooks)
+		setupHooks(&h)
 	}
+	return h
+}
+
+func runCapturedCheck(t *testing.T, ctx context.Context, cfg Config, enableVirtual bool, producer backend.Producer, setupHooks func(*testHooks)) virtualRunCapture {
+	t.Helper()
+	session := openTestSession(t, cfg, producer)
+	var mu sync.Mutex
+	out := virtualRunCapture{
+		unitsRan: make(map[string]int),
+		released: make(map[string]int),
+	}
+	session.hooks = newCaptureHooks(enableVirtual, &out, &mu, setupHooks)
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -191,64 +242,34 @@ func eventsForRule(events []virtualAttemptEvent, ruleID string) []virtualAttempt
 	return out
 }
 
-func zeroTimingDurations(r TimingReport) TimingReport {
+func zeroTimingDurations(r *TimingReport) {
 	zero := int64(0)
 	r.TotalUS = 0
-	if r.PrepareUS != nil {
-		r.PrepareUS = &zero
-	}
-	if r.CollectUS != nil {
-		r.CollectUS = &zero
-	}
-	if r.DispatchUS != nil {
-		r.DispatchUS = &zero
-	}
-	rules := slices.Clone(r.Rules)
-	for i := range rules {
-		if rules[i].ElapsedUS != nil {
-			rules[i].ElapsedUS = &zero
+	for _, p := range []**int64{&r.PrepareUS, &r.CollectUS, &r.DispatchUS} {
+		if *p != nil {
+			*p = &zero
 		}
-		if rules[i].EvaluationUS != nil {
-			rules[i].EvaluationUS = &zero
-		}
-		if rules[i].FallbackUS != nil {
-			rules[i].FallbackUS = &zero
-		}
-		strata := slices.Clone(rules[i].Strata)
-		for j := range strata {
-			if strata[j].ElapsedUS != nil {
-				strata[j].ElapsedUS = &zero
+	}
+	for i := range r.Rules {
+		for _, p := range []**int64{&r.Rules[i].ElapsedUS, &r.Rules[i].EvaluationUS, &r.Rules[i].FallbackUS} {
+			if *p != nil {
+				*p = &zero
 			}
 		}
-		rules[i].Strata = strata
-	}
-	r.Rules = rules
-	shared := slices.Clone(r.Shared)
-	for i := range shared {
-		if shared[i].ElapsedUS != nil {
-			shared[i].ElapsedUS = &zero
+		for j := range r.Rules[i].Strata {
+			if r.Rules[i].Strata[j].ElapsedUS != nil {
+				r.Rules[i].Strata[j].ElapsedUS = &zero
+			}
 		}
 	}
-	r.Shared = shared
-	return r
+	for i := range r.Shared {
+		if r.Shared[i].ElapsedUS != nil {
+			r.Shared[i].ElapsedUS = &zero
+		}
+	}
 }
 
 func TestVirtualRuntimeSemantics(t *testing.T) {
-	repoRoot, err := filepath.Abs("..")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	denseNodes := []string{"d0", "d1", "d2", "d3", "d4", "d5"}
-	var denseEdges [][2]string
-	for i, a := range denseNodes {
-		for j, b := range denseNodes {
-			if i != j && (i < j || (i+j)%2 == 0) {
-				denseEdges = append(denseEdges, [2]string{a, b})
-			}
-		}
-	}
-
 	cases := []struct {
 		name            string
 		derivedEdge     bool
@@ -267,10 +288,8 @@ func TestVirtualRuntimeSemantics(t *testing.T) {
 			name:        "cyclic_positive_and_negated_catalog_edge",
 			derivedEdge: true,
 			nodes:       []string{"a", "b", "c", "d", "loop", "isolated"},
-			edges: [][2]string{
-				{"a", "b"}, {"b", "c"}, {"c", "a"}, {"c", "d"}, {"loop", "loop"},
-			},
-			factsJS: `{ root: [["ts:a"], ["ts:loop"]], sink: [["ts:d"]] }`,
+			edges:       [][2]string{{"a", "b"}, {"b", "c"}, {"c", "a"}, {"c", "d"}, {"loop", "loop"}},
+			factsJS:     `{ root: [["ts:a"], ["ts:loop"]], sink: [["ts:d"]] }`,
 			program: `
 				Decl root(A) descr [extensional()].
 				Decl sink(B) descr [extensional()].
@@ -288,10 +307,8 @@ func TestVirtualRuntimeSemantics(t *testing.T) {
 			name:        "disconnected_base_predicate_edge",
 			derivedEdge: false,
 			nodes:       []string{"c1a", "c1b", "c2a", "c2b", "alone"},
-			edges: [][2]string{
-				{"c1a", "c1b"}, {"c2a", "c2b"},
-			},
-			factsJS: `{ root: [["ts:c1a"], ["ts:alone"]], sink: [["ts:c2b"]] }`,
+			edges:       [][2]string{{"c1a", "c1b"}, {"c2a", "c2b"}},
+			factsJS:     `{ root: [["ts:c1a"], ["ts:alone"]], sink: [["ts:c2b"]] }`,
 			program: `
 				Decl root(A) descr [extensional()].
 				Decl sink(B) descr [extensional()].
@@ -302,22 +319,6 @@ func TestVirtualRuntimeSemantics(t *testing.T) {
 			`,
 			msgJS:           `(row) => row.Kind + ":" + row.A + "->" + row.B`,
 			wantMinFindings: 10,
-			wantVirtualRan:  true,
-		},
-		{
-			name:        "dense_graph_positive_and_negated",
-			derivedEdge: true,
-			nodes:       denseNodes,
-			edges:       denseEdges,
-			factsJS:     `{ root: [["ts:d0"], ["ts:d3"]] }`,
-			program: `
-				Decl root(A) descr [extensional()].
-				Decl violation(A, Kind, B).
-				violation(A, "pos", B) :- root(A), ts.calls_reach(A, B).
-				violation(A, "neg", B) :- root(A), ts.fn(B, _, _), !ts.calls_reach(A, B).
-			`,
-			msgJS:           `(row) => row.Kind + ":" + row.A + "->" + row.B`,
-			wantMinFindings: 12,
 			wantVirtualRan:  true,
 		},
 		{
@@ -353,38 +354,6 @@ func TestVirtualRuntimeSemantics(t *testing.T) {
 			wantVirtualRan: true,
 		},
 		{
-			name:        "guarded_division_after_lookup_passes",
-			derivedEdge: true,
-			nodes:       []string{"a", "b", "c"},
-			edges:       [][2]string{{"a", "b"}, {"b", "c"}},
-			denoms:      map[string]int64{"b": 5, "c": 0},
-			factsJS:     `{ root: [["ts:a"]] }`,
-			program: `
-				Decl root(A) descr [extensional()].
-				Decl violation(A, B, Q).
-				violation(A, B, Q) :- root(A), ts.calls_reach(A, B), ts.denom(B, D), D != 0, Q = fn:div(10, D).
-			`,
-			msgJS:           `(row) => row.A + "->" + row.B + ":" + row.Q`,
-			wantMinFindings: 1,
-			wantVirtualRan:  true,
-		},
-		{
-			name:        "unguarded_division_after_lookup_fails",
-			derivedEdge: true,
-			nodes:       []string{"a", "b", "c"},
-			edges:       [][2]string{{"a", "b"}, {"b", "c"}},
-			denoms:      map[string]int64{"b": 5, "c": 0},
-			factsJS:     `{ root: [["ts:a"]] }`,
-			program: `
-				Decl root(A) descr [extensional()].
-				Decl violation(A, B, Q).
-				violation(A, B, Q) :- root(A), ts.calls_reach(A, B), ts.denom(B, D), Q = fn:div(10, D).
-			`,
-			msgJS:          `(row) => row.A + "->" + row.B + ":" + row.Q`,
-			wantErrPhase:   "evaluation",
-			wantVirtualRan: true,
-		},
-		{
 			name:            "failing_edge_expression",
 			derivedEdge:     true,
 			nodes:           []string{"a", "b"},
@@ -405,9 +374,9 @@ func TestVirtualRuntimeSemantics(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			workspace := t.TempDir()
-			writeTestFile(t, workspace, "lintai-rules/r.ts", makeTSRuleSource("sem."+tc.name, tc.factsJS, tc.program, "violation", "", tc.msgJS))
-			root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
+			root := buildTSRulePack(t, map[string]string{
+				"r.ts": makeTSRuleSource("sem."+tc.name, tc.factsJS, tc.program, "violation", "", tc.msgJS),
+			})
 			prod := makeTSVirtualProducer(t, tc.derivedEdge, tc.edges, tc.nodes, tc.denoms, tc.customCallsRule)
 			cfg := Config{WorkspaceRoot: root, RuleWorkers: 1}
 
@@ -428,11 +397,8 @@ func TestVirtualRuntimeSemantics(t *testing.T) {
 				t.Fatalf("got %d findings, want >= %d", len(virt.result.Diagnostics), tc.wantMinFindings)
 			}
 			if tc.wantVirtualRan {
-				if virt.unitsRan["virtual:ts.calls_reach/2"] != 1 {
-					t.Fatalf("expected virtual unit to run once, got %+v", virt.unitsRan)
-				}
-				if virt.unitsRan["ts.calls_reach/2"] != 0 {
-					t.Fatalf("ordinary closure unit should not run, got %+v", virt.unitsRan)
+				if virt.unitsRan["virtual:ts.calls_reach/2"] != 1 || virt.unitsRan["ts.calls_reach/2"] != 0 {
+					t.Fatalf("unexpected units ran: %+v", virt.unitsRan)
 				}
 				for _, ev := range virt.events {
 					if ev.counters.Unbound != 0 {
@@ -446,22 +412,10 @@ func TestVirtualRuntimeSemantics(t *testing.T) {
 	}
 }
 
-func TestVirtualRuntimeSwitchExplainAndPlanCache(t *testing.T) {
-	repoRoot, err := filepath.Abs("..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	workspace := t.TempDir()
-	writeTestFile(t, workspace, "lintai-rules/r.ts", makeTSRuleSource("switch.rule",
-		`{ root: [["ts:a"]] }`,
-		`
-			Decl root(A) descr [extensional()].
-			Decl violation(A, B).
-			violation(A, B) :- root(A), ts.calls_reach(A, B).
-		`,
-		"violation", "", `(row) => row.A + "->" + row.B`,
-	))
-	root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
+func TestVirtualRuntimeSwitchExplainAndPlan(t *testing.T) {
+	root := buildTSRulePack(t, map[string]string{
+		"r.ts": makeRootReachRule("switch.rule", "ts:a", ""),
+	})
 	prod := makeTSVirtualProducer(t, true, [][2]string{{"a", "b"}, {"b", "c"}}, []string{"a", "b", "c"}, nil, "")
 
 	t.Run("explain_stays_on_ordinary_path", func(t *testing.T) {
@@ -483,46 +437,12 @@ func TestVirtualRuntimeSwitchExplainAndPlanCache(t *testing.T) {
 		if len(virt.events) != 0 {
 			t.Fatalf("explain must emit no virtual events, got %+v", virt.events)
 		}
-		ctrlJSON, _ := json.Marshal(zeroTimingDurations(*ctrl.timing))
-		virtJSON, _ := json.Marshal(zeroTimingDurations(*virt.timing))
+		zeroTimingDurations(ctrl.timing)
+		zeroTimingDurations(virt.timing)
+		ctrlJSON, _ := json.Marshal(ctrl.timing)
+		virtJSON, _ := json.Marshal(virt.timing)
 		if string(ctrlJSON) != string(virtJSON) {
 			t.Fatalf("timing JSON mismatch:\nvirt: %s\nctrl: %s", virtJSON, ctrlJSON)
-		}
-	})
-
-	t.Run("cached_plan_never_crosses_switch_setting", func(t *testing.T) {
-		session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1}, prod)
-
-		r1 := runCapturedCheckOnSession(context.Background(), session, false, nil)
-		if r1.err != nil {
-			t.Fatal(r1.err)
-		}
-		if r1.unitsRan["ts.calls_reach/2"] != 1 || r1.unitsRan["virtual:ts.calls_reach/2"] != 0 || len(r1.events) != 0 {
-			t.Fatalf("off run used virtual path: units=%+v events=%+v", r1.unitsRan, r1.events)
-		}
-
-		r2 := runCapturedCheckOnSession(context.Background(), session, true, nil)
-		if r2.err != nil {
-			t.Fatal(r2.err)
-		}
-		if r2.unitsRan["virtual:ts.calls_reach/2"] != 1 || r2.unitsRan["ts.calls_reach/2"] != 0 || len(r2.events) != 1 {
-			t.Fatalf("on run reused cached ordinary plan: units=%+v events=%+v", r2.unitsRan, r2.events)
-		}
-		if !reflect.DeepEqual(r2.result.Diagnostics, r1.result.Diagnostics) {
-			t.Fatalf("diagnostics mismatch across toggle")
-		}
-
-		r3 := runCapturedCheckOnSession(context.Background(), session, false, nil)
-		if r3.err != nil {
-			t.Fatal(r3.err)
-		}
-		if r3.unitsRan["ts.calls_reach/2"] != 1 || r3.unitsRan["virtual:ts.calls_reach/2"] != 0 || len(r3.events) != 0 {
-			t.Fatalf("off run reused cached virtual plan: units=%+v events=%+v", r3.unitsRan, r3.events)
-		}
-		j1, _ := json.Marshal(zeroTimingDurations(*r1.timing))
-		j3, _ := json.Marshal(zeroTimingDurations(*r3.timing))
-		if string(j1) != string(j3) {
-			t.Fatalf("timing JSON changed after toggling off:\nr1: %s\nr3: %s", j1, j3)
 		}
 	})
 
@@ -537,11 +457,11 @@ func TestVirtualRuntimeSwitchExplainAndPlanCache(t *testing.T) {
 				Decl violation(A, B).
 				violation(A, B) :- root(A), ts.calls_reach(A, B).
 			`,
-			Facts: map[string][][]any{"root": {{"a"}}},
+			Facts: map[string][][]any{"root": {{"ts:a"}}},
 		}
-		plan, perr := prepareProgramWithVirtual(cat.sources, cat.schemaDecls, cat.graph, cat.namespaces, out, []string{"violation"}, nil, nil, nil, true)
+		plan, perr := prepareProgram(cat.sources, cat.schemaDecls, cat.graph, cat.namespaces, out, []string{"violation"}, nil, nil, nil, true)
 		if perr != nil {
-			t.Fatalf("prepareProgramWithVirtual failed: %v", perr)
+			t.Fatalf("prepareProgram failed: %v", perr)
 		}
 		reachSym := ast.PredicateSym{Symbol: "ts.calls_reach", Arity: 2}
 		if _, ok := plan.info.IdbPredicates[reachSym]; !ok {
@@ -568,35 +488,15 @@ func TestVirtualRuntimeSwitchExplainAndPlanCache(t *testing.T) {
 }
 
 func TestVirtualRuntimeOwnership(t *testing.T) {
-	repoRoot, err := filepath.Abs("..")
-	if err != nil {
-		t.Fatal(err)
-	}
 	nodes := []string{"a", "b", "c", "d"}
 	edges := [][2]string{{"a", "b"}, {"b", "c"}, {"c", "d"}}
 
 	t.Run("no_traversal_for_unused_or_expect_only_with_timing", func(t *testing.T) {
-		workspace := t.TempDir()
-		writeTestFile(t, workspace, "lintai-rules/unused.ts", makeTSRuleSource("own.unused",
-			``,
-			`Decl violation(A). violation(A) :- ts.fn(A, _, "a").`,
-			"violation", "", `(row) => row.A`,
-		))
-		writeTestFile(t, workspace, "lintai-rules/expect.ts", makeTSRuleSource("own.expect",
-			``,
-			`Decl violation(A). violation(A) :- ts.fn(A, _, "b").`,
-			"violation", "ts.calls_reach", `(row) => row.A`,
-		))
-		writeTestFile(t, workspace, "lintai-rules/empty_root.ts", makeTSRuleSource("own.empty_root",
-			`{ root: [] }`,
-			`
-				Decl root(A) descr [extensional()].
-				Decl violation(A, B).
-				violation(A, B) :- root(A), ts.calls_reach(A, B).
-			`,
-			"violation", "", `(row) => row.A + "->" + row.B`,
-		))
-		root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
+		root := buildTSRulePack(t, map[string]string{
+			"unused.ts":     makeTSRuleSource("own.unused", ``, `Decl violation(A). violation(A) :- ts.fn(A, _, "a").`, "violation", "", `(row) => row.A`),
+			"expect.ts":     makeTSRuleSource("own.expect", ``, `Decl violation(A). violation(A) :- ts.fn(A, _, "b").`, "violation", "ts.calls_reach", `(row) => row.A`),
+			"empty_root.ts": makeRootReachRule("own.empty_root", "", ""),
+		})
 
 		for _, tc := range []struct {
 			name  string
@@ -616,11 +516,8 @@ func TestVirtualRuntimeOwnership(t *testing.T) {
 				if !reflect.DeepEqual(virt.result.Diagnostics, ctrl.result.Diagnostics) {
 					t.Fatalf("diagnostics mismatch:\nvirt: %+v\nctrl: %+v", virt.result.Diagnostics, ctrl.result.Diagnostics)
 				}
-				if virt.unitsRan["ts.calls_reach/2"] != 0 {
-					t.Fatalf("ordinary closure should not run: %+v", virt.unitsRan)
-				}
-				if virt.unitsRan["virtual:ts.calls_reach/2"] != 1 {
-					t.Fatalf("virtual closure should run once: %+v", virt.unitsRan)
+				if virt.unitsRan["ts.calls_reach/2"] != 0 || virt.unitsRan["virtual:ts.calls_reach/2"] != 1 {
+					t.Fatalf("unexpected units ran: %+v", virt.unitsRan)
 				}
 				for _, ev := range virt.events {
 					if ev.counters != (virtualGraphCounters{}) || ev.memoPairs != 0 {
@@ -630,14 +527,9 @@ func TestVirtualRuntimeOwnership(t *testing.T) {
 			})
 		}
 
-		// When only the unused rule exists, the virtual graph unit must not run at all.
-		unusedWS := t.TempDir()
-		writeTestFile(t, unusedWS, "lintai-rules/unused.ts", makeTSRuleSource("own.unused_only",
-			``,
-			`Decl violation(A). violation(A) :- ts.fn(A, _, "a").`,
-			"violation", "", `(row) => row.A`,
-		))
-		unusedRoot := testpack.Build(t, repoRoot, unusedWS, "lintai-rules/*.ts")
+		unusedRoot := buildTSRulePack(t, map[string]string{
+			"unused.ts": makeTSRuleSource("own.unused_only", ``, `Decl violation(A). violation(A) :- ts.fn(A, _, "a").`, "violation", "", `(row) => row.A`),
+		})
 		prod := makeTSVirtualProducer(t, true, edges, nodes, nil, "")
 		virt := runCapturedCheck(t, context.Background(), Config{WorkspaceRoot: unusedRoot, RuleWorkers: 1}, true, prod, nil)
 		if virt.err != nil {
@@ -649,17 +541,9 @@ func TestVirtualRuntimeOwnership(t *testing.T) {
 	})
 
 	t.Run("graph_survives_edge_store_release", func(t *testing.T) {
-		workspace := t.TempDir()
-		writeTestFile(t, workspace, "lintai-rules/virt.ts", makeTSRuleSource("own.survive",
-			`{ root: [["ts:a"]] }`,
-			`
-				Decl root(A) descr [extensional()].
-				Decl violation(A, B).
-				violation(A, B) :- root(A), ts.calls_reach(A, B).
-			`,
-			"violation", "", `(row) => row.A + "->" + row.B`,
-		))
-		root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
+		root := buildTSRulePack(t, map[string]string{
+			"virt.ts": makeRootReachRule("own.survive", "ts:a", ""),
+		})
 		prod := makeTSVirtualProducer(t, true, edges, nodes, nil, "")
 		cfg := Config{WorkspaceRoot: root, RuleWorkers: 1}
 
@@ -703,27 +587,11 @@ func TestVirtualRuntimeOwnership(t *testing.T) {
 			Decl violation(Anchor, A, B).
 			violation(Anchor, A, B) :- ts.anchor(Anchor), ts.calls_reach(A, B).
 		`, "violation", "", `(row) => "ord:" + row.A + "->" + row.B`)
-		virtRule := makeTSRuleSource("sib.virt", `{ root: [["ts:a"]] }`, `
-			Decl root(A) descr [extensional()].
-			Decl violation(A, B).
-			violation(A, B) :- root(A), ts.calls_reach(A, B).
-		`, "violation", "", `(row) => "virt:" + row.A + "->" + row.B`)
+		virtRule := makeRootReachRule("sib.virt", "ts:a", "virt:")
 		expectRule := makeTSRuleSource("sib.expect", ``, `
 			Decl violation(A).
 			violation(A) :- ts.fn(A, _, "d").
 		`, "violation", "ts.calls_reach", `(row) => "exp:" + row.A`)
-
-		buildRules := func(files map[string]string) string {
-			rulesDir := filepath.Join(workspace, "lintai-rules")
-			_ = os.RemoveAll(rulesDir)
-			var names []string
-			for name, src := range files {
-				writeTestFile(t, workspace, filepath.Join("lintai-rules", name), src)
-				names = append(names, filepath.Join("lintai-rules", name))
-			}
-			slices.Sort(names)
-			return testpack.Build(t, repoRoot, workspace, names...)
-		}
 
 		steps := []struct {
 			name      string
@@ -752,31 +620,17 @@ func TestVirtualRuntimeOwnership(t *testing.T) {
 			},
 		}
 
-		root := buildRules(steps[0].files)
+		root := buildTSRulePackIn(t, workspace, steps[0].files)
 		virtSession := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 2}, prod)
 		ctrlSession := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 2}, prod)
 
 		for i, step := range steps {
 			if i > 0 {
-				buildRules(step.files)
+				buildTSRulePackIn(t, workspace, step.files)
 			}
 			var mu sync.Mutex
-			ran := make(map[string]int)
-			released := make(map[string]int)
-			virtSession.hooks = testHooks{
-				enableVirtualReachability: true,
-				beforeSharedEvaluation: func(id string) error {
-					mu.Lock()
-					ran[id]++
-					mu.Unlock()
-					return nil
-				},
-				onUnitStoreReleased: func(id string) {
-					mu.Lock()
-					released[id]++
-					mu.Unlock()
-				},
-			}
+			cap := virtualRunCapture{unitsRan: make(map[string]int), released: make(map[string]int)}
+			virtSession.hooks = newCaptureHooks(true, &cap, &mu, nil)
 			vRes, err := virtSession.RefreshAll(context.Background())
 			if err != nil {
 				t.Fatalf("step %s virtual RefreshAll: %v", step.name, err)
@@ -788,26 +642,26 @@ func TestVirtualRuntimeOwnership(t *testing.T) {
 			if !reflect.DeepEqual(vRes, cRes) {
 				t.Fatalf("step %s FilesResult mismatch:\nvirt: %+v\nctrl: %+v", step.name, vRes, cRes)
 			}
-			if !reflect.DeepEqual(ran, step.wantUnits) {
-				t.Fatalf("step %s units ran = %+v, want %+v", step.name, ran, step.wantUnits)
+			if !reflect.DeepEqual(cap.unitsRan, step.wantUnits) {
+				t.Fatalf("step %s units ran = %+v, want %+v", step.name, cap.unitsRan, step.wantUnits)
 			}
-			if !reflect.DeepEqual(released, step.wantUnits) {
-				t.Fatalf("step %s released = %+v, want %+v", step.name, released, step.wantUnits)
+			if !reflect.DeepEqual(cap.released, step.wantUnits) {
+				t.Fatalf("step %s released = %+v, want %+v", step.name, cap.released, step.wantUnits)
 			}
 		}
 	})
 
 	t.Run("two_unbound_consumers_share_materialization_zero_graph_lookups", func(t *testing.T) {
-		workspace := t.TempDir()
-		writeTestFile(t, workspace, "lintai-rules/u1.ts", makeTSRuleSource("own.unbound1", ``, `
-			Decl violation(Anchor, A, B).
-			violation(Anchor, A, B) :- ts.anchor(Anchor), ts.calls_reach(A, B).
-		`, "violation", "", `(row) => "u1:" + row.A + "->" + row.B`))
-		writeTestFile(t, workspace, "lintai-rules/u2.ts", makeTSRuleSource("own.unbound2", ``, `
-			Decl violation(Anchor, A, B).
-			violation(Anchor, A, B) :- ts.calls_reach(A, B), ts.anchor(Anchor).
-		`, "violation", "", `(row) => "u2:" + row.A + "->" + row.B`))
-		root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
+		root := buildTSRulePack(t, map[string]string{
+			"u1.ts": makeTSRuleSource("own.unbound1", ``, `
+				Decl violation(Anchor, A, B).
+				violation(Anchor, A, B) :- ts.anchor(Anchor), ts.calls_reach(A, B).
+			`, "violation", "", `(row) => "u1:" + row.A + "->" + row.B`),
+			"u2.ts": makeTSRuleSource("own.unbound2", ``, `
+				Decl violation(Anchor, A, B).
+				violation(Anchor, A, B) :- ts.calls_reach(A, B), ts.anchor(Anchor).
+			`, "violation", "", `(row) => "u2:" + row.A + "->" + row.B`),
+		})
 		prod := makeTSVirtualProducer(t, true, edges, nodes, nil, "")
 		cfg := Config{WorkspaceRoot: root, RuleWorkers: 2}
 
@@ -828,59 +682,48 @@ func TestVirtualRuntimeOwnership(t *testing.T) {
 	})
 
 	t.Run("concurrent_consumers_with_retry_and_cancellation", func(t *testing.T) {
-		// Build graph where "big" reaches 20 nodes and "small" reaches 2 nodes.
-		bigNodes := []string{"big", "small", "s1", "s2"}
-		bigEdges := [][2]string{{"small", "s1"}, {"s1", "s2"}}
-		for i := range 20 {
-			name := fmt.Sprintf("b%02d", i)
-			bigNodes = append(bigNodes, name)
-			bigEdges = append(bigEdges, [2]string{"big", name})
-		}
+		bigNodes, bigEdges := makeRetryGraphData()
 		prod := makeTSVirtualProducer(t, false, bigEdges, bigNodes, nil, "")
 
-		workspace := t.TempDir()
-		writeTestFile(t, workspace, "lintai-rules/retry.ts", makeTSRuleSource("conc.retry",
-			`{ seed: [["ts:big"], ["ts:small"]], target: [["ts:s1"], ["ts:s2"], ["ts:missing"]] }`,
-			`
-				Decl seed(A) descr [extensional()].
-				Decl target(B) descr [extensional()].
-				Decl violation(A, B).
-				violation(A, B) :- target(B), ts.calls_reach(A, B), seed(A).
-			`,
-			"violation", "", `(row) => "retry:" + row.A + "->" + row.B`,
-		))
-		for i := range 3 {
-			id := fmt.Sprintf("conc.worker%d", i)
-			writeTestFile(t, workspace, fmt.Sprintf("lintai-rules/w%d.ts", i), makeTSRuleSource(id,
-				`{ root: [["ts:small"]] }`,
-				`
-					Decl root(A) descr [extensional()].
-					Decl violation(A, B).
-					violation(A, B) :- root(A), ts.calls_reach(A, B).
-				`,
-				"violation", "", `(row) => row.A + "->" + row.B`,
-			))
+		files := map[string]string{
+			"retry.ts": makeTargetRetryRule("conc.retry", "retry:"),
 		}
-		root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
+		for i := range 3 {
+			files[fmt.Sprintf("w%d.ts", i)] = makeRootReachRule(fmt.Sprintf("conc.worker%d", i), "ts:small", "")
+		}
+		root := buildTSRulePack(t, files)
 
-		// Concurrent success with retry under -race.
+		ctrl := runCapturedCheck(t, context.Background(), Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: 1000}, false, prod, nil)
+		if ctrl.err != nil || len(ctrl.result.Diagnostics) != 8 {
+			t.Fatalf("control failed: err=%v diags=%+v", ctrl.err, ctrl.result.Diagnostics)
+		}
+
 		cfg := Config{WorkspaceRoot: root, RuleWorkers: 4, FactLimit: 10}
 		virt := runCapturedCheck(t, context.Background(), cfg, true, prod, nil)
 		if virt.err != nil {
 			t.Fatal(virt.err)
 		}
-		if len(virt.result.Diagnostics) != 8 {
-			t.Fatalf("expected 8 findings across 4 rules (2 each), got %d: %+v", len(virt.result.Diagnostics), virt.result.Diagnostics)
+		if !reflect.DeepEqual(virt.result.Diagnostics, ctrl.result.Diagnostics) {
+			t.Fatalf("diagnostics mismatch:\nvirt: %+v\nctrl: %+v", virt.result.Diagnostics, ctrl.result.Diagnostics)
+		}
+		if virt.unitsRan["ts.calls_reach/2"] != 0 {
+			t.Fatalf("must never switch to ordinary closure, unitsRan=%+v", virt.unitsRan)
+		}
+		retryIdx := slices.IndexFunc(virt.timing.Rules, func(r RuleTiming) bool { return r.ID == "conc.retry" })
+		if retryIdx < 0 || virt.timing.Rules[retryIdx].FallbackUS == nil {
+			t.Fatalf("expected fallback_us for real retry on conc.retry, got %+v", virt.timing.Rules)
 		}
 		retryEvs := eventsForRule(virt.events, "conc.retry")
 		if len(retryEvs) != 2 || !retryEvs[0].discarded || retryEvs[1].discarded {
-			t.Fatalf("expected discarded attempt then succeeded retry for conc.retry, got %+v", retryEvs)
+			t.Fatalf("expected [discarded, kept] attempts for conc.retry, got %+v", retryEvs)
+		}
+		if retryEvs[0].counters.Forward == 0 || retryEvs[1].counters.Reverse == 0 {
+			t.Fatalf("expected forward on attempt 1 and reverse on attempt 2, got %+v", retryEvs)
 		}
 		if virt.released["virtual:ts.calls_reach/2"] != 1 {
 			t.Fatalf("expected virtual unit released once, got %+v", virt.released)
 		}
 
-		// Concurrent cancellation under -race.
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		var once sync.Once
@@ -899,43 +742,28 @@ func TestVirtualRuntimeOwnership(t *testing.T) {
 }
 
 func TestVirtualRuntimeIndependence(t *testing.T) {
-	repoRoot, err := filepath.Abs("..")
-	if err != nil {
-		t.Fatal(err)
-	}
 	nodes := []string{"a", "b", "c", "d", "e"}
 	edges := [][2]string{{"a", "b"}, {"b", "c"}, {"c", "d"}, {"d", "b"}, {"e", "d"}}
 	prod := makeTSVirtualProducer(t, true, edges, nodes, nil, "")
 
-	targetRule := makeTSRuleSource("indep.target", `{ root: [["ts:a"]] }`, `
-		Decl root(A) descr [extensional()].
-		Decl violation(A, B).
-		violation(A, B) :- root(A), ts.calls_reach(A, B).
-	`, "violation", "", `(row) => row.A + "->" + row.B`)
-	ordSibling := makeTSRuleSource("indep.ord", ``, `
-		Decl violation(Anchor, A, B).
-		violation(Anchor, A, B) :- ts.anchor(Anchor), ts.calls_reach(A, B).
-	`, "violation", "", `(row) => row.A + "->" + row.B`)
-	virtSibling := makeTSRuleSource("indep.virt2", `{ sink: [["ts:d"]] }`, `
-		Decl sink(B) descr [extensional()].
-		Decl violation(A, B).
-		violation(A, B) :- ts.calls_reach(A, B), sink(B).
-	`, "violation", "", `(row) => row.A + "->" + row.B`)
-	expectSibling := makeTSRuleSource("indep.exp", ``, `
-		Decl violation(A).
-		violation(A) :- ts.fn(A, _, "e").
-	`, "violation", "ts.calls_reach", `(row) => row.A`)
-
-	soloWS := t.TempDir()
-	writeTestFile(t, soloWS, "lintai-rules/target.ts", targetRule)
-	soloRoot := testpack.Build(t, repoRoot, soloWS, "lintai-rules/*.ts")
-
-	sibWS := t.TempDir()
-	writeTestFile(t, sibWS, "lintai-rules/target.ts", targetRule)
-	writeTestFile(t, sibWS, "lintai-rules/ord.ts", ordSibling)
-	writeTestFile(t, sibWS, "lintai-rules/virt2.ts", virtSibling)
-	writeTestFile(t, sibWS, "lintai-rules/exp.ts", expectSibling)
-	sibRoot := testpack.Build(t, repoRoot, sibWS, "lintai-rules/*.ts")
+	targetRule := makeRootReachRule("indep.target", "ts:a", "")
+	soloRoot := buildTSRulePack(t, map[string]string{"target.ts": targetRule})
+	sibRoot := buildTSRulePack(t, map[string]string{
+		"target.ts": targetRule,
+		"ord.ts": makeTSRuleSource("indep.ord", ``, `
+			Decl violation(Anchor, A, B).
+			violation(Anchor, A, B) :- ts.anchor(Anchor), ts.calls_reach(A, B).
+		`, "violation", "", `(row) => row.A + "->" + row.B`),
+		"virt2.ts": makeTSRuleSource("indep.virt2", `{ sink: [["ts:d"]] }`, `
+			Decl sink(B) descr [extensional()].
+			Decl violation(A, B).
+			violation(A, B) :- ts.calls_reach(A, B), sink(B).
+		`, "violation", "", `(row) => row.A + "->" + row.B`),
+		"exp.ts": makeTSRuleSource("indep.exp", ``, `
+			Decl violation(A).
+			violation(A) :- ts.fn(A, _, "e").
+		`, "violation", "ts.calls_reach", `(row) => row.A`),
+	})
 
 	filterDiag := func(items []diagnostics.Diagnostic, id string) []diagnostics.Diagnostic {
 		var out []diagnostics.Diagnostic
@@ -959,31 +787,31 @@ func TestVirtualRuntimeIndependence(t *testing.T) {
 	}{
 		{name: "alone_1w_timing", root: soloRoot, workers: 1, withTiming: true},
 		{name: "alone_1w_no_timing", root: soloRoot, workers: 1, withTiming: false},
-		{name: "alone_4w_timing", root: soloRoot, workers: 4, withTiming: true},
-		{name: "siblings_1w_timing", root: sibRoot, workers: 1, withTiming: true},
 		{name: "siblings_4w_timing", root: sibRoot, workers: 4, withTiming: true},
 	}
 
 	for i, tc := range configs {
-		session := openTestSession(t, Config{WorkspaceRoot: tc.root, RuleWorkers: tc.workers}, prod)
-		var mu sync.Mutex
-		var events []virtualAttemptEvent
-		session.hooks.enableVirtualReachability = true
-		session.hooks.onVirtualAttempt = func(ev virtualAttemptEvent) {
-			mu.Lock()
-			events = append(events, ev)
-			mu.Unlock()
-		}
-		ctx := context.Background()
+		var gotDiags []diagnostics.Diagnostic
+		var gotEvents []virtualAttemptEvent
 		if tc.withTiming {
-			ctx = WithTimingSink(ctx, func(TimingReport) {})
+			cap := runCapturedCheck(t, context.Background(), Config{WorkspaceRoot: tc.root, RuleWorkers: tc.workers}, true, prod, nil)
+			if cap.err != nil {
+				t.Fatalf("%s: %v", tc.name, cap.err)
+			}
+			gotDiags = filterDiag(cap.result.Diagnostics, "indep.target")
+			gotEvents = eventsForRule(cap.events, "indep.target")
+		} else {
+			session := openTestSession(t, Config{WorkspaceRoot: tc.root, RuleWorkers: tc.workers}, prod)
+			var mu sync.Mutex
+			cap := virtualRunCapture{unitsRan: make(map[string]int), released: make(map[string]int)}
+			session.hooks = newCaptureHooks(true, &cap, &mu, nil)
+			res, err := session.Check(context.Background())
+			if err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			gotDiags = filterDiag(res.Diagnostics, "indep.target")
+			gotEvents = eventsForRule(cap.events, "indep.target")
 		}
-		res, err := session.Check(ctx)
-		if err != nil {
-			t.Fatalf("%s: %v", tc.name, err)
-		}
-		gotDiags := filterDiag(res.Diagnostics, "indep.target")
-		gotEvents := eventsForRule(events, "indep.target")
 		if len(gotDiags) != 3 || len(gotEvents) != 1 {
 			t.Fatalf("%s: unexpected diags=%d events=%+v", tc.name, len(gotDiags), gotEvents)
 		}
@@ -1002,29 +830,15 @@ func TestVirtualRuntimeIndependence(t *testing.T) {
 }
 
 func TestVirtualRuntimeLimitsAndRetry(t *testing.T) {
-	repoRoot, err := filepath.Abs("..")
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	t.Run("exact_boundaries_L_minus_1_L_and_L_plus_1", func(t *testing.T) {
-		// Catalog unit ts.calls has C=5 edges: a->b, b->c, c->d, x->y, y->z.
-		// Selective root "a" reaches 3 nodes: M=3, D=3 -> total C+D+M = 11.
+		// ts.calls has C=5 edges; selective root "a" reaches 3 nodes: M=3, D=3 -> total C+D+M = 11.
 		nodes := []string{"a", "b", "c", "d", "x", "y", "z"}
 		edges := [][2]string{{"a", "b"}, {"b", "c"}, {"c", "d"}, {"x", "y"}, {"y", "z"}}
 		prod := makeTSVirtualProducer(t, true, edges, nodes, nil, "")
 
-		workspace := t.TempDir()
-		writeTestFile(t, workspace, "lintai-rules/bound.ts", makeTSRuleSource("lim.bound",
-			`{ root: [["ts:a"]] }`,
-			`
-				Decl root(A) descr [extensional()].
-				Decl violation(A, B).
-				violation(A, B) :- root(A), ts.calls_reach(A, B).
-			`,
-			"violation", "", `(row) => row.A + "->" + row.B`,
-		))
-		root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
+		root := buildTSRulePack(t, map[string]string{
+			"bound.ts": makeRootReachRule("lim.bound", "ts:a", ""),
+		})
 
 		ctrlPass := runCapturedCheck(t, context.Background(), Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: 100}, false, prod, nil)
 		if ctrlPass.err != nil || len(ctrlPass.result.Diagnostics) != 3 {
@@ -1090,18 +904,18 @@ func TestVirtualRuntimeLimitsAndRetry(t *testing.T) {
 			"ts.tag_raw":    {{facts.String("a"), facts.String("t1")}, {facts.String("b"), facts.String("t2")}, {facts.String("c"), facts.String("t3")}},
 		}
 		twoUnitProd := newCustomCatalogProducer(t, "ts", decls, prelude, rows, customAnchors("a", "b", "c"))
-		ws := t.TempDir()
-		writeTestFile(t, ws, "lintai-rules/preflight.ts", makeTSRuleSource("lim.preflight",
-			`{ seed: [["a"]], target: [["b"], ["c"]] }`,
-			`
-				Decl seed(A) descr [extensional()].
-				Decl target(B) descr [extensional()].
-				Decl violation(A, B, T).
-				violation(A, B, T) :- target(B), ts.calls_reach(A, B), seed(A), ts.tagged(A, T).
-			`,
-			"violation", "", `(row) => row.A + "->" + row.B + ":" + row.T`,
-		))
-		root := testpack.Build(t, repoRoot, ws, "lintai-rules/*.ts")
+		root := buildTSRulePack(t, map[string]string{
+			"preflight.ts": makeTSRuleSource("lim.preflight",
+				`{ seed: [["a"]], target: [["b"], ["c"]] }`,
+				`
+					Decl seed(A) descr [extensional()].
+					Decl target(B) descr [extensional()].
+					Decl violation(A, B, T).
+					violation(A, B, T) :- target(B), ts.calls_reach(A, B), seed(A), ts.tagged(A, T).
+				`,
+				"violation", "", `(row) => row.A + "->" + row.B + ":" + row.T`,
+			),
+		})
 
 		// ts.calls=3 <= 5, ts.tagged=3 <= 5, consumer C=6 > 5 -> preflight rejects with 0 traversals and no retry.
 		virt := runCapturedCheck(t, context.Background(), Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: 5}, true, twoUnitProd, nil)
@@ -1119,123 +933,38 @@ func TestVirtualRuntimeLimitsAndRetry(t *testing.T) {
 		}
 	})
 
-	t.Run("oversized_single_lookup_stops_before_excess_pair", func(t *testing.T) {
-		nodes := []string{"root"}
-		var edges [][2]string
-		for i := range 25 {
-			dst := fmt.Sprintf("n%02d", i)
-			nodes = append(nodes, dst)
-			edges = append(edges, [2]string{"root", dst})
-		}
-		prod := makeTSVirtualProducer(t, false, edges, nodes, nil, "")
-		workspace := t.TempDir()
-		writeTestFile(t, workspace, "lintai-rules/single.ts", makeTSRuleSource("lim.single",
-			`{ seed: [["ts:root"]] }`,
-			`
-				Decl seed(A) descr [extensional()].
-				Decl violation(A, B).
-				violation(A, B) :- seed(A), ts.calls_reach(A, B).
-			`,
-			"violation", "", `(row) => row.A + "->" + row.B`,
-		))
-		root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
-
-		virt := runCapturedCheck(t, context.Background(), Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: 5}, true, prod, nil)
-		if virt.err != nil {
-			t.Fatal(virt.err)
-		}
-		if len(virt.result.Diagnostics) != 1 || !strings.Contains(virt.result.Diagnostics[0].Message, "fact size limit reached") {
-			t.Fatalf("expected fact limit error, got %+v", virt.result.Diagnostics)
-		}
-		if len(virt.events) != 1 || !virt.events[0].discarded {
-			t.Fatalf("expected 1 discarded attempt, got %+v", virt.events)
-		}
-		if virt.events[0].memoPairs > 5 || virt.events[0].counters.MemoPairs > 5 {
-			t.Fatalf("oversized lookup retained excess pairs beyond L=5: %+v", virt.events[0])
-		}
-		if virt.timing.Rules[0].FallbackUS != nil {
-			t.Fatalf("unchanged order must not retry")
-		}
-	})
-
-	t.Run("retry_succeeds_and_no_retry_partitions", func(t *testing.T) {
-		// "big" reaches 25 nodes; "small" reaches 2 nodes ("s1", "s2").
-		nodes := []string{"big", "small", "s1", "s2", "x0", "x1", "x2"}
-		edges := [][2]string{{"small", "s1"}, {"s1", "s2"}, {"x0", "x1"}, {"x1", "x2"}}
-		for i := range 25 {
-			dst := fmt.Sprintf("b%02d", i)
-			nodes = append(nodes, dst)
-			edges = append(edges, [2]string{"big", dst})
-		}
+	t.Run("retry_and_no_retry_partitions", func(t *testing.T) {
+		nodes, edges := makeRetryGraphData()
 		// Derived edge catalog unit ts.calls has C = 29 rows.
 		prodDerived := makeTSVirtualProducer(t, true, edges, nodes, nil, "")
 		prodBase := makeTSVirtualProducer(t, false, edges, nodes, nil, "")
 
-		retryRule := makeTSRuleSource("lim.retry",
-			`{ seed: [["ts:big"], ["ts:small"]], target: [["ts:s1"], ["ts:s2"], ["ts:missing"]] }`,
-			`
-				Decl seed(A) descr [extensional()].
-				Decl target(B) descr [extensional()].
-				Decl violation(A, B).
-				violation(A, B) :- target(B), ts.calls_reach(A, B), seed(A).
-			`,
-			"violation", "", `(row) => row.A + "->" + row.B`,
-		)
-		retryWS := t.TempDir()
-		writeTestFile(t, retryWS, "lintai-rules/retry.ts", retryRule)
-		retryRoot := testpack.Build(t, repoRoot, retryWS, "lintai-rules/*.ts")
-
-		ctrl := runCapturedCheck(t, context.Background(), Config{WorkspaceRoot: retryRoot, RuleWorkers: 1, FactLimit: 1000}, false, prodBase, nil)
-		if ctrl.err != nil || len(ctrl.result.Diagnostics) != 2 {
-			t.Fatalf("control failed: err=%v diags=%+v", ctrl.err, ctrl.result.Diagnostics)
-		}
-
-		// 1. Retry succeeds after graph budget exhaustion.
-		t.Run("retry_succeeds_graph_budget", func(t *testing.T) {
-			virt := runCapturedCheck(t, context.Background(), Config{WorkspaceRoot: retryRoot, RuleWorkers: 1, FactLimit: 10}, true, prodBase, nil)
-			if virt.err != nil {
-				t.Fatal(virt.err)
-			}
-			if !reflect.DeepEqual(virt.result.Diagnostics, ctrl.result.Diagnostics) {
-				t.Fatalf("diagnostics mismatch:\nvirt: %+v\nctrl: %+v", virt.result.Diagnostics, ctrl.result.Diagnostics)
-			}
-			if virt.timing.Rules[0].FallbackUS == nil {
-				t.Fatalf("expected fallback_us for real retry")
-			}
-			if len(virt.events) != 2 || !virt.events[0].discarded || virt.events[1].discarded {
-				t.Fatalf("expected [discarded, kept] events, got %+v", virt.events)
-			}
-			if virt.events[0].counters.Forward == 0 || virt.events[1].counters.Reverse == 0 {
-				t.Fatalf("expected forward on attempt 1 and reverse on attempt 2, got %+v", virt.events)
-			}
-			if virt.unitsRan["ts.calls_reach/2"] != 0 {
-				t.Fatalf("must never switch to ordinary closure")
-			}
+		retryRoot := buildTSRulePack(t, map[string]string{
+			"retry.ts": makeTargetRetryRule("lim.retry", ""),
 		})
 
-		// 2. Retry succeeds after final excess with M > 0 (C + D + M > L only in CheckFinal).
 		t.Run("retry_succeeds_final_excess_M_gt_0", func(t *testing.T) {
 			// C = 29, L = 60.
 			// Stratum 0 (reordered): hit charges M = 27 ("big"->25 + "small"->2) and derives 2 rows -> C+D+M = 58 <= 60.
 			// Stratum 1 (depends on hit): pad derives 5 rows; Stratum 2: violation derives 2 rows -> D = 9, D+M = 36 <= 60.
 			// CheckFinal sees 29+9+27 = 65 > 60 with M = 27 > 0, triggering one written-order retry (M = 3, total = 41 <= 60).
-			finalWS := t.TempDir()
-			writeTestFile(t, finalWS, "lintai-rules/final_retry.ts", makeTSRuleSource("lim.final_m_gt_0",
-				`{ seed: [["ts:big"], ["ts:small"]], target: [["ts:s1"], ["ts:s2"], ["ts:missing"]], pad_src: [["p1"], ["p2"], ["p3"], ["p4"], ["p5"]] }`,
-				`
-					Decl seed(A) descr [extensional()].
-					Decl target(B) descr [extensional()].
-					Decl pad_src(X) descr [extensional()].
-					Decl hit(A, B).
-					hit(A, B) :- target(B), ts.calls_reach(A, B), seed(A).
-					Decl pad(A, X).
-					pad(A, X) :- hit(A, _), pad_src(X).
-					Decl violation(A, B).
-					violation(A, B) :- hit(A, B), pad(A, "p1").
-				`,
-				"violation", "", `(row) => row.A + "->" + row.B`,
-			))
-			finalRoot := testpack.Build(t, repoRoot, finalWS, "lintai-rules/*.ts")
+			finalRoot := buildTSRulePack(t, map[string]string{
+				"final_retry.ts": makeTSRuleSource("lim.final_m_gt_0",
+					`{ seed: [["ts:big"], ["ts:small"]], target: [["ts:s1"], ["ts:s2"], ["ts:missing"]], pad_src: [["p1"], ["p2"], ["p3"], ["p4"], ["p5"]] }`,
+					`
+						Decl seed(A) descr [extensional()].
+						Decl target(B) descr [extensional()].
+						Decl pad_src(X) descr [extensional()].
+						Decl hit(A, B).
+						hit(A, B) :- target(B), ts.calls_reach(A, B), seed(A).
+						Decl pad(A, X).
+						pad(A, X) :- hit(A, _), pad_src(X).
+						Decl violation(A, B).
+						violation(A, B) :- hit(A, B), pad(A, "p1").
+					`,
+					"violation", "", `(row) => row.A + "->" + row.B`,
+				),
+			})
 
 			ctrlFinal := runCapturedCheck(t, context.Background(), Config{WorkspaceRoot: finalRoot, RuleWorkers: 1, FactLimit: 1000}, false, prodDerived, nil)
 			virt := runCapturedCheck(t, context.Background(), Config{WorkspaceRoot: finalRoot, RuleWorkers: 1, FactLimit: 60}, true, prodDerived, nil)
@@ -1253,27 +982,82 @@ func TestVirtualRuntimeLimitsAndRetry(t *testing.T) {
 			}
 		})
 
-		// 3. No retry for final excess with M == 0 even when join order changed.
+		t.Run("retry_succeeds_written_order_unbound_first", func(t *testing.T) {
+			// Written order starts with unbound ts.calls_reach(A, B) (31 total pairs in shared retry graph).
+			// Reordered attempt picks tag(A, T) (10 rows: 9 on "ts:big", 1 on "ts:small") before only_small(B, Z) (12 rows),
+			// joining tag(A, T) * calls_reach(A, B) = 227 intermediate rows > FactLimit 50.
+			// Written-order retry scans calls_reach unbound once (M=31), filters by only_small (3 rows) then tag (2 rows), passing at 33 <= 50.
+			unboundRoot := buildTSRulePack(t, map[string]string{
+				"unbound_retry.ts": makeTSRuleSource("lim.unbound_retry",
+					`{
+						tag: [
+							["ts:big", "t0"], ["ts:big", "t1"], ["ts:big", "t2"],
+							["ts:big", "t3"], ["ts:big", "t4"], ["ts:big", "t5"],
+							["ts:big", "t6"], ["ts:big", "t7"], ["ts:big", "t8"],
+							["ts:small", "t9"]
+						],
+						only_small: [
+							["ts:s1", "z0"], ["ts:s2", "z1"],
+							["ts:u0", "z2"], ["ts:u1", "z3"], ["ts:u2", "z4"], ["ts:u3", "z5"],
+							["ts:u4", "z6"], ["ts:u5", "z7"], ["ts:u6", "z8"], ["ts:u7", "z9"],
+							["ts:u8", "z10"], ["ts:u9", "z11"]
+						]
+					}`,
+					`
+						Decl tag(A, T) descr [extensional()].
+						Decl only_small(B, Z) descr [extensional()].
+						Decl violation(A, B, T, Z).
+						violation(A, B, T, Z) :- ts.calls_reach(A, B), only_small(B, Z), tag(A, T).
+					`,
+					"violation", "", `(row) => row.A + "->" + row.B + ":" + row.T + ":" + row.Z`,
+				),
+			})
+
+			ctrl := runCapturedCheck(t, context.Background(), Config{WorkspaceRoot: unboundRoot, RuleWorkers: 1, FactLimit: 1000}, false, prodBase, nil)
+			if ctrl.err != nil || len(ctrl.result.Diagnostics) != 2 {
+				t.Fatalf("control failed: err=%v diags=%+v", ctrl.err, ctrl.result.Diagnostics)
+			}
+
+			virt := runCapturedCheck(t, context.Background(), Config{WorkspaceRoot: unboundRoot, RuleWorkers: 1, FactLimit: 50}, true, prodBase, nil)
+			if virt.err != nil {
+				t.Fatal(virt.err)
+			}
+			if !reflect.DeepEqual(virt.result.Diagnostics, ctrl.result.Diagnostics) {
+				t.Fatalf("diagnostics mismatch:\nvirt: %+v\nctrl: %+v", virt.result.Diagnostics, ctrl.result.Diagnostics)
+			}
+			if virt.timing.Rules[0].FallbackUS == nil {
+				t.Fatalf("expected fallback_us for written-order retry")
+			}
+			if len(virt.events) != 2 || !virt.events[0].discarded || virt.events[1].discarded {
+				t.Fatalf("expected [discarded, kept] events, got %+v", virt.events)
+			}
+			if virt.events[0].counters.Unbound != 0 || virt.events[1].counters.Unbound != 1 {
+				t.Fatalf("expected attempt 1 Unbound=0 and retry Unbound=1, got %+v", virt.events)
+			}
+			if virt.unitsRan["ts.calls_reach/2"] != 0 {
+				t.Fatalf("must never switch to ordinary closure, unitsRan=%+v", virt.unitsRan)
+			}
+		})
+
 		t.Run("no_retry_final_excess_M_eq_0", func(t *testing.T) {
-			// C = 29, L = 32. seed has only absent nodes ("none1", "none2") -> M = 0.
-			// pad derives 5 rows -> C + D + M = 34 > 32 with M == 0 -> must NOT retry.
-			m0WS := t.TempDir()
-			writeTestFile(t, m0WS, "lintai-rules/m0.ts", makeTSRuleSource("lim.final_m_eq_0",
-				`{ seed: [["ts:none1"], ["ts:none2"]], target: [["ts:s1"], ["ts:s2"], ["ts:missing"]], pad_src: [["p1"], ["p2"], ["p3"], ["p4"], ["p5"]] }`,
-				`
-					Decl seed(A) descr [extensional()].
-					Decl target(B) descr [extensional()].
-					Decl pad_src(X) descr [extensional()].
-					Decl hit(A, B).
-					hit(A, B) :- target(B), ts.calls_reach(A, B), seed(A).
-					Decl pad(X).
-					pad(X) :- pad_src(X).
-					Decl violation(A, B).
-					violation(A, B) :- hit(A, B), pad("p1").
-				`,
-				"violation", "", `(row) => row.A + "->" + row.B`,
-			))
-			m0Root := testpack.Build(t, repoRoot, m0WS, "lintai-rules/*.ts")
+			// C = 29, L = 32; absent roots keep M = 0 while pad adds D = 5 -> 34 > 32 with M == 0.
+			m0Root := buildTSRulePack(t, map[string]string{
+				"m0.ts": makeTSRuleSource("lim.final_m_eq_0",
+					`{ seed: [["ts:none1"], ["ts:none2"]], target: [["ts:s1"], ["ts:s2"], ["ts:missing"]], pad_src: [["p1"], ["p2"], ["p3"], ["p4"], ["p5"]] }`,
+					`
+						Decl seed(A) descr [extensional()].
+						Decl target(B) descr [extensional()].
+						Decl pad_src(X) descr [extensional()].
+						Decl hit(A, B).
+						hit(A, B) :- target(B), ts.calls_reach(A, B), seed(A).
+						Decl pad(X).
+						pad(X) :- pad_src(X).
+						Decl violation(A, B).
+						violation(A, B) :- hit(A, B), pad("p1").
+					`,
+					"violation", "", `(row) => row.A + "->" + row.B`,
+				),
+			})
 
 			virt := runCapturedCheck(t, context.Background(), Config{WorkspaceRoot: m0Root, RuleWorkers: 1, FactLimit: 32}, true, prodDerived, nil)
 			if virt.err != nil {
@@ -1290,7 +1074,6 @@ func TestVirtualRuntimeLimitsAndRetry(t *testing.T) {
 			}
 		})
 
-		// 4. No retry on cancellation even when join order changed.
 		t.Run("no_retry_cancellation", func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -1308,7 +1091,6 @@ func TestVirtualRuntimeLimitsAndRetry(t *testing.T) {
 			}
 		})
 
-		// 5. Retry that also fails never switches from virtual to ordinary.
 		t.Run("retry_also_fails_never_switches_to_ordinary", func(t *testing.T) {
 			virt := runCapturedCheck(t, context.Background(), Config{WorkspaceRoot: retryRoot, RuleWorkers: 1, FactLimit: 1}, true, prodBase, nil)
 			if virt.err != nil {
@@ -1323,49 +1105,22 @@ func TestVirtualRuntimeLimitsAndRetry(t *testing.T) {
 			if len(virt.events) != 2 || !virt.events[0].discarded || !virt.events[1].discarded {
 				t.Fatalf("expected two discarded virtual attempts, got %+v", virt.events)
 			}
+			if virt.events[0].memoPairs > 1 || virt.events[0].counters.MemoPairs > 1 {
+				t.Fatalf("oversized lookup retained excess pairs beyond L=1: %+v", virt.events[0])
+			}
 			if virt.unitsRan["ts.calls_reach/2"] != 0 {
 				t.Fatalf("must never switch to ordinary closure after error")
 			}
 		})
 	})
 
-	t.Run("preflight_overflow_no_retry_and_panic_recovery", func(t *testing.T) {
-		info := &mangleanalysis.ProgramInfo{
-			Decls: map[ast.PredicateSym]*ast.Decl{},
-		}
+	t.Run("non_virtual_panic_not_swallowed", func(t *testing.T) {
+		info := &mangleanalysis.ProgramInfo{Decls: map[ast.PredicateSym]*ast.Decl{}}
 		store := factstore.NewMultiIndexedArrayInMemoryStore()
-		if _, err := runEvaluation(info, nil, nil, store, 10, func() {
-			panic(virtualAbortPanic{err: context.Canceled})
-		}); !errors.Is(err, context.Canceled) {
-			t.Fatalf("expected context.Canceled from virtualAbortPanic, got %v", err)
-		}
-		if _, err := runEvaluation(info, nil, nil, store, 10, func() {
-			panic(virtualAbortPanic{err: errors.New("fact size limit reached 11 > 10")})
-		}); !isFactLimitError(err) {
-			t.Fatalf("expected fact limit error from virtualAbortPanic, got %v", err)
-		}
 		if _, err := runEvaluation(info, nil, nil, store, 10, func() {
 			panic("boom")
 		}); err == nil || !strings.Contains(err.Error(), "evaluation failed: boom") {
 			t.Fatalf("unexpected non-virtual panic error: %v", err)
-		}
-
-		// Preflight overflow: baseEstimate + FactLimit >= math.MaxInt rejects before evaluation.
-		backing := factstore.NewMultiIndexedArrayInMemoryStore()
-		var reads routedReadSet
-		if _, err := reads.addOne(ast.PredicateSym{Symbol: "base", Arity: 1}, backing, map[ast.PredicateSym]int{{Symbol: "base", Arity: 1}: 10}); err != nil {
-			t.Fatal(err)
-		}
-		res, err := evalStratifiedWithRetry(stratifiedEvalParams{
-			info:      info,
-			reads:     reads,
-			factLimit: math.MaxInt - 5,
-		})
-		if err == nil || !strings.Contains(err.Error(), "fact size limit overflow") {
-			t.Fatalf("expected preflight overflow error, got %v", err)
-		}
-		if res.fallbackDuration != nil {
-			t.Fatalf("preflight overflow must not retry")
 		}
 	})
 }

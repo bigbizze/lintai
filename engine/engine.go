@@ -296,7 +296,7 @@ func (e *Session) refresh(ctx context.Context, files []string, all bool) (FilesR
 	current := e.currentResult
 	e.mu.Unlock()
 	expectedPack := rulepack.ExpectedDigest(checkCtx)
-	if current != nil && current.reusable && current.virtualEnabled == virtualReachabilityEnabled(e.hooks, e.config.Explain) && (expectedPack == "" || current.packDigest == expectedPack) {
+	if current != nil && current.reusable && (expectedPack == "" || current.packDigest == expectedPack) {
 		changed, err := current.observations.Changed(checkCtx, observe.Quick)
 		if err != nil {
 			return FilesResult{}, err
@@ -369,7 +369,6 @@ func (e *Session) runAndPublish(checkCtx context.Context, update SuppressionUpda
 	reusable := evidence.reusable && !update.writing()
 	published := newPublishedResult(result, config.WorkspaceRoot, verifiedSourceDigests(result, config.WorkspaceRoot, &evidence), observe.Union(evidence.observations, state.observations), reusable)
 	published.packDigest = evidence.packDigest
-	published.virtualEnabled = virtualReachabilityEnabled(e.hooks, config.Explain)
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
@@ -863,25 +862,20 @@ func awaitConsumerInputs(ctx context.Context, cp consumerRulePlan) (map[string]c
 	loadAll := len(cp.heldDeps) == len(cp.transitiveDeps)
 	for _, u := range cp.transitiveDeps {
 		var store factstore.ReadOnlyFactStore
-		var graph *virtualGraph
-		if loadAll || slices.Contains(cp.heldDeps, u) {
-			if u.unit.virtual {
-				graph = u.loadGraph()
-			} else {
-				store = u.loadStore()
+		var virtual *virtualGraphBinding
+		if def := u.unit.virtualDef; def != nil {
+			virtual = &virtualGraphBinding{
+				graph:       u.loadGraph(),
+				orientation: def.orientation,
 			}
-		}
-		var orientation virtualClosureOrientation
-		if u.unit.virtual && u.unit.virtualDef != nil {
-			orientation = u.unit.virtualDef.orientation
+		} else if loadAll || slices.Contains(cp.heldDeps, u) {
+			store = u.loadStore()
 		}
 		inputs[u.unit.id] = consumerSharedInput{
-			store:       store,
-			graph:       graph,
-			virtual:     u.unit.virtual,
-			orientation: orientation,
-			predicates:  u.unit.predSet,
-			counts:      u.counts,
+			store:      store,
+			virtual:    virtual,
+			predicates: u.unit.predSet,
+			counts:     u.counts,
 		}
 	}
 	return inputs, nil, false

@@ -119,15 +119,15 @@ func prepareRulePlans(catalog *ruleCatalog, producers producerCatalog, enableVir
 		key, keyErr := generatedRulePlanKey(producers.identity, rule.output, metadata.Report, metadata.ReportConfig, metadata.ExpectNonEmpty, metadata.Suppressions)
 		entry := rule.retained
 		var plan *rulePlan
-		if keyErr == nil && key != "" && entry.planKey == key && entry.planVirtual == enableVirtual {
+		if keyErr == nil && key != "" && entry.planKey == key {
 			plan = entry.plan
 		}
 		var perr *phaseError
 		if plan == nil {
-			plan, perr = prepareProgramWithVirtual(producers.sources, producers.schemaDecls, producers.graph, producers.namespaces,
+			plan, perr = prepareProgram(producers.sources, producers.schemaDecls, producers.graph, producers.namespaces,
 				rule.output, metadata.Report, metadata.ReportConfig, metadata.ExpectNonEmpty, metadata.Suppressions, enableVirtual)
 			if perr == nil && keyErr == nil && key != "" {
-				entry.planKey, entry.planVirtual, entry.plan = key, enableVirtual, plan
+				entry.planKey, entry.plan = key, plan
 			}
 		}
 		if perr != nil {

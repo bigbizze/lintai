@@ -24,7 +24,6 @@ type catalogSCCUnit struct {
 	recursive     bool
 	baseDeps      map[ast.PredicateSym]struct{}
 	unitDeps      []string
-	virtual       bool
 	virtualDef    *virtualClosureDef
 }
 
@@ -32,24 +31,10 @@ type catalogGraph struct {
 	units           map[string]*catalogSCCUnit
 	predToUnit      map[ast.PredicateSym]*catalogSCCUnit
 	virtualClosures map[ast.PredicateSym]virtualClosureDef
-	virtualUnits    map[string]*catalogSCCUnit
 }
 
 func virtualUnitID(ordinaryUnitID string) string {
 	return "virtual:" + ordinaryUnitID
-}
-
-func (g *catalogGraph) unitByID(id string) *catalogSCCUnit {
-	if g == nil {
-		return nil
-	}
-	if u, ok := g.units[id]; ok {
-		return u
-	}
-	if g.virtualUnits != nil {
-		return g.virtualUnits[id]
-	}
-	return nil
 }
 
 func premisePredicate(premise ast.Term) (ast.PredicateSym, bool) {
@@ -285,15 +270,11 @@ func buildCatalogGraph(sources []parse.SourceUnit, schemaDecls map[ast.Predicate
 
 	if defs := recognizeVirtualClosures(empty, prototypeVirtualClosures); len(defs) > 0 {
 		empty.virtualClosures = defs
-		empty.virtualUnits = make(map[string]*catalogSCCUnit, len(defs))
 		for _, def := range defs {
 			orig := empty.units[def.unitID]
-			if orig == nil {
-				continue
-			}
 			defCopy := def
 			vID := virtualUnitID(orig.id)
-			empty.virtualUnits[vID] = &catalogSCCUnit{
+			empty.units[vID] = &catalogSCCUnit{
 				id:         vID,
 				preds:      orig.preds,
 				predSet:    orig.predSet,
@@ -301,7 +282,6 @@ func buildCatalogGraph(sources []parse.SourceUnit, schemaDecls map[ast.Predicate
 				recursive:  true,
 				baseDeps:   orig.baseDeps,
 				unitDeps:   orig.unitDeps,
-				virtual:    true,
 				virtualDef: &defCopy,
 			}
 		}
@@ -310,14 +290,14 @@ func buildCatalogGraph(sources []parse.SourceUnit, schemaDecls map[ast.Predicate
 	return empty
 }
 
-func topoSortUnits(graph *catalogGraph, demanded map[string]struct{}) []string {
+func topoSortUnits(units map[string]*catalogSCCUnit, demanded map[string]struct{}) []string {
 	inDegree := make(map[string]int, len(demanded))
 	dependents := make(map[string][]string, len(demanded))
 	for id := range demanded {
 		inDegree[id] = 0
 	}
 	for id := range demanded {
-		u := graph.unitByID(id)
+		u := units[id]
 		for _, depID := range u.unitDeps {
 			if _, ok := demanded[depID]; ok {
 				inDegree[id]++
@@ -429,12 +409,10 @@ type sharedPlan struct {
 }
 
 type consumerSharedInput struct {
-	store       factstore.ReadOnlyFactStore
-	graph       *virtualGraph
-	virtual     bool
-	orientation virtualClosureOrientation
-	predicates  map[ast.PredicateSym]struct{}
-	counts      map[ast.PredicateSym]int
+	store      factstore.ReadOnlyFactStore
+	virtual    *virtualGraphBinding
+	predicates map[ast.PredicateSym]struct{}
+	counts     map[ast.PredicateSym]int
 }
 
 type plannedStratumMeta struct {
@@ -473,9 +451,7 @@ func buildPrivateRulePlan(
 			return nil, false
 		}
 		if _, isVirt := virtualSyms[pred]; isVirt {
-			if vu := graph.virtualUnits[virtualUnitID(u.id)]; vu != nil {
-				return vu, true
-			}
+			return graph.units[virtualUnitID(u.id)], true
 		}
 		return u, true
 	}
@@ -519,36 +495,29 @@ func buildPrivateRulePlan(
 		if _, seen := transitiveUnitSet[curr]; seen {
 			continue
 		}
-		u := graph.unitByID(curr)
-		if u == nil {
+		u, ok := graph.units[curr]
+		if !ok {
 			return nil, failPhase("program_analysis", "catalog graph references unknown unit %q", curr)
 		}
 		transitiveUnitSet[curr] = struct{}{}
 		stack = append(stack, u.unitDeps...)
 	}
 
-	transitiveUnitIDs := topoSortUnits(graph, transitiveUnitSet)
+	transitiveUnitIDs := topoSortUnits(graph.units, transitiveUnitSet)
 	if len(transitiveUnitIDs) != len(transitiveUnitSet) {
 		return nil, failPhase("program_analysis", "catalog unit dependency graph contains a cycle")
 	}
 
 	sharedPredicates := make(map[ast.PredicateSym]struct{})
-	var virtualPredicates map[ast.PredicateSym]struct{}
 	predToUnit := make(map[ast.PredicateSym]*catalogSCCUnit)
 	for _, id := range transitiveUnitIDs {
-		u := graph.unitByID(id)
+		u := graph.units[id]
 		for sym := range u.predSet {
 			if _, needed := info.IdbPredicates[sym]; !needed {
 				continue
 			}
 			sharedPredicates[sym] = struct{}{}
 			predToUnit[sym] = u
-			if u.virtual {
-				if virtualPredicates == nil {
-					virtualPredicates = make(map[ast.PredicateSym]struct{})
-				}
-				virtualPredicates[sym] = struct{}{}
-			}
 		}
 	}
 	if len(sharedPredicates) == 0 {
@@ -641,7 +610,7 @@ func buildPrivateRulePlan(
 		directUnitIDs:     directUnitIDs,
 		transitiveUnitIDs: transitiveUnitIDs,
 		sharedPredicates:  sharedPredicates,
-		virtualPredicates: virtualPredicates,
+		virtualPredicates: virtualSyms,
 	}, nil
 }
 
@@ -685,11 +654,11 @@ func planSharedEvaluations(
 		return plan
 	}
 
-	order := topoSortUnits(graph, demandedUnits)
+	order := topoSortUnits(graph.units, demandedUnits)
 	runByID := make(map[string]*catalogUnitRun, len(order))
 	plan.units = make([]*catalogUnitRun, 0, len(order))
 	for _, id := range order {
-		u := graph.unitByID(id)
+		u := graph.units[id]
 		consumers := make([]string, 0, len(unitConsumers[id]))
 		for cid := range unitConsumers[id] {
 			consumers = append(consumers, cid)
@@ -817,12 +786,7 @@ func runCatalogUnit(
 		return
 	}
 
-	if run.unit.virtual {
-		def := run.unit.virtualDef
-		if def == nil {
-			fail(fmt.Errorf("catalog unit %s is missing virtual closure definition", run.unit.id))
-			return
-		}
+	if def := run.unit.virtualDef; def != nil {
 		depByPred := make(map[ast.PredicateSym]*catalogUnitRun, len(run.deps))
 		for _, dep := range run.deps {
 			for sym := range dep.unit.predSet {
@@ -832,13 +796,8 @@ func runCatalogUnit(
 		sources := make([]virtualEdgeSource, 0, len(def.edges))
 		for _, edgePred := range def.edges {
 			if dep, ok := depByPred[edgePred]; ok {
-				depStore := dep.loadStore()
-				if depStore == nil {
-					fail(fmt.Errorf("catalog unit %s: store of dependency %s was released before use", run.unit.id, dep.unit.id))
-					return
-				}
 				sources = append(sources, virtualEdgeSource{
-					store: depStore,
+					store: dep.loadStore(),
 					pred:  edgePred,
 				})
 			} else {

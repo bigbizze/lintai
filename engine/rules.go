@@ -72,9 +72,8 @@ type ruleCatalog struct {
 }
 
 type ruleEntry struct {
-	planKey     string
-	planVirtual bool
-	plan        *rulePlan
+	planKey string
+	plan    *rulePlan
 }
 
 func openRuleCatalog(ctx context.Context, workspaceRoot string, session *Session) (*ruleCatalog, error) {
