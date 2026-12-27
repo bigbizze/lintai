@@ -924,7 +924,7 @@ func TestSharedPreludeJoinOrderUsesSharedCounts(t *testing.T) {
 			t.Fatal(err)
 		}
 		privateCounts := collectKnownEDBCounts(plan.info, privateReads)
-		privatePlan := planJoinOrder(plan.info, plan.predToStratum, privateCounts)
+		privatePlan := planJoinOrder(plan.info, plan.predToStratum, privateCounts, nil)
 		if privatePlan.changed {
 			t.Fatalf("expected private plan without shared input to keep original order, got %v",
 				clausePremiseStrings(findRuleClause(t, privatePlan.info, "out")))

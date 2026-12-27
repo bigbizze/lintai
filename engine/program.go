@@ -310,7 +310,7 @@ func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult,
 	var planned joinPlan
 	if !params.disableJoinReorder {
 		knownCounts := collectKnownEDBCounts(params.info, params.reads)
-		planned = planJoinOrder(params.info, params.predToStratum, knownCounts)
+		planned = planJoinOrder(params.info, params.predToStratum, knownCounts, nil)
 		evalInfo = planned.info
 	}
 
