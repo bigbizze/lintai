@@ -306,7 +306,7 @@ Generates root-seeded forward reachability over `edge(From, To)`.
 | `carry` | no | Array of extra column names carried from `root` to `out`. Defaults to `[]`. Each name must match `^[A-Z][A-Za-z0-9_]*$`, must not repeat, and must not be `"Root"`, `"Node"`, or `"Type"`. |
 
 ```ts
-import { dl, reachesFrom, rule } from "@lintai/sdk";
+import { reachesFrom } from "@lintai/sdk";
 
 const fromEntry = reachesFrom({
 	root: "entry",
@@ -350,10 +350,10 @@ Propagates a target `seed` predicate backward through the TypeScript type graph 
 |---|---|---|
 | `seed` | yes | Your predicate whose first argument is a type, followed by any columns named in `carry`. |
 | `out` | yes | Name of the predicate to define: `<out>(Type, ...carry)`. |
-| `properties` | no | `"public"` (default) or `"all"`. `"public"` traverses type arguments, union/intersection members, function-type parameters and returns, and properties without `ts.type_prop_visibility` (skipping `/private` and `/protected` class properties). `"all"` traverses `ts.type_child`, including non-public class properties. |
+| `properties` | no | `"public"` (default) or `"all"`. `"public"` traverses `ts.type_child_public` (type arguments, union/intersection members, function-type parameters and returns, and properties without `ts.type_prop_visibility`, skipping `/private` and `/protected` class properties). `"all"` traverses `ts.type_child`, including non-public class properties. |
 | `carry` | no | Array of extra column names carried from `seed` to `out`, for example `["Reason"]` or `["Capability", "App"]`. Defaults to `[]` for unary `<out>(Type)`. Each name must match `^[A-Z][A-Za-z0-9_]*$`, must not be `"Root"`, `"Node"`, or `"Type"`, and must not repeat. |
 
-The helper defines `<out>(Type, ...carry)`. When `properties` is `"public"`, it also defines `<out>__hidden_prop(Type, Name)` and `<out>__child(Type, Child)` for its own use. Cyclic types terminate at the Datalog fixpoint, and multiple seed rows on the same or different descendant types propagate all matching carried values to enclosing types.
+The helper defines `<out>(Type, ...carry)`. Cyclic types terminate at the Datalog fixpoint, and multiple seed rows on the same or different descendant types propagate all matching carried values to enclosing types.
 
 ```ts
 import { dl, rule } from "@lintai/sdk";
@@ -690,6 +690,8 @@ These helpers derive from base facts and inherit their reporting support. Except
 | `ts.owner_calls_package(Owner, Package)` | Direct external invocation with origin kind `/package` and a represented owner. |
 | `ts.module_calls_package(File, Package)` | File of a direct `/package` external invocation. |
 | `ts.type_child(Type, Child)` | Union of represented type argument/member/property/function-signature child edges. |
+| `ts.type_prop_hidden(Type, Name)` | Property `Name` on `Type` has a `type_prop_visibility` row (`/private` or `/protected`). |
+| `ts.type_child_public(Type, Child)` | Like `type_child`, but skips class properties recorded in `type_prop_visibility` (`/private` and `/protected`). |
 | `ts.type_contains(Type, Inner)` | One-or-more-step closure of type_child; respects the producer's explicit structural limits. |
 | `ts.type_reaches_incomplete(Type)` | The type itself or a represented descendant has type-incomplete evidence. |
 | `ts.type_contents_unknown(Type)` | The type has a `type_incomplete` reason other than `/methods_omitted`. |

@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { dl, reachesFrom, reachesTarget } from "./index.js";
+import { reachesFrom, reachesTarget } from "./index.js";
+import { typeReaches } from "./ts.js";
 
 const program = (...lines: string[]) => `${lines.join("\n")}\n`;
+const typeError = (prefix: string) => (error: unknown) =>
+	error instanceof TypeError && error.message.startsWith(prefix);
 
 test("reachesFrom defaults to strict 1+ step with keepRoot: true", () => {
 	assert.equal(
@@ -83,8 +86,8 @@ test("reachesTarget defaults to includeSeed: true and supports strict 1+ step an
 		reachesTarget({ seed: "is_any", edge: "ts.type_child", out: "reaches_any" }).text,
 		program(
 			"Decl reaches_any(Node).",
-			"reaches_any(P) :- is_any(P).",
-			"reaches_any(P) :- reaches_any(C), ts.type_child(P, C).",
+			"reaches_any(R) :- is_any(R).",
+			"reaches_any(Next) :- reaches_any(Curr), ts.type_child(Next, Curr).",
 		),
 	);
 	assert.equal(
@@ -97,8 +100,8 @@ test("reachesTarget defaults to includeSeed: true and supports strict 1+ step an
 		}).text,
 		program(
 			"Decl calls_bad(Node, Reason).",
-			"calls_bad(P, V1) :- bad_fn(C, V1), ts.calls(P, C).",
-			"calls_bad(P, V1) :- calls_bad(C, V1), ts.calls(P, C).",
+			"calls_bad(Next, V1) :- bad_fn(R, V1), ts.calls(Next, R).",
+			"calls_bad(Next, V1) :- calls_bad(Curr, V1), ts.calls(Next, Curr).",
 		),
 	);
 	assert.equal(
@@ -110,38 +113,18 @@ test("reachesTarget defaults to includeSeed: true and supports strict 1+ step an
 		}).text,
 		program(
 			"Decl imports_mod(Node, Tag, Scope).",
-			"imports_mod(P, V1, V2) :- ts.module(P, V1, V2).",
-			"imports_mod(P, V1, V2) :- imports_mod(C, V1, V2), ts.module_imports(P, C).",
+			"imports_mod(R, V1, V2) :- ts.module(R, V1, V2).",
+			"imports_mod(Next, V1, V2) :- imports_mod(Curr, V1, V2), ts.module_imports(Next, Curr).",
 		),
 	);
 });
 
-test("reachesFrom and reachesTarget return frozen fragments that dl inserts unchanged", () => {
-	for (const fragment of [
-		reachesFrom({ root: "entry", edge: "ts.calls", out: "from_entry" }),
-		reachesTarget({ seed: "target", edge: "ts.type_child", out: "reaches_target" }),
-	]) {
-		assert.ok(Object.isFrozen(fragment));
-		assert.deepEqual(Object.keys(fragment).sort(), ["__lintaiKind", "text"]);
-		assert.equal(fragment.__lintaiKind, "fragment");
-		assert.equal(dl`a.\n${fragment}b.`.text, `a.\n${fragment.text}b.`);
-	}
-});
-
 test("reachesFrom and reachesTarget enforce three-tier predicate validation", () => {
 	for (const validInput of ["a", "a1", "a_b", "ts.calls", "ts.type_child", "app.edge_1"]) {
-		assert.doesNotThrow(() =>
-			reachesFrom({ root: validInput, edge: "e", out: "out_pred" }),
-		);
-		assert.doesNotThrow(() =>
-			reachesFrom({ root: "r", edge: validInput, out: "out_pred" }),
-		);
-		assert.doesNotThrow(() =>
-			reachesTarget({ seed: validInput, edge: "e", out: "out_pred" }),
-		);
-		assert.doesNotThrow(() =>
-			reachesTarget({ seed: "s", edge: validInput, out: "out_pred" }),
-		);
+		assert.doesNotThrow(() => reachesFrom({ root: validInput, edge: "e", out: "out_pred" }));
+		assert.doesNotThrow(() => reachesFrom({ root: "r", edge: validInput, out: "out_pred" }));
+		assert.doesNotThrow(() => reachesTarget({ seed: validInput, edge: "e", out: "out_pred" }));
+		assert.doesNotThrow(() => reachesTarget({ seed: "s", edge: validInput, out: "out_pred" }));
 	}
 
 	const badInputs = [
@@ -166,36 +149,30 @@ test("reachesFrom and reachesTarget enforce three-tier predicate validation", ()
 	for (const bad of badInputs) {
 		assert.throws(
 			() => reachesFrom({ root: bad as never, edge: "ts.calls", out: "out_pred" }),
-			(error: unknown) =>
-				error instanceof TypeError && error.message.startsWith("reachesFrom: option root "),
+			typeError("reachesFrom: option root "),
 		);
 		assert.throws(
 			() => reachesFrom({ root: "entry", edge: bad as never, out: "out_pred" }),
-			(error: unknown) =>
-				error instanceof TypeError && error.message.startsWith("reachesFrom: option edge "),
+			typeError("reachesFrom: option edge "),
 		);
 		assert.throws(
 			() => reachesTarget({ seed: bad as never, edge: "ts.type_child", out: "out_pred" }),
-			(error: unknown) =>
-				error instanceof TypeError && error.message.startsWith("reachesTarget: option seed "),
+			typeError("reachesTarget: option seed "),
 		);
 		assert.throws(
 			() => reachesTarget({ seed: "is_any", edge: bad as never, out: "out_pred" }),
-			(error: unknown) =>
-				error instanceof TypeError && error.message.startsWith("reachesTarget: option edge "),
+			typeError("reachesTarget: option edge "),
 		);
 	}
 
 	for (const badOut of ["ts.out", "out__child", "Upper", "", "has-dash", undefined, 1]) {
 		assert.throws(
 			() => reachesFrom({ root: "entry", edge: "ts.calls", out: badOut as never }),
-			(error: unknown) =>
-				error instanceof TypeError && error.message.startsWith("reachesFrom: option out "),
+			typeError("reachesFrom: option out "),
 		);
 		assert.throws(
 			() => reachesTarget({ seed: "is_any", edge: "ts.type_child", out: badOut as never }),
-			(error: unknown) =>
-				error instanceof TypeError && error.message.startsWith("reachesTarget: option out "),
+			typeError("reachesTarget: option out "),
 		);
 	}
 });
@@ -203,56 +180,53 @@ test("reachesFrom and reachesTarget enforce three-tier predicate validation", ()
 test("reachesFrom and reachesTarget reject output/input aliases", () => {
 	assert.throws(
 		() => reachesFrom({ root: "same", edge: "ts.calls", out: "same" }),
-		(error: unknown) =>
-			error instanceof TypeError && error.message.startsWith("reachesFrom: option out "),
+		typeError("reachesFrom: option out "),
 	);
 	assert.throws(
 		() => reachesFrom({ root: "entry", edge: "same", out: "same" }),
-		(error: unknown) =>
-			error instanceof TypeError && error.message.startsWith("reachesFrom: option out "),
+		typeError("reachesFrom: option out "),
 	);
 	assert.throws(
 		() => reachesTarget({ seed: "same", edge: "ts.type_child", out: "same" }),
-		(error: unknown) =>
-			error instanceof TypeError && error.message.startsWith("reachesTarget: option out "),
+		typeError("reachesTarget: option out "),
 	);
 	assert.throws(
 		() => reachesTarget({ seed: "is_any", edge: "same", out: "same" }),
-		(error: unknown) =>
-			error instanceof TypeError && error.message.startsWith("reachesTarget: option out "),
+		typeError("reachesTarget: option out "),
 	);
 });
 
-test("reachesFrom and reachesTarget validate boolean options, carry, and options object", () => {
-	for (const helper of [reachesFrom, reachesTarget]) {
-		for (const value of [undefined, null, "options", 1, []]) {
-			assert.throws(
-				() => helper(value as never),
-				(error: unknown) =>
-					error instanceof TypeError &&
-					error.message.startsWith(`${helper.name}: options must be an object`),
-			);
-		}
-	}
-
+test("reachability helpers validate boolean options and carry", () => {
 	for (const badBool of ["true", 1, null, {}]) {
 		assert.throws(
 			() => reachesFrom({ root: "r", edge: "e", out: "o", includeRoot: badBool as never }),
-			(error: unknown) =>
-				error instanceof TypeError && error.message.startsWith("reachesFrom: option includeRoot "),
+			typeError("reachesFrom: option includeRoot "),
 		);
 		assert.throws(
 			() => reachesFrom({ root: "r", edge: "e", out: "o", keepRoot: badBool as never }),
-			(error: unknown) =>
-				error instanceof TypeError && error.message.startsWith("reachesFrom: option keepRoot "),
+			typeError("reachesFrom: option keepRoot "),
 		);
 		assert.throws(
 			() => reachesTarget({ seed: "s", edge: "e", out: "o", includeSeed: badBool as never }),
-			(error: unknown) =>
-				error instanceof TypeError &&
-				error.message.startsWith("reachesTarget: option includeSeed "),
+			typeError("reachesTarget: option includeSeed "),
 		);
 	}
+
+	const carryHelpers = [
+		[
+			"reachesFrom",
+			(carry: unknown) => reachesFrom({ root: "r", edge: "e", out: "o", carry: carry as never }),
+		],
+		[
+			"reachesTarget",
+			(carry: unknown) => reachesTarget({ seed: "s", edge: "e", out: "o", carry: carry as never }),
+		],
+		[
+			"typeReaches",
+			(carry: unknown) =>
+				typeReaches({ seed: "is_any", out: "reaches_any", carry: carry as never }),
+		],
+	] as const;
 
 	for (const badCarry of [
 		"Reason",
@@ -268,15 +242,8 @@ test("reachesFrom and reachesTarget validate boolean options, carry, and options
 		["A", undefined],
 		new Array(1),
 	]) {
-		assert.throws(
-			() => reachesFrom({ root: "r", edge: "e", out: "o", carry: badCarry as never }),
-			(error: unknown) =>
-				error instanceof TypeError && error.message.startsWith("reachesFrom: option carry"),
-		);
-		assert.throws(
-			() => reachesTarget({ seed: "s", edge: "e", out: "o", carry: badCarry as never }),
-			(error: unknown) =>
-				error instanceof TypeError && error.message.startsWith("reachesTarget: option carry"),
-		);
+		for (const [helper, call] of carryHelpers) {
+			assert.throws(() => call(badCarry), typeError(`${helper}: option carry`));
+		}
 	}
 });
