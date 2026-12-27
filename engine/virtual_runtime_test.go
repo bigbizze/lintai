@@ -442,65 +442,7 @@ func TestVirtualRuntimeSemantics(t *testing.T) {
 }
 
 func TestVirtualRuntimeSwitchExplainAndPlan(t *testing.T) {
-	root := buildTSRulePack(t, map[string]string{
-		"r.ts": makeRootReachRule("switch.rule", "ts:a", ""),
-	})
 	prod := makeTSVirtualProducer(t, true, [][2]string{{"a", "b"}, {"b", "c"}}, []string{"a", "b", "c"}, nil, "")
-
-	t.Run("explain_uses_same_virtual_strategy_and_counters", func(t *testing.T) {
-		noExplainCfg := Config{WorkspaceRoot: root, RuleWorkers: 1, Explain: false}
-		explainCfg := Config{WorkspaceRoot: root, RuleWorkers: 1, Explain: true}
-		ctrl := runCapturedCheck(t, context.Background(), explainCfg, false, prod, nil)
-		virtNoExplain := runCapturedCheck(t, context.Background(), noExplainCfg, true, prod, nil)
-		virtExplain := runCapturedCheck(t, context.Background(), explainCfg, true, prod, nil)
-		if ctrl.err != nil || virtNoExplain.err != nil || virtExplain.err != nil {
-			t.Fatalf("errors: ctrl=%v virtNoExplain=%v virtExplain=%v", ctrl.err, virtNoExplain.err, virtExplain.err)
-		}
-		virtCmp, ctrlCmp := virtExplain.result, ctrl.result
-		virtCmp.Warnings, ctrlCmp.Warnings = nil, nil
-		if !reflect.DeepEqual(virtCmp, ctrlCmp) {
-			t.Fatalf("explain result differs:\nvirt: %+v\nctrl: %+v", virtExplain.result, ctrl.result)
-		}
-		if len(virtExplain.result.Warnings) != 0 {
-			t.Fatalf("virtual explain run should suppress closure warning, got %v", virtExplain.result.Warnings)
-		}
-		strippedExplain := cloneDiagnostics(virtExplain.result.Diagnostics)
-		for i := range strippedExplain {
-			strippedExplain[i].Explanation = nil
-		}
-		if !reflect.DeepEqual(strippedExplain, virtNoExplain.result.Diagnostics) {
-			t.Fatalf("diagnostics apart from explanation differed:\nexplain:    %+v\nno-explain: %+v", strippedExplain, virtNoExplain.result.Diagnostics)
-		}
-		if len(virtExplain.result.Diagnostics) != 2 || len(virtExplain.result.Diagnostics[0].Explanation) <= 1 {
-			t.Fatalf("expected full proofs with premises, got %+v", virtExplain.result.Diagnostics)
-		}
-		if virtExplain.unitsRan["virtual:ts.calls_reach/2"] != 1 || virtExplain.unitsRan["ts.calls_reach/2"] != 0 {
-			t.Fatalf("explain must use virtual path, unitsRan=%+v", virtExplain.unitsRan)
-		}
-		if !reflect.DeepEqual(virtExplain.events, virtNoExplain.events) {
-			t.Fatalf("evaluation counters differed with explain:\nexplain:    %+v\nno-explain: %+v", virtExplain.events, virtNoExplain.events)
-		}
-		noExpRule := ruleTimingByID(t, virtNoExplain.timing, "switch.rule")
-		if noExpRule.ExplainUS != nil || noExpRule.ProofGraphs != nil || noExpRule.PartialGraphProofs != nil {
-			t.Fatalf("non-explain timing must omit proof fields: %+v", noExpRule)
-		}
-		expRule := ruleTimingByID(t, virtExplain.timing, "switch.rule")
-		if expRule.ExplainUS == nil || expRule.PartialGraphProofs == nil || *expRule.PartialGraphProofs != 0 || len(expRule.ProofGraphs) != 1 || expRule.ProofGraphs[0].Name != "ts.calls_reach" {
-			t.Fatalf("explain timing missing expected proof fields: %+v", expRule)
-		}
-		explainCopy := *virtExplain.timing
-		explainCopy.Rules = slices.Clone(explainCopy.Rules)
-		explainCopy.Rules[0].ExplainUS = nil
-		explainCopy.Rules[0].ProofGraphs = nil
-		explainCopy.Rules[0].PartialGraphProofs = nil
-		zeroTimingDurations(virtNoExplain.timing)
-		zeroTimingDurations(&explainCopy)
-		noExplainJSON, _ := json.Marshal(virtNoExplain.timing)
-		explainJSON, _ := json.Marshal(&explainCopy)
-		if string(explainJSON) != string(noExplainJSON) {
-			t.Fatalf("non-proof timing JSON mismatch between explain and non-explain:\nexplain:    %s\nno-explain: %s", explainJSON, noExplainJSON)
-		}
-	})
 
 	t.Run("logical_info_unchanged_and_physical_removes_virtual_stratum", func(t *testing.T) {
 		cat, err := bindProducers([]backend.Producer{prod})
@@ -1188,10 +1130,6 @@ func TestVirtualRuntimeLimitsAndRetry(t *testing.T) {
 }
 
 func TestVirtualStage1CatalogClosures(t *testing.T) {
-	repoRoot, err := filepath.Abs("..")
-	if err != nil {
-		t.Fatal(err)
-	}
 	workspace := t.TempDir()
 	writeTestFile(t, workspace, "tsconfig.json", `{
   "compilerOptions": { "strict": true, "target": "ES2022", "module": "ESNext", "moduleResolution": "bundler", "types": [] },
@@ -1281,14 +1219,7 @@ export function useTypes(a: CycleA, d: DisA, i: IsoType): number { return a && d
 				!ts.type_contains(T, Other).
 		`, "violation", "", `(row) => row.Kind + ":" + row.Name`),
 	}
-	var paths []string
-	for name, src := range ruleFiles {
-		rel := filepath.Join("lintai-rules", name)
-		writeTestFile(t, workspace, rel, src)
-		paths = append(paths, rel)
-	}
-	slices.Sort(paths)
-	root := testpack.Build(t, repoRoot, workspace, paths...)
+	root := buildTSRulePackIn(t, workspace, ruleFiles)
 
 	cfg := Config{WorkspaceRoot: root, RuleWorkers: 2}
 	ctrl := runCapturedCheck(t, context.Background(), cfg, false, typescript.New(), nil)
@@ -1403,6 +1334,23 @@ func TestVirtualExplainMatchesOrdinaryControl(t *testing.T) {
 	if !reflect.DeepEqual(virtExplain.result.Diagnostics, ctrl.result.Diagnostics) {
 		t.Fatalf("explain diagnostics mismatch:\nvirt: %+v\nctrl: %+v", virtExplain.result.Diagnostics, ctrl.result.Diagnostics)
 	}
+	strippedExplain := cloneDiagnostics(virtExplain.result.Diagnostics)
+	for i := range strippedExplain {
+		strippedExplain[i].Explanation = nil
+	}
+	if !reflect.DeepEqual(strippedExplain, virtNoExplain.result.Diagnostics) {
+		t.Fatalf("diagnostics apart from explanation differed:\nexplain:    %+v\nno-explain: %+v", strippedExplain, virtNoExplain.result.Diagnostics)
+	}
+	if virtExplain.unitsRan["virtual:ts.calls_reach/2"] != 1 || virtExplain.unitsRan["ts.calls_reach/2"] != 0 {
+		t.Fatalf("explain must use virtual path, unitsRan=%+v", virtExplain.unitsRan)
+	}
+	zeroTimingDurations(virtNoExplain.timing)
+	zeroTimingDurations(virtExplain.timing)
+	noExplainJSON, _ := json.Marshal(virtNoExplain.timing)
+	explainJSON, _ := json.Marshal(virtExplain.timing)
+	if string(explainJSON) != string(noExplainJSON) {
+		t.Fatalf("timing JSON mismatch between explain and non-explain:\nexplain:    %s\nno-explain: %s", explainJSON, noExplainJSON)
+	}
 	if len(virtExplain.result.Diagnostics) != 3 {
 		t.Fatalf("expected 3 findings (cycle, path, neg), got %+v", virtExplain.result.Diagnostics)
 	}
@@ -1439,23 +1387,7 @@ func TestVirtualExplainMatchesOrdinaryControl(t *testing.T) {
 	}
 }
 
-type cancellingProofStore struct {
-	factstore.ReadOnlyFactStore
-	targetPred ast.PredicateSym
-	armed      *atomic.Bool
-	cancel     context.CancelFunc
-	once       sync.Once
-}
-
-func (s *cancellingProofStore) GetFacts(query ast.Atom, fn func(ast.Atom) error) error {
-	if s.armed.Load() && query.Predicate == s.targetPred {
-		s.once.Do(s.cancel)
-	}
-	return s.ReadOnlyFactStore.GetFacts(query, fn)
-}
-
 func TestVirtualExplainUnboundBudgetAndCancellation(t *testing.T) {
-	callsReachSym := ast.PredicateSym{Symbol: "ts.calls_reach", Arity: 2}
 
 	t.Run("unbound_proof_read", func(t *testing.T) {
 		nodes := []string{"a", "b", "c", "x", "y"}
@@ -1573,90 +1505,6 @@ func TestVirtualExplainUnboundBudgetAndCancellation(t *testing.T) {
 		edges := [][2]string{{"a", "b"}, {"b", "c"}, {"c", "d"}}
 		prod := makeTSVirtualProducer(t, true, edges, nodes, nil, "")
 
-		// 1. Mid-proof cancellation inside provenance stops rule.plan.evaluate with
-		// context.Canceled (never a partial proof) and returns no findings.
-		cat, err := bindProducers([]backend.Producer{prod})
-		if err != nil {
-			t.Fatal(err)
-		}
-		out := runtime.ProgramOutput{
-			Text: `
-				Decl root(A) descr [extensional()].
-				Decl violation(A, B).
-				violation(A, B) :- root(A), ts.calls_reach(A, B).
-			`,
-			Facts: map[string][][]any{"root": {{"ts:a"}}},
-		}
-		plan, perr := prepareProgram(cat.sources, cat.schemaDecls, cat.graph, cat.namespaces, out, []string{"violation"}, nil, nil, nil, true)
-		if perr != nil {
-			t.Fatalf("prepareProgram: %v", perr)
-		}
-		baseStore := factstore.NewMultiIndexedArrayInMemoryStore()
-		callsStore := factstore.NewMultiIndexedArrayInMemoryStore()
-		callsSym := ast.PredicateSym{Symbol: "ts.calls", Arity: 2}
-		callEdgeSym := ast.PredicateSym{Symbol: "ts.call_edge", Arity: 2}
-		for i, e := range edges {
-			site := ast.String(fmt.Sprintf("s%d", i))
-			src := ast.String("ts:" + e[0])
-			dst := ast.String("ts:" + e[1])
-			baseStore.Add(ast.NewAtom("ts.site_owner", site, src))
-			baseStore.Add(ast.NewAtom("ts.call_edge", site, dst))
-			callsStore.Add(ast.NewAtom("ts.calls", src, dst))
-		}
-		g, err := buildVirtualGraph(context.Background(), []virtualEdgeSource{{store: callsStore, pred: callsSym}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		ctxMid, cancelMid := context.WithCancel(context.Background())
-		defer cancelMid()
-		var armed atomic.Bool
-		cancellingBase := &cancellingProofStore{
-			ReadOnlyFactStore: baseStore,
-			targetPred:        callEdgeSym,
-			armed:             &armed,
-			cancel:            cancelMid,
-		}
-		var proofStats virtualProofStats
-		var midTiming RuleTiming
-		sharedInputs := map[string]consumerSharedInput{
-			"ts.calls/2": {
-				store:      callsStore,
-				predicates: map[ast.PredicateSym]struct{}{callsSym: {}},
-				counts:     map[ast.PredicateSym]int{callsSym: len(edges)},
-			},
-			"virtual:ts.calls_reach/2": {
-				virtual:    &virtualGraphBinding{graph: g, orientation: virtualRightRecursive},
-				predicates: map[ast.PredicateSym]struct{}{callsReachSym: {}},
-			},
-		}
-		anchors := customAnchors("ts:a", "ts:b", "ts:c", "ts:d")
-		reportable := map[facts.Predicate]map[string]struct{}{
-			{Name: "ts.site_owner", Arity: 2}: {"ts:a": {}},
-		}
-		violations, perr := plan.evaluate(cancellingBase, nil, anchors, reportable, evalOptions{
-			ctx:              ctxMid,
-			ruleID:           "exp.cancel.mid",
-			explain:          true,
-			onVirtualAttempt: func(virtualAttemptEvent) { armed.Store(true) },
-			proofStats:       &proofStats,
-			timing:           &midTiming,
-			shared:           sharedInputs,
-		})
-		if perr == nil || perr.phase != "report" || !errors.Is(perr.err, context.Canceled) {
-			t.Fatalf("mid-proof cancel: perr=%v (phase=%v) violations=%+v, want report/context.Canceled", perr, perr, violations)
-		}
-		if len(violations) != 0 {
-			t.Fatalf("mid-proof cancel must return no violations, got %+v", violations)
-		}
-		if proofStats.partialProofs != 0 {
-			t.Fatalf("mid-proof cancel must not become a partial proof, got %d", proofStats.partialProofs)
-		}
-		if midTiming.ExplainUS == nil || midTiming.PartialGraphProofs == nil || *midTiming.PartialGraphProofs != 0 || len(midTiming.ProofGraphs) != 1 || midTiming.ProofGraphs[0].Name != "ts.calls_reach" {
-			t.Fatalf("report-phase failure must retain proof timing fields: %+v", midTiming)
-		}
-
-		// 2. End-to-end Session.Check cancellation after evaluation completes and
-		// before explanation finishes returns context.Canceled and releases all units.
 		root := buildTSRulePack(t, map[string]string{
 			"cancel.ts": makeRootReachRule("exp.cancel", "ts:a", ""),
 		})

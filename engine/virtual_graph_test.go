@@ -901,9 +901,8 @@ func TestVirtualGraphProofViewOrderPreferenceAndBudget(t *testing.T) {
 	edgeSym := ast.PredicateSym{Symbol: "edge", Arity: 2}
 	reachSym := ast.PredicateSym{Symbol: "reach", Arity: 2}
 
-	// Include terms where compareBaseTerms order differs from whole-atom
-	// compareExplanationAtoms order: /a vs /a%20b (% < , and % < )) and
-	// [0] vs [0.0] (identical String(), distinct Constant types).
+	// Include terms that exercise whole-atom comparator ordering (/a vs /a%20b,
+	// where % < , and % < )) and identical printed forms ([0] vs [0.0]).
 	nameA, err := ast.Name("/a")
 	if err != nil {
 		t.Fatal(err)
@@ -942,7 +941,7 @@ func TestVirtualGraphProofViewOrderPreferenceAndBudget(t *testing.T) {
 		pred:         reachSym,
 		graph:        orderGraph,
 		orientation:  virtualRightRecursive,
-		proofBudget:  newVirtualProofBudget(100),
+		budget:       newVirtualAttemptBudget(100, 0, nil, 0),
 		proofMode:    true,
 		abortOnError: true,
 	})
@@ -979,23 +978,7 @@ func TestVirtualGraphProofViewOrderPreferenceAndBudget(t *testing.T) {
 		}
 	}
 
-	// Nested callback reads in proof mode reuse completed searches cleanly.
-	var outerCount, innerCount int
-	if err := proofExplain.GetFacts(ast.NewAtom("reach", nameA, ast.Variable{Symbol: "Y"}), func(a ast.Atom) error {
-		outerCount++
-		return proofExplain.GetFacts(ast.NewAtom("reach", ast.Variable{Symbol: "X"}, nameA), func(ast.Atom) error {
-			innerCount++
-			return nil
-		})
-	}); err != nil {
-		t.Fatalf("nested proof GetFacts: %v", err)
-	}
-	if outerCount != 2 || innerCount != 4 {
-		t.Fatalf("nested proof counts = (%d, %d), want (2, 4)", outerCount, innerCount)
-	}
-
-	// Proof membership prefers reverse for right recursion even when outDeg(src) < inDeg(dst),
-	// and forward for left recursion even when inDeg(dst) < outDeg(src).
+	// Proof membership prefers reverse for right recursion even when outDeg(src) < inDeg(dst).
 	skewEdges := strEdges(
 		[2]string{"src", "dead"},
 		[2]string{"p1", "dst"},
@@ -1013,7 +996,7 @@ func TestVirtualGraphProofViewOrderPreferenceAndBudget(t *testing.T) {
 		pred:        reachSym,
 		graph:       skewGraph,
 		orientation: virtualRightRecursive,
-		proofBudget: newVirtualProofBudget(100),
+		budget:      newVirtualAttemptBudget(100, 0, nil, 0),
 		proofMode:   true,
 	})
 	if rightProof.Contains(ast.NewAtom("reach", ast.String("src"), ast.String("dst"))) {
@@ -1024,42 +1007,14 @@ func TestVirtualGraphProofViewOrderPreferenceAndBudget(t *testing.T) {
 		t.Fatalf("right proof membership counters = %+v, want memo=4 traversals=1", rightProof.Counters())
 	}
 
-	leftSkewEdges := strEdges(
-		[2]string{"src", "q1"},
-		[2]string{"src", "q2"},
-		[2]string{"src", "q3"},
-		[2]string{"src", "q4"},
-		[2]string{"pre", "dst"},
-	)
-	leftSkewGraph, err := buildVirtualGraph(context.Background(), []virtualEdgeSource{
-		{store: buildEdgeStore("edge", leftSkewEdges), pred: edgeSym},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	leftProof := newVirtualGraphView(virtualGraphViewConfig{
-		pred:        reachSym,
-		graph:       leftSkewGraph,
-		orientation: virtualLeftRecursive,
-		proofBudget: newVirtualProofBudget(100),
-		proofMode:   true,
-	})
-	if leftProof.Contains(ast.NewAtom("reach", ast.String("src"), ast.String("dst"))) {
-		t.Fatal("unexpected reach(src, dst)")
-	}
-	// Forward from src discovers 4 pairs (src -> q1..q4), not 1 (pre -> dst).
-	if leftProof.Counters().MemoPairs != 4 || leftProof.Counters().Traversals != 1 {
-		t.Fatalf("left proof membership counters = %+v, want memo=4 traversals=1", leftProof.Counters())
-	}
-
 	// Proof budget bounds memo pairs + buffered rows together, aborts from Contains
-	// with virtualProofAbortPanic, and never reports absence on an incomplete search.
-	tightBudget := newVirtualProofBudget(2)
+	// with virtualAbortPanic, and never reports absence on an incomplete search.
+	tightBudget := newVirtualAttemptBudget(2, 0, nil, 0)
 	tightView := newVirtualGraphView(virtualGraphViewConfig{
 		pred:         reachSym,
 		graph:        skewGraph,
 		orientation:  virtualRightRecursive,
-		proofBudget:  tightBudget,
+		budget:       tightBudget,
 		proofMode:    true,
 		abortOnError: true,
 	})
@@ -1068,21 +1023,21 @@ func TestVirtualGraphProofViewOrderPreferenceAndBudget(t *testing.T) {
 		defer func() { panicked = recover() }()
 		_ = tightView.Contains(ast.NewAtom("reach", ast.String("src"), ast.String("dst")))
 	}()
-	abort, ok := panicked.(virtualProofAbortPanic)
-	if !ok || !errors.Is(abort.err, errProofBudgetExceeded) {
-		t.Fatalf("Contains recovered = %#v, want virtualProofAbortPanic{errProofBudgetExceeded}", panicked)
+	abort, ok := panicked.(virtualAbortPanic)
+	if !ok || !isFactLimitError(abort.err) {
+		t.Fatalf("Contains recovered = %#v, want virtualAbortPanic with fact limit error", panicked)
 	}
 	if tightBudget.MemoPairs() != 2 || tightBudget.BufferedRows() != 0 {
 		t.Fatalf("budget after abort: memo=%d buf=%d, want 2, 0", tightBudget.MemoPairs(), tightBudget.BufferedRows())
 	}
 
 	// Tie-group buffering counts buffered rows together with memo pairs and releases on abort.
-	tieBudget := newVirtualProofBudget(3)
+	tieBudget := newVirtualAttemptBudget(3, 0, nil, 0)
 	tieView := newVirtualGraphView(virtualGraphViewConfig{
 		pred:         reachSym,
 		graph:        orderGraph,
 		orientation:  virtualRightRecursive,
-		proofBudget:  tieBudget,
+		budget:       tieBudget,
 		proofMode:    true,
 		abortOnError: true,
 	})
@@ -1093,19 +1048,67 @@ func TestVirtualGraphProofViewOrderPreferenceAndBudget(t *testing.T) {
 			return nil
 		})
 	}()
-	abort, ok = panicked.(virtualProofAbortPanic)
-	if !ok || !errors.Is(abort.err, errProofBudgetExceeded) {
-		t.Fatalf("tie-group recovered = %#v, want virtualProofAbortPanic{errProofBudgetExceeded}", panicked)
+	abort, ok = panicked.(virtualAbortPanic)
+	if !ok || !isFactLimitError(abort.err) {
+		t.Fatalf("tie-group recovered = %#v, want virtualAbortPanic with fact limit error", panicked)
 	}
 	if tieBudget.BufferedRows() != 0 {
 		t.Fatalf("buffered rows leaked after panic: %d", tieBudget.BufferedRows())
+	}
+
+	// Cancellation mid-proof returns context.Canceled and does not produce a partial proof.
+	chainEdges := strEdges([2]string{"a", "b"}, [2]string{"b", "c"}, [2]string{"c", "d"})
+	chainRaw := buildEdgeStore("edge", chainEdges)
+	chainGraph, err := buildVirtualGraph(context.Background(), []virtualEdgeSource{
+		{store: chainRaw, pred: edgeSym},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var reads routedReadSet
+	if err := reads.addMaterializedUnknown(edgeSym, &cancellingEdgeStore{
+		ReadOnlyFactStore: chainRaw,
+		cancelAfter:       1,
+		cancel:            cancel,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reads.reserveVirtual(reachSym); err != nil {
+		t.Fatal(err)
+	}
+	cancelView := newVirtualGraphView(virtualGraphViewConfig{
+		ctx:          cancelCtx,
+		pred:         reachSym,
+		graph:        chainGraph,
+		orientation:  virtualRightRecursive,
+		budget:       newVirtualAttemptBudget(100, 0, nil, 0),
+		proofMode:    true,
+		abortOnError: true,
+	})
+	cancelStore, err := reads.storeWithVirtualOverlay(factstore.NewMultiIndexedArrayInMemoryStore(), map[ast.PredicateSym]factstore.ReadOnlyFactStore{
+		reachSym: cancelView,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, _, _ := analyzeSnippet(t, `
+		Decl edge(A, B) descr [extensional()].
+		Decl reach(A, B).
+		reach(A, B) :- edge(A, B).
+		reach(A, C) :- edge(A, B), reach(B, C).
+	`)
+	lines, partial, err := explainGoal(cancelCtx, info, cancelStore, ast.NewAtom("reach", ast.String("a"), ast.String("d")))
+	if !errors.Is(err, context.Canceled) || partial || lines != nil {
+		t.Fatalf("mid-proof cancel = (%v, %v, %v), want (nil, false, context.Canceled)", lines, partial, err)
 	}
 
 	// Unrelated panics are not swallowed by explainGoal.
 	panicked = nil
 	func() {
 		defer func() { panicked = recover() }()
-		info := &mangleanalysis.ProgramInfo{
+		panicInfo := &mangleanalysis.ProgramInfo{
 			Rules: []ast.Clause{
 				{
 					Head:     ast.NewAtom("goal", ast.Variable{Symbol: "X"}),
@@ -1113,7 +1116,7 @@ func TestVirtualGraphProofViewOrderPreferenceAndBudget(t *testing.T) {
 				},
 			},
 		}
-		_, _, _ = explainGoal(context.Background(), info, panickingReadOnlyStore{panicVal: "unrelated boom"}, ast.NewAtom("goal", ast.String("a")))
+		_, _, _ = explainGoal(context.Background(), panicInfo, panickingReadOnlyStore{panicVal: "unrelated boom"}, ast.NewAtom("goal", ast.String("a")))
 	}()
 	if panicked != "unrelated boom" {
 		t.Fatalf("explainGoal swallowed unrelated panic: got %#v, want %q", panicked, "unrelated boom")

@@ -18,11 +18,10 @@ var errVirtualStop = errors.New("virtual stop")
 
 const partialGraphProofBudgetMarker = "[partial: graph proof budget exceeded]"
 
-var errProofBudgetExceeded = errors.New("graph proof budget exceeded")
-
-// virtualAbortPanic aborts synchronous evaluation immediately when a virtual
-// lookup hits the fact limit, context cancellation, or an internal error,
-// because Mangle v0.7.0 ignores GetFacts errors in positive premises.
+// virtualAbortPanic aborts synchronous evaluation or proof search immediately
+// when a virtual lookup hits the fact limit, context cancellation, or an
+// internal error, because Mangle v0.7.0 ignores GetFacts errors in positive
+// premises and provenance ignores GetFacts errors and uses boolean Contains.
 type virtualAbortPanic struct {
 	err error
 }
@@ -30,20 +29,6 @@ type virtualAbortPanic struct {
 func (p virtualAbortPanic) Error() string {
 	if p.err == nil {
 		return "virtual graph abort"
-	}
-	return p.err.Error()
-}
-
-// virtualProofAbortPanic aborts provenance proof search immediately when a
-// virtual proof lookup hits the proof budget, context cancellation, or an
-// internal error, including from boolean Contains.
-type virtualProofAbortPanic struct {
-	err error
-}
-
-func (p virtualProofAbortPanic) Error() string {
-	if p.err == nil {
-		return "virtual graph proof abort"
 	}
 	return p.err.Error()
 }
@@ -321,7 +306,7 @@ func compareBaseTerms(a, b ast.BaseTerm) int {
 	if a.Equals(b) {
 		return 0
 	}
-	if order := strings.Compare(a.String(), b.String()); order != 0 {
+	if order := strings.Compare(a.String()+",", b.String()+","); order != 0 {
 		return order
 	}
 	if left, ok := a.(ast.Constant); ok {
@@ -383,14 +368,15 @@ func checkBudgetTotal(priorRows, derivedRows, memoPairs, limit int) error {
 }
 
 // virtualAttemptBudget tracks the shared per-attempt memoized pair count M
-// across all virtual closures in one evaluation attempt and enforces
-// C + D + M <= L with overflow-safe arithmetic.
+// (plus live buffered rows in proof mode) across all virtual closures and
+// enforces C + D + M + bufferedRows <= L with overflow-safe arithmetic.
 type virtualAttemptBudget struct {
 	limit               int
 	priorRows           int
 	initialWritableRows int
 	writable            factstore.FactStore
 	memoPairs           int
+	bufferedRows        int
 }
 
 func newVirtualAttemptBudget(limit, priorRows int, writable factstore.FactStore, initialWritableRows int) *virtualAttemptBudget {
@@ -407,6 +393,13 @@ func (b *virtualAttemptBudget) MemoPairs() int {
 		return 0
 	}
 	return b.memoPairs
+}
+
+func (b *virtualAttemptBudget) BufferedRows() int {
+	if b == nil {
+		return 0
+	}
+	return b.bufferedRows
 }
 
 func (b *virtualAttemptBudget) DerivedRows() int {
@@ -450,70 +443,37 @@ func (b *virtualAttemptBudget) tryCharge() error {
 	if !ok {
 		return fmt.Errorf("fact size limit reached: memo count exceeds %d", b.limit)
 	}
-	if err := checkBudgetTotal(b.priorRows, b.DerivedRows(), nextM, b.limit); err != nil {
+	totalM, ok := addIntChecked(nextM, b.bufferedRows)
+	if !ok {
+		return fmt.Errorf("fact size limit reached: memo count exceeds %d", b.limit)
+	}
+	if err := checkBudgetTotal(b.priorRows, b.DerivedRows(), totalM, b.limit); err != nil {
 		return err
 	}
 	b.memoPairs = nextM
 	return nil
 }
 
-type virtualProofBudget struct {
-	limit        int
-	memoPairs    int
-	bufferedRows int
-}
-
-func newVirtualProofBudget(limit int) *virtualProofBudget {
-	return &virtualProofBudget{limit: limit}
-}
-
-func (b *virtualProofBudget) MemoPairs() int {
-	if b == nil {
-		return 0
-	}
-	return b.memoPairs
-}
-
-func (b *virtualProofBudget) BufferedRows() int {
-	if b == nil {
-		return 0
-	}
-	return b.bufferedRows
-}
-
-func (b *virtualProofBudget) tryChargeMemo() error {
-	if b == nil {
-		return nil
-	}
-	nextMemo, ok := addIntChecked(b.memoPairs, 1)
-	if !ok {
-		return errProofBudgetExceeded
-	}
-	total, ok := addIntChecked(nextMemo, b.bufferedRows)
-	if !ok || total > b.limit {
-		return errProofBudgetExceeded
-	}
-	b.memoPairs = nextMemo
-	return nil
-}
-
-func (b *virtualProofBudget) tryReserveBuffered(n int) error {
+func (b *virtualAttemptBudget) tryReserveBuffered(n int) error {
 	if b == nil || n <= 0 {
 		return nil
 	}
 	nextBuf, ok := addIntChecked(b.bufferedRows, n)
 	if !ok {
-		return errProofBudgetExceeded
+		return fmt.Errorf("fact size limit reached: buffered rows exceed %d", b.limit)
 	}
-	total, ok := addIntChecked(b.memoPairs, nextBuf)
-	if !ok || total > b.limit {
-		return errProofBudgetExceeded
+	totalM, ok := addIntChecked(b.memoPairs, nextBuf)
+	if !ok {
+		return fmt.Errorf("fact size limit reached: total exceeds %d", b.limit)
+	}
+	if err := checkBudgetTotal(b.priorRows, b.DerivedRows(), totalM, b.limit); err != nil {
+		return err
 	}
 	b.bufferedRows = nextBuf
 	return nil
 }
 
-func (b *virtualProofBudget) releaseBuffered(n int) {
+func (b *virtualAttemptBudget) releaseBuffered(n int) {
 	if b == nil || n <= 0 {
 		return
 	}
@@ -540,7 +500,6 @@ type virtualGraphViewConfig struct {
 	graph        *virtualGraph
 	orientation  virtualClosureOrientation
 	budget       *virtualAttemptBudget
-	proofBudget  *virtualProofBudget
 	proofMode    bool
 	abortOnError bool
 }
@@ -554,14 +513,12 @@ type virtualGraphView struct {
 	graph        *virtualGraph
 	orientation  virtualClosureOrientation
 	budget       *virtualAttemptBudget
-	proofBudget  *virtualProofBudget
 	proofMode    bool
 	abortOnError bool
 
 	pairs           map[uint64]struct{}
 	forwardComplete map[uint32][]uint32
 	reverseComplete map[uint32][]uint32
-	proofSources    []uint32
 	bitsetPool      [][]uint64
 	counters        virtualGraphCounters
 }
@@ -580,14 +537,9 @@ func newVirtualGraphView(cfg virtualGraphViewConfig) *virtualGraphView {
 		graph:        cfg.graph,
 		orientation:  cfg.orientation,
 		budget:       cfg.budget,
-		proofBudget:  cfg.proofBudget,
 		proofMode:    cfg.proofMode,
 		abortOnError: cfg.abortOnError,
 	}
-}
-
-func (v *virtualGraphView) isExplanationOrdered(pred ast.PredicateSym) bool {
-	return v.proofMode && pred == v.pred
 }
 
 func (v *virtualGraphView) Counters() virtualGraphCounters {
@@ -665,9 +617,6 @@ func packPair(src, dst uint32) uint64 {
 
 func (v *virtualGraphView) fail(err error) error {
 	if v.abortOnError {
-		if v.proofMode {
-			panic(virtualProofAbortPanic{err: err})
-		}
 		panic(virtualAbortPanic{err: err})
 	}
 	return err
@@ -690,20 +639,11 @@ func (v *virtualGraphView) recordPair(srcID, dstID uint32) error {
 	if _, exists := v.pairs[key]; exists {
 		return nil
 	}
-	if v.proofMode {
-		if err := v.proofBudget.tryChargeMemo(); err != nil {
-			if ctxErr := checkContextDone(v.ctx, v.done); ctxErr != nil {
-				return ctxErr
-			}
-			return err
+	if err := v.budget.tryCharge(); err != nil {
+		if ctxErr := checkContextDone(v.ctx, v.done); ctxErr != nil {
+			return ctxErr
 		}
-	} else {
-		if err := v.budget.tryCharge(); err != nil {
-			if ctxErr := checkContextDone(v.ctx, v.done); ctxErr != nil {
-				return ctxErr
-			}
-			return err
-		}
+		return err
 	}
 	if v.pairs == nil {
 		v.pairs = make(map[uint64]struct{})
@@ -803,6 +743,16 @@ func (v *virtualGraphView) lookupReverse(dstTerm ast.BaseTerm, cb func(ast.Atom)
 	return v.scanFrom(dstID, true, cb)
 }
 
+func (v *virtualGraphView) lookupSource(srcID uint32, sameVar bool, cb func(ast.Atom) error) error {
+	if sameVar {
+		if v.graph.inDegree(srcID) == 0 {
+			return nil
+		}
+		return v.checkMembership(srcID, srcID, cb)
+	}
+	return v.scanFrom(srcID, false, cb)
+}
+
 func (v *virtualGraphView) lookupUnbound(sameVar bool, cb func(ast.Atom) error) error {
 	v.counters.Unbound++
 	if !v.graph.hasAnyEdge() {
@@ -815,65 +765,30 @@ func (v *virtualGraphView) lookupUnbound(sameVar bool, cb func(ast.Atom) error) 
 		if err := checkContextDone(v.ctx, v.done); err != nil {
 			return v.fail(err)
 		}
-		if sameVar {
-			if v.graph.inDegree(srcID) == 0 {
-				continue
-			}
-			if err := v.checkMembership(srcID, srcID, cb); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := v.scanFrom(srcID, false, cb); err != nil {
+		if err := v.lookupSource(srcID, sameVar, cb); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (v *virtualGraphView) ensureProofSources() []uint32 {
-	if v.proofSources != nil {
-		return v.proofSources
-	}
-	sorted := slices.Clone(v.graph.sources)
-	slices.SortFunc(sorted, func(a, b uint32) int {
-		ka := v.graph.terms[a].String() + ","
-		kb := v.graph.terms[b].String() + ","
-		if c := strings.Compare(ka, kb); c != 0 {
-			return c
-		}
-		return compareBaseTerms(v.graph.terms[a], v.graph.terms[b])
-	})
-	v.proofSources = sorted
-	return sorted
-}
-
 func (v *virtualGraphView) lookupUnboundProof(sameVar bool, cb func(ast.Atom) error) error {
-	sorted := v.ensureProofSources()
-	for start := 0; start < len(sorted); {
+	sources := v.graph.sources
+	for start := 0; start < len(sources); {
 		if err := checkContextDone(v.ctx, v.done); err != nil {
 			return v.fail(err)
 		}
-		prefix := v.graph.terms[sorted[start]].String() + ","
+		prefix := v.graph.terms[sources[start]].String() + ","
 		end := start + 1
-		for end < len(sorted) && strings.HasPrefix(v.graph.terms[sorted[end]].String()+",", prefix) {
+		for end < len(sources) && strings.HasPrefix(v.graph.terms[sources[end]].String()+",", prefix) {
 			end++
 		}
 		if end == start+1 {
-			srcID := sorted[start]
-			if sameVar {
-				if v.graph.inDegree(srcID) > 0 {
-					if err := v.checkMembership(srcID, srcID, cb); err != nil {
-						return err
-					}
-				}
-			} else {
-				if err := v.scanFrom(srcID, false, cb); err != nil {
-					return err
-				}
+			if err := v.lookupSource(sources[start], sameVar, cb); err != nil {
+				return err
 			}
 		} else {
-			if err := v.streamUnboundProofGroup(sorted[start:end], sameVar, cb); err != nil {
+			if err := v.streamUnboundProofGroup(sources[start:end], sameVar, cb); err != nil {
 				return err
 			}
 		}
@@ -886,13 +801,13 @@ func (v *virtualGraphView) streamUnboundProofGroup(group []uint32, sameVar bool,
 	var buf []ast.Atom
 	reserved := 0
 	defer func() {
-		v.proofBudget.releaseBuffered(reserved)
+		v.budget.releaseBuffered(reserved)
 	}()
 	collect := func(atom ast.Atom) error {
 		if err := checkContextDone(v.ctx, v.done); err != nil {
 			return v.fail(err)
 		}
-		if err := v.proofBudget.tryReserveBuffered(1); err != nil {
+		if err := v.budget.tryReserveBuffered(1); err != nil {
 			return v.fail(err)
 		}
 		reserved++
@@ -903,16 +818,7 @@ func (v *virtualGraphView) streamUnboundProofGroup(group []uint32, sameVar bool,
 		if err := checkContextDone(v.ctx, v.done); err != nil {
 			return v.fail(err)
 		}
-		if sameVar {
-			if v.graph.inDegree(srcID) == 0 {
-				continue
-			}
-			if err := v.checkMembership(srcID, srcID, collect); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := v.scanFrom(srcID, false, collect); err != nil {
+		if err := v.lookupSource(srcID, sameVar, collect); err != nil {
 			return err
 		}
 	}
