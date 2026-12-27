@@ -1094,33 +1094,14 @@ func TestPrepareProgramRejectsInvalidSharedStratumSplit(t *testing.T) {
 	evenSym := ast.PredicateSym{Symbol: "demo.even_reach", Arity: 2}
 	oddSym := ast.PredicateSym{Symbol: "demo.odd_reach", Arity: 2}
 
-	chainProd := newCustomCatalogProducer(t, "demo", `
-		Decl edge(A, B) descr [extensional()].
-	`, `
-		Decl step(A, B).
-		Decl reach(A, B).
-		step(A, B) :- edge(A, B).
-		reach(A, B) :- step(A, B).
-		reach(A, C) :- reach(A, B), step(B, C).
-	`, nil, nil)
-	chainCat, err := bindProducers([]backend.Producer{chainProd})
-	if err != nil {
-		t.Fatal(err)
-	}
-	stepSym := ast.PredicateSym{Symbol: "demo.step", Arity: 2}
-	reachSym := ast.PredicateSym{Symbol: "demo.reach", Arity: 2}
-
 	cases := []struct {
-		name           string
-		cat            producerCatalog
-		graph          *catalogGraph
-		ruleText       string
-		expectNonEmpty []string
-		wantSub        string
+		name     string
+		graph    *catalogGraph
+		ruleText string
+		wantSub  string
 	}{
 		{
 			name: "mixed_shared_and_private_stratum",
-			cat:  mutualCat,
 			graph: func() *catalogGraph {
 				u := &catalogSCCUnit{
 					id:      "demo.even_reach/2",
@@ -1139,7 +1120,6 @@ func TestPrepareProgramRejectsInvalidSharedStratumSplit(t *testing.T) {
 		},
 		{
 			name: "mixed_distinct_unit_ids_in_stratum",
-			cat:  mutualCat,
 			graph: func() *catalogGraph {
 				uEven := &catalogSCCUnit{
 					id:      "demo.even_reach/2",
@@ -1160,70 +1140,19 @@ func TestPrepareProgramRejectsInvalidSharedStratumSplit(t *testing.T) {
 			`,
 			wantSub: "mixes distinct catalog units",
 		},
-		{
-			name: "private_clause_references_unrouted_shared_predicate",
-			cat:  chainCat,
-			graph: func() *catalogGraph {
-				uStep := &catalogSCCUnit{
-					id:      "demo.step/2",
-					predSet: map[ast.PredicateSym]struct{}{stepSym: {}},
-				}
-				uReach := &catalogSCCUnit{
-					id:       "demo.reach/2",
-					predSet:  map[ast.PredicateSym]struct{}{reachSym: {}},
-					unitDeps: []string{uStep.id},
-				}
-				// Omit stepSym from predToUnit so step/2 is pulled in only via unitDeps
-				// and not marked as a direct dependency of the consumer.
-				return &catalogGraph{
-					units:      map[string]*catalogSCCUnit{uStep.id: uStep, uReach.id: uReach},
-					predToUnit: map[ast.PredicateSym]*catalogSCCUnit{reachSym: uReach},
-				}
-			}(),
-			ruleText: `
-				Decl violation(A, B).
-				violation(A, B) :- demo.reach(A, B), demo.step(A, B).
-			`,
-			wantSub: "unrouted shared predicate",
-		},
-		{
-			name: "expect_non_empty_references_unrouted_shared_predicate",
-			cat:  chainCat,
-			graph: func() *catalogGraph {
-				uStep := &catalogSCCUnit{
-					id:      "demo.step/2",
-					predSet: map[ast.PredicateSym]struct{}{stepSym: {}},
-				}
-				uReach := &catalogSCCUnit{
-					id:       "demo.reach/2",
-					predSet:  map[ast.PredicateSym]struct{}{reachSym: {}},
-					unitDeps: []string{uStep.id},
-				}
-				return &catalogGraph{
-					units:      map[string]*catalogSCCUnit{uStep.id: uStep, uReach.id: uReach},
-					predToUnit: map[ast.PredicateSym]*catalogSCCUnit{reachSym: uReach},
-				}
-			}(),
-			ruleText: `
-				Decl violation(A, B).
-				violation(A, B) :- demo.reach(A, B).
-			`,
-			expectNonEmpty: []string{"demo.step"},
-			wantSub:        "unrouted shared predicate",
-		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			_, perr := prepareProgram(
-				tc.cat.sources,
-				tc.cat.schemaDecls,
+				mutualCat.sources,
+				mutualCat.schemaDecls,
 				tc.graph,
-				tc.cat.namespaces,
+				mutualCat.namespaces,
 				runtime.ProgramOutput{Text: tc.ruleText},
 				[]string{"violation"},
 				nil,
-				tc.expectNonEmpty,
+				nil,
 				nil,
 			)
 			if perr == nil {
@@ -1294,7 +1223,7 @@ func TestRunCatalogUnitFailsOnNilDependencyStore(t *testing.T) {
 	}
 }
 
-func TestRunCatalogUnitPostEvalTotalLimitDoesNotRetry(t *testing.T) {
+func TestEvalStratifiedFactLimitRetry(t *testing.T) {
 	prod := newCustomCatalogProducer(t, "demo", `
 		Decl big(X, K) descr [extensional()].
 		Decl small(K, Y) descr [extensional()].
@@ -1315,8 +1244,7 @@ func TestRunCatalogUnitPostEvalTotalLimitDoesNotRetry(t *testing.T) {
 
 	baseRaw := factstore.NewMultiIndexedArrayInMemoryStore()
 	// big has 6 rows, small has 2 rows (so join planner reorders big, small -> small, big).
-	// Clause 1 produces 3 rows (<= limit 4); clause 2 produces 3 distinct rows (<= limit 4).
-	// Combined total is 6 rows > limit 4, triggering post-evaluation total limit.
+	// Each clause produces 3 rows, so the unit derives 6 rows in total.
 	for i := range 3 {
 		baseRaw.Add(ast.NewAtom("demo.big", ast.String(fmt.Sprintf("b%d", i)), ast.String("k0")))
 	}
@@ -1334,43 +1262,40 @@ func TestRunCatalogUnitPostEvalTotalLimitDoesNotRetry(t *testing.T) {
 		{Symbol: "demo.small", Arity: 2}: 2,
 		{Symbol: "demo.extra", Arity: 2}: 3,
 	}
-	// Confirm join planner actually reorders clause 1.
-	planned := planJoinOrder(unit.info, unit.predToStratum, factCounts)
-	if !planned.changed {
-		t.Fatal("expected join planner to reorder big/small clause")
+	cases := []struct {
+		name          string
+		factLimit     int
+		priorRows     int
+		wantErr       string
+		wantFallback  bool
+		wantReordered bool
+	}{
+		{name: "mangle_limit_retries_written_order", factLimit: 4, wantErr: `"demo.out(X,Y)" 6 > 4`, wantFallback: true},
+		{name: "cumulative_limit_does_not_retry", factLimit: 6, priorRows: 1, wantErr: "fact size limit reached 7 > 6", wantReordered: true},
 	}
-
-	countingBase := newCountingReadStore(baseRaw)
-	run := &catalogUnitRun{
-		unit:   unit,
-		done:   make(chan struct{}),
-		status: TimingStatusCancelled,
-	}
-	assembled := composedFacts{
-		base:       countingBase,
-		factCounts: factCounts,
-	}
-
-	runCatalogUnit(context.Background(), run, assembled, Config{FactLimit: 4}, testHooks{})
-	if run.status != TimingStatusFailed {
-		t.Fatalf("status = %q, want %q", run.status, TimingStatusFailed)
-	}
-	if run.rootCauseErr == nil || !strings.Contains(run.rootCauseErr.Error(), "fact size limit reached") {
-		t.Fatalf("rootCauseErr = %v, want fact size limit error", run.rootCauseErr)
-	}
-
-	extraScans := 0
-	unindexedBigScans := 0
-	for _, q := range countingBase.queries {
-		if q.predicate == "demo.extra" {
-			extraScans++
-		}
-		if q.predicate == "demo.big" && !q.boundMask[0] && !q.boundMask[1] {
-			unindexedBigScans++
-		}
-	}
-	if extraScans != 1 || unindexedBigScans != 0 {
-		t.Fatalf("post-evaluation total limit retried in written order: extraScans=%d unindexedBigScans=%d queries=%+v",
-			extraScans, unindexedBigScans, countingBase.queries)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reads, err := newRoutedReadSet(baseRaw, unit.baseDeps, factCounts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := evalStratifiedWithRetry(stratifiedEvalParams{
+				info:          unit.info,
+				strata:        unit.strata,
+				predToStratum: unit.predToStratum,
+				reads:         reads,
+				factLimit:     tc.factLimit,
+				priorRows:     tc.priorRows,
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want %q", err, tc.wantErr)
+			}
+			if got := res.fallbackDuration != nil; got != tc.wantFallback {
+				t.Fatalf("fallback = %v, want %v", got, tc.wantFallback)
+			}
+			if got := res.reorderedStrata[0]; got != tc.wantReordered {
+				t.Fatalf("reordered = %v, want %v", got, tc.wantReordered)
+			}
+		})
 	}
 }

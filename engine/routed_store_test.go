@@ -161,12 +161,6 @@ func TestRoutedFactStoreExclusiveOwnershipAndNoRemove(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, ok := reads.rows(baseSym); !ok || n != 1 {
-		t.Fatalf("reads.rows(base_a) = (%d, %v), want (1, true)", n, ok)
-	}
-	if n, ok := reads.rows(emptyBaseSym); !ok || n != 0 {
-		t.Fatalf("reads.rows(base_empty) = (%d, %v), want (0, true)", n, ok)
-	}
 	if _, err := reads.addOne(sharedSym, nil, nil); err == nil {
 		t.Fatal("expected nil store registration to fail")
 	}
@@ -304,11 +298,8 @@ func TestRoutedFactStoreMergeSkipsRoutedPredicates(t *testing.T) {
 	}
 
 	rawWritable := factstore.NewMultiIndexedArrayInMemoryStore()
-	counter := &countingFactStore{
-		MultiIndexedArrayInMemoryStore: rawWritable,
-		counts:                         make(map[ast.PredicateSym]int),
-	}
-	store := reads.store(counter)
+	store := reads.store(rawWritable)
+	store.counts = make(map[ast.PredicateSym]int)
 
 	other := factstore.NewMultiIndexedArrayInMemoryStore()
 	other.Add(ast.NewAtom("base_a", ast.String("override")))
@@ -331,11 +322,9 @@ func TestRoutedFactStoreMergeSkipsRoutedPredicates(t *testing.T) {
 	if !store.Contains(ast.NewAtom("derived_x", ast.String("d1"))) || !store.Contains(ast.NewAtom("derived_x", ast.String("d2"))) {
 		t.Fatal("Merge did not forward non-routed derived_x rows")
 	}
-	if got := counter.counts[ast.PredicateSym{Symbol: "derived_x", Arity: 1}]; got != 2 {
-		t.Fatalf("countingFactStore derived_x count = %d, want 2", got)
-	}
-	if _, leaked := counter.counts[baseSym]; leaked {
-		t.Fatal("countingFactStore recorded routed predicate during Merge")
+	wantCounts := map[ast.PredicateSym]int{{Symbol: "derived_x", Arity: 1}: 2}
+	if !reflect.DeepEqual(store.counts, wantCounts) {
+		t.Fatalf("counts = %v, want %v without routed or internal predicates", store.counts, wantCounts)
 	}
 	// 1 base_a + 2 derived_x + 1 __tmp = 4
 	if got := store.EstimateFactCount(); got != 4 {
@@ -499,7 +488,6 @@ func TestRoutedFactStoreDifferentialParityWithMergedStoreRace(t *testing.T) {
 	sharedStore.Add(ast.NewAtom("demo.calls_reach", ast.String("fn:skip"), ast.String("fn:c")))
 	callsReachSym := ast.PredicateSym{Symbol: "demo.calls_reach", Arity: 2}
 	sharedInput := consumerSharedInput{
-		id:         "demo.calls_reach/2",
 		store:      sharedStore,
 		predicates: map[ast.PredicateSym]struct{}{callsReachSym: {}},
 		counts:     map[ast.PredicateSym]int{callsReachSym: 4},
@@ -583,11 +571,6 @@ func TestRoutedFactStoreDifferentialParityWithMergedStoreRace(t *testing.T) {
 			t.Fatalf("EstimateFactCount (shared=%v): routed=%d ref=%d",
 				withShared, routedStore.EstimateFactCount(), refStore.EstimateFactCount())
 		}
-		routedTyped := routedStore.(*RoutedFactStore)
-		if routedStore.EstimateFactCount() != routedTyped.readOnlyTotal+routedWritable.EstimateFactCount() {
-			t.Fatalf("EstimateFactCount (shared=%v): got %d, want readOnlyTotal(%d)+writable(%d)",
-				withShared, routedStore.EstimateFactCount(), routedTyped.readOnlyTotal, routedWritable.EstimateFactCount())
-		}
 
 		// Routed ListPredicates includes known-empty routed predicates in addition to every predicate in refStore.
 		for _, emptySym := range []ast.PredicateSym{
@@ -612,13 +595,12 @@ func TestRoutedFactStoreDifferentialParityWithMergedStoreRace(t *testing.T) {
 	secondSharedStore.Add(ast.NewAtom("demo.calls_reach", ast.String("fn:skip"), ast.String("fn:c")))
 	secondSpy := &spyReadStore{ReadOnlyFactStore: secondSharedStore}
 	duplicateShared := consumerSharedInput{
-		id:         "demo.calls_reach_dup/2",
 		store:      secondSpy,
 		predicates: map[ast.PredicateSym]struct{}{callsReachSym: {}},
 		counts:     map[ast.PredicateSym]int{callsReachSym: 4},
 	}
 	violations, perr := plan.evaluate(baseStore, factCounts, anchors, reportable, evalOptions{
-		shared: []consumerSharedInput{sharedInput, duplicateShared},
+		shared: map[string]consumerSharedInput{"demo.calls_reach/2": sharedInput, "demo.calls_reach_dup/2": duplicateShared},
 	})
 	if perr != nil {
 		t.Fatalf("evaluate with overlapping shared inputs failed: %v", perr)
@@ -648,7 +630,7 @@ func TestRoutedFactStoreDifferentialParityWithMergedStoreRace(t *testing.T) {
 				opts.timing = &timing
 			}
 			if id%3 != 0 {
-				opts.shared = []consumerSharedInput{sharedInput}
+				opts.shared = map[string]consumerSharedInput{"demo.calls_reach/2": sharedInput}
 			}
 			violations, perr := plan.evaluate(baseStore, factCounts, anchors, reportable, opts)
 			if perr != nil {

@@ -78,7 +78,7 @@ type evalOptions struct {
 	timing               *RuleTiming
 	disableJoinReorder   bool
 	disableDemandRewrite bool
-	shared               []consumerSharedInput
+	shared               map[string]consumerSharedInput
 }
 
 type suppressionPolicy struct {
@@ -204,16 +204,10 @@ func prepareProgram(catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym
 		if _, isBase := basePredicates[head]; isBase {
 			return nil, failPhase("program_analysis", "clause head %s targets read-only base predicate", head)
 		}
-		if _, isRuleFact := ruleFactCounts[head]; isRuleFact {
-			return nil, failPhase("program_analysis", "clause head %s targets read-only facts() predicate", head)
-		}
 	}
 	for _, fact := range info.InitialFacts {
 		if _, isBase := basePredicates[fact.Predicate]; isBase {
 			return nil, failPhase("program_analysis", "fact %s targets read-only base predicate", fact)
-		}
-		if _, isRuleFact := ruleFactCounts[fact.Predicate]; isRuleFact {
-			return nil, failPhase("program_analysis", "fact %s targets read-only facts() predicate", fact)
 		}
 	}
 	privatePlan, perr := buildPrivateRulePlan(info, strata, expectSyms, graph)
@@ -282,41 +276,8 @@ func generatedRulePlanKey(catalogIdentity string, output runtime.ProgramOutput, 
 	return hex.EncodeToString(digest[:]), nil
 }
 
-type factLimitKind uint8
-
-const (
-	factLimitIntermediate factLimitKind = iota + 1
-	factLimitTotal
-)
-
-type factLimitError struct {
-	kind factLimitKind
-	msg  string
-}
-
-func (e *factLimitError) Error() string {
-	return e.msg
-}
-
-func isRetryableFactLimit(err error) bool {
-	var limitErr *factLimitError
-	return errors.As(err, &limitErr) && limitErr.kind == factLimitIntermediate
-}
-
-func classifyMangleFactLimitError(err error) error {
-	if err == nil {
-		return nil
-	}
-	const prefix = "fact size limit reached"
-	msg := err.Error()
-	if !strings.HasPrefix(msg, prefix) {
-		return err
-	}
-	rest := strings.TrimPrefix(msg, prefix)
-	if len(rest) > 1 && rest[0] == ' ' && rest[1] >= '0' && rest[1] <= '9' {
-		return &factLimitError{kind: factLimitTotal, msg: msg}
-	}
-	return &factLimitError{kind: factLimitIntermediate, msg: msg}
+func isFactLimitError(err error) bool {
+	return err != nil && strings.HasPrefix(err.Error(), "fact size limit reached")
 }
 
 type stratifiedEvalParams struct {
@@ -334,8 +295,6 @@ type stratifiedEvalParams struct {
 
 type stratifiedEvalResult struct {
 	store            *RoutedFactStore
-	rawDerived       *factstore.MultiIndexedArrayInMemoryStore
-	counts           map[ast.PredicateSym]int
 	stats            mangleengine.Stats
 	reorderedStrata  map[int]bool
 	evalDuration     time.Duration
@@ -348,10 +307,7 @@ func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult,
 		effectiveLimit = DefaultFactLimit
 	}
 	if params.priorRows > effectiveLimit {
-		return stratifiedEvalResult{}, &factLimitError{
-			kind: factLimitTotal,
-			msg:  fmt.Sprintf("fact size limit reached %d > %d", params.priorRows, effectiveLimit),
-		}
+		return stratifiedEvalResult{}, fmt.Errorf("fact size limit reached %d > %d", params.priorRows, effectiveLimit)
 	}
 
 	evalInfo := params.info
@@ -362,31 +318,24 @@ func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult,
 		evalInfo = planned.info
 	}
 
-	newAttemptStore := func() (*RoutedFactStore, *factstore.MultiIndexedArrayInMemoryStore, int, *countingFactStore) {
-		rawDerived := factstore.NewMultiIndexedArrayInMemoryStore()
-		var derived factstore.FactStore = rawDerived
-		var counter *countingFactStore
+	newAttemptStore := func() (*RoutedFactStore, int) {
+		store := params.reads.store(factstore.NewMultiIndexedArrayInMemoryStore())
 		if params.countRows {
-			counter = &countingFactStore{
-				MultiIndexedArrayInMemoryStore: rawDerived,
-				counts:                         make(map[ast.PredicateSym]int),
-			}
-			derived = counter
+			store.counts = make(map[ast.PredicateSym]int)
 		}
-		store := params.reads.store(derived)
 		for _, fact := range params.info.InitialFacts {
 			store.Add(fact)
 		}
-		return store, rawDerived, rawDerived.EstimateFactCount(), counter
+		return store, store.writable.EstimateFactCount()
 	}
 
-	store, rawDerived, initialWritableRows, counter := newAttemptStore()
+	store, initialWritableRows := newAttemptStore()
 	evalStart := time.Now()
 	stats, evalErr := runEvaluation(evalInfo, params.strata, params.predToStratum, store, effectiveLimit, params.beforeEvaluation)
 	reordered := planned.reorderedStrata
 	var fallbackDuration *time.Duration
-	if evalErr != nil && planned.changed && isRetryableFactLimit(evalErr) && (params.ctx == nil || params.ctx.Err() == nil) {
-		store, rawDerived, initialWritableRows, counter = newAttemptStore()
+	if evalErr != nil && planned.changed && isFactLimitError(evalErr) && (params.ctx == nil || params.ctx.Err() == nil) {
+		store, initialWritableRows = newAttemptStore()
 		fallbackStart := time.Now()
 		stats, evalErr = runEvaluation(params.info, params.strata, params.predToStratum, store, effectiveLimit, nil)
 		d := time.Since(fallbackStart)
@@ -394,23 +343,14 @@ func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult,
 		reordered = nil
 	}
 	if evalErr == nil {
-		derivedRows := rawDerived.EstimateFactCount() - initialWritableRows
+		derivedRows := store.writable.EstimateFactCount() - initialWritableRows
 		if totalRows := params.priorRows + derivedRows; totalRows > effectiveLimit {
-			evalErr = &factLimitError{
-				kind: factLimitTotal,
-				msg:  fmt.Sprintf("fact size limit reached %d > %d", totalRows, effectiveLimit),
-			}
+			evalErr = fmt.Errorf("fact size limit reached %d > %d", totalRows, effectiveLimit)
 		}
 	}
 	evalDuration := time.Since(evalStart)
-	var counts map[ast.PredicateSym]int
-	if counter != nil {
-		counts = counter.counts
-	}
 	return stratifiedEvalResult{
 		store:            store,
-		rawDerived:       rawDerived,
-		counts:           counts,
 		stats:            stats,
 		reorderedStrata:  reordered,
 		evalDuration:     evalDuration,
@@ -455,17 +395,11 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 		var sharedCounts map[ast.PredicateSym]int
 
 		if priv != nil && len(options.shared) > 0 {
-			inputByID := make(map[string]consumerSharedInput, len(options.shared))
-			for _, input := range options.shared {
-				if _, exists := inputByID[input.id]; !exists {
-					inputByID[input.id] = input
-				}
-			}
 			if options.timing != nil {
 				sharedCounts = make(map[ast.PredicateSym]int, len(priv.sharedPredicates))
 			}
 			for _, unitID := range priv.transitiveUnitIDs {
-				input, ok := inputByID[unitID]
+				input, ok := options.shared[unitID]
 				if !ok {
 					return evalAttempt{}, failPhase("evaluation", "shared unit %s input is unavailable", unitID)
 				}
@@ -535,8 +469,7 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 
 	totalEvalDuration := attempt.res.evalDuration
 	fallbackDuration := attempt.res.fallbackDuration
-	var limitErr *factLimitError
-	if useDemand && !options.explain && errors.As(attempt.evalErr, &limitErr) {
+	if useDemand && !options.explain && isFactLimitError(attempt.evalErr) {
 		fallbackAttempt, fbSetupErr := runAttempt(plan.info, plan.strata, plan.predToStratum, plan.private, nil)
 		if fbSetupErr != nil {
 			return nil, fbSetupErr
@@ -559,12 +492,12 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 					attempt.activePrivate.stratumLayout,
 					attempt.sharedCounts,
 					attempt.res.stats,
-					attempt.res.counts,
+					attempt.res.store.counts,
 					attempt.res.reorderedStrata,
 					recursiveStrata,
 				)
 			} else {
-				options.timing.Strata = buildStrataTimings(attempt.res.stats, attempt.res.counts, attempt.res.reorderedStrata, recursiveStrata)
+				options.timing.Strata = buildStrataTimings(attempt.res.stats, attempt.res.store.counts, attempt.res.reorderedStrata, recursiveStrata)
 			}
 		}
 	}
@@ -695,7 +628,7 @@ func runEvaluation(info *mangleanalysis.ProgramInfo, strata []mangleanalysis.Nod
 		mangleengine.WithCreatedFactLimit(factLimit),
 		mangleengine.WithExternalPredicates(externalPredicates),
 	)
-	return stats, classifyMangleFactLimitError(err)
+	return stats, err
 }
 
 var forbiddenTimeFunctions = map[string]struct{}{

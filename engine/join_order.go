@@ -59,11 +59,7 @@ func collectKnownEDBCounts(info *mangleanalysis.ProgramInfo, reads routedReadSet
 		if isExternalPredicate(info, pred) {
 			continue
 		}
-		if rows, ok := reads.rows(pred); ok {
-			counts[pred] = rows
-		} else {
-			counts[pred] = 0
-		}
+		counts[pred] = reads.readOnly[pred].rows
 	}
 	for _, fact := range info.InitialFacts {
 		if _, ok := counts[fact.Predicate]; ok {

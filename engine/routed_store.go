@@ -18,6 +18,9 @@ type RoutedFactStore struct {
 	readOnly      map[ast.PredicateSym]routedRelation
 	readOnlyTotal int
 	writable      factstore.FactStore
+	// counts holds successful Add calls per non-internal writable predicate.
+	// Nil disables counting.
+	counts map[ast.PredicateSym]int
 }
 
 var _ factstore.FactStore = (*RoutedFactStore)(nil)
@@ -40,7 +43,15 @@ func (s *RoutedFactStore) Add(a ast.Atom) bool {
 	if _, ok := s.readOnly[a.Predicate]; ok {
 		return false
 	}
-	return s.writable.Add(a)
+	return s.addWritable(a)
+}
+
+func (s *RoutedFactStore) addWritable(a ast.Atom) bool {
+	added := s.writable.Add(a)
+	if added && s.counts != nil && !a.Predicate.IsInternalPredicate() {
+		s.counts[a.Predicate]++
+	}
+	return added
 }
 
 func (s *RoutedFactStore) Merge(other factstore.ReadOnlyFactStore) {
@@ -52,7 +63,7 @@ func (s *RoutedFactStore) Merge(other factstore.ReadOnlyFactStore) {
 			continue
 		}
 		_ = other.GetFacts(ast.NewQuery(pred), func(atom ast.Atom) error {
-			s.writable.Add(atom)
+			s.addWritable(atom)
 			return nil
 		})
 	}
@@ -120,11 +131,6 @@ func (r *routedReadSet) addOne(pred ast.PredicateSym, store factstore.ReadOnlyFa
 	r.readOnly[pred] = routedRelation{store: store, rows: n}
 	r.readOnlyTotal += n
 	return n, nil
-}
-
-func (r routedReadSet) rows(pred ast.PredicateSym) (int, bool) {
-	rel, ok := r.readOnly[pred]
-	return rel.rows, ok
 }
 
 func (r routedReadSet) store(writable factstore.FactStore) *RoutedFactStore {
