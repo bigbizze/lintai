@@ -27,13 +27,6 @@ type demandRulePlan struct {
 	rewritten     []string
 }
 
-type closureEdgeSpec struct {
-	premises   []ast.Term
-	u, v       ast.Variable
-	coarse     string
-	localCount int
-}
-
 type demandSeedSpec struct {
 	isConst  bool
 	constVal ast.Constant
@@ -243,12 +236,12 @@ func mintDemandSeedPredicate(pred ast.PredicateSym, usedSymbols map[string]struc
 		}
 	}
 	base := b.String()
-	symbol := base
+	symbol := base + ast.InternalPredicateSuffix
 	for suffix := 2; ; suffix++ {
 		if _, exists := usedSymbols[symbol]; !exists {
 			break
 		}
-		symbol = fmt.Sprintf("%s_%d", base, suffix)
+		symbol = fmt.Sprintf("%s_%d%s", base, suffix, ast.InternalPredicateSuffix)
 	}
 	usedSymbols[symbol] = struct{}{}
 	return ast.PredicateSym{Symbol: symbol, Arity: 1}
@@ -303,232 +296,41 @@ func dependsOnPred(deps map[ast.PredicateSym]map[ast.PredicateSym]struct{}, from
 }
 
 func extractDemandClosureEdges(pred ast.PredicateSym, clauses []ast.Clause) ([]closureEdgeSpec, bool) {
-	var baseSpecs []closureEdgeSpec
-	var leftRecSpecs []closureEdgeSpec
-	var rightRecSpecs []closureEdgeSpec
-
-	for _, clause := range clauses {
-		if clause.Transform != nil || clause.HeadTime != nil || len(clause.Head.Args) != 2 {
-			return nil, false
-		}
-		headA, okA := clause.Head.Args[0].(ast.Variable)
-		headB, okB := clause.Head.Args[1].(ast.Variable)
-		if !okA || !okB || isWildcard(headA) || isWildcard(headB) || headA == headB {
-			return nil, false
-		}
-
-		recIdx := -1
-		recCount := 0
-		for i, premise := range clause.Premises {
-			switch typed := premise.(type) {
-			case ast.Atom:
-				if typed.Predicate == pred {
-					recIdx = i
-					recCount++
-				}
-			case ast.NegAtom:
-				if typed.Atom.Predicate == pred {
-					return nil, false
-				}
-			case ast.TemporalAtom:
-				return nil, false
-			case ast.TemporalLiteral:
-				return nil, false
-			}
-		}
-
-		switch recCount {
-		case 0:
-			spec, ok := extractDemandEdgeSpec(clause.Premises, -1, headA, headB, headA, headB)
-			if !ok {
-				return nil, false
-			}
-			baseSpecs = append(baseSpecs, spec)
-		case 1:
-			recAtom := clause.Premises[recIdx].(ast.Atom)
-			if len(recAtom.Args) != 2 {
-				return nil, false
-			}
-			rec0, ok0 := recAtom.Args[0].(ast.Variable)
-			rec1, ok1 := recAtom.Args[1].(ast.Variable)
-			if !ok0 || !ok1 || isWildcard(rec0) || isWildcard(rec1) || rec0 == rec1 {
-				return nil, false
-			}
-			var edgeU, edgeV ast.Variable
-			var isLeftRec bool
-			switch {
-			case rec1 == headB && rec0 != headA && rec0 != headB:
-				edgeU, edgeV = headA, rec0
-			case rec0 == headA && rec1 != headA && rec1 != headB:
-				edgeU, edgeV = rec1, headB
-				isLeftRec = true
-			default:
-				return nil, false
-			}
-			spec, ok := extractDemandEdgeSpec(clause.Premises, recIdx, edgeU, edgeV, headA, headB)
-			if !ok {
-				return nil, false
-			}
-			if isLeftRec {
-				leftRecSpecs = append(leftRecSpecs, spec)
-			} else {
-				rightRecSpecs = append(rightRecSpecs, spec)
-			}
-		default:
-			return nil, false
-		}
-	}
-
-	if len(baseSpecs) == 0 || (len(leftRecSpecs) == 0 && len(rightRecSpecs) == 0) {
+	parsed, ok := parseBinaryClosureClauses(pred, clauses, false)
+	if !ok || len(parsed.base) == 0 || (len(parsed.leftRec) == 0 && len(parsed.rightRec) == 0) {
 		return nil, false
 	}
 
-	uniqueBase := make([]closureEdgeSpec, 0, len(baseSpecs))
-	for _, b := range baseSpecs {
-		dup := false
-		for _, existing := range uniqueBase {
-			if edgesAlphaEquivalent(b, existing) {
-				dup = true
-				break
-			}
+	uniqueBase := make([]closureEdgeSpec, 0, len(parsed.base))
+	for _, b := range parsed.base {
+		if b.localCount > maxAlphaEquivLocalVars {
+			return nil, false
 		}
-		if !dup {
+		if !slices.ContainsFunc(uniqueBase, func(existing closureEdgeSpec) bool {
+			return edgesAlphaEquivalent(b, existing)
+		}) {
 			uniqueBase = append(uniqueBase, b)
 		}
 	}
 
-	allBaseMatchedBy := func(recSpecs []closureEdgeSpec) bool {
-		for _, b := range uniqueBase {
-			matched := false
-			for _, r := range recSpecs {
-				if edgesAlphaEquivalent(b, r) {
-					matched = true
-					break
-				}
-			}
-			if !matched {
+	subsetMatched := func(need, pool []closureEdgeSpec) bool {
+		for _, item := range need {
+			if !slices.ContainsFunc(pool, func(cand closureEdgeSpec) bool {
+				return edgesAlphaEquivalent(item, cand)
+			}) {
 				return false
 			}
 		}
 		return true
 	}
-	if !allBaseMatchedBy(leftRecSpecs) && !allBaseMatchedBy(rightRecSpecs) {
+	if !subsetMatched(uniqueBase, parsed.leftRec) && !subsetMatched(uniqueBase, parsed.rightRec) {
 		return nil, false
 	}
-
-	allRecInBase := func(recSpecs []closureEdgeSpec) bool {
-		for _, r := range recSpecs {
-			matched := false
-			for _, b := range uniqueBase {
-				if edgesAlphaEquivalent(b, r) {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				return false
-			}
-		}
-		return true
-	}
-	if !allRecInBase(leftRecSpecs) || !allRecInBase(rightRecSpecs) {
+	if !subsetMatched(parsed.leftRec, uniqueBase) || !subsetMatched(parsed.rightRec, uniqueBase) {
 		return nil, false
 	}
 
 	return uniqueBase, true
-}
-
-func extractDemandEdgeSpec(
-	premises []ast.Term,
-	recIdx int,
-	u, v ast.Variable,
-	headA, headB ast.Variable,
-) (closureEdgeSpec, bool) {
-	var carried ast.Variable
-	hasCarried := false
-	if recIdx >= 0 {
-		hasCarried = true
-		if u == headA {
-			carried = headB
-		} else {
-			carried = headA
-		}
-	}
-
-	edgePremises := make([]ast.Term, 0, len(premises))
-	primaryEdge := make([]bool, 0, len(premises))
-	primaryCount := 0
-	knownEdgeLocal := make(map[ast.Variable]bool)
-
-	for i, premise := range premises {
-		if i == recIdx {
-			continue
-		}
-		if isPairIneq(premise, headA, headB) {
-			return closureEdgeSpec{}, false
-		}
-		if hasCarried && termVars(premise)[carried] {
-			return closureEdgeSpec{}, false
-		}
-		isPrimary := false
-		if atom, ok := premise.(ast.Atom); ok && atom.Predicate != globSym && atom.Predicate != notGlobSym && !atom.Predicate.IsBuiltin() {
-			if atomHasDirectVars(atom, u, v) {
-				isPrimary = true
-				primaryCount++
-				for variable := range termVars(atom) {
-					if variable != u && variable != v {
-						knownEdgeLocal[variable] = true
-					}
-				}
-			}
-		}
-		edgePremises = append(edgePremises, premise)
-		primaryEdge = append(primaryEdge, isPrimary)
-	}
-	if primaryCount == 0 {
-		return closureEdgeSpec{}, false
-	}
-
-	expandConnectedVars(edgePremises, -1, knownEdgeLocal, u, v)
-
-	localSet := make(map[ast.Variable]struct{})
-	for i, premise := range edgePremises {
-		for variable := range termVars(premise) {
-			if variable != u && variable != v {
-				localSet[variable] = struct{}{}
-			}
-		}
-		if primaryEdge[i] {
-			continue
-		}
-		switch typed := premise.(type) {
-		case ast.Eq:
-			vars := termVars(typed)
-			if vars[u] || vars[v] {
-				return closureEdgeSpec{}, false
-			}
-		case ast.Atom:
-			vars := termVars(typed)
-			hasU, hasV := vars[u], vars[v]
-			if (hasU || hasV) && !mapIntersects(vars, knownEdgeLocal) && !(hasU && hasV) {
-				return closureEdgeSpec{}, false
-			}
-		case ast.NegAtom, ast.Ineq:
-		default:
-			return closureEdgeSpec{}, false
-		}
-	}
-	if len(localSet) > maxAlphaEquivLocalVars {
-		return closureEdgeSpec{}, false
-	}
-
-	return closureEdgeSpec{
-		premises:   edgePremises,
-		u:          u,
-		v:          v,
-		coarse:     canonicalizeEdgePremises(edgePremises, u, v),
-		localCount: len(localSet),
-	}, true
 }
 
 func edgesAlphaEquivalent(a, b closureEdgeSpec) bool {
@@ -811,14 +613,6 @@ func extractAllSeedsForSide(
 	return seeds, true
 }
 
-type seedPremiseKind uint8
-
-const (
-	seedPremiseBlocked seedPremiseKind = iota
-	seedPremisePos
-	seedPremiseFilter
-)
-
 func extractSeedForUse(
 	clause ast.Clause,
 	useIdx int,
@@ -839,7 +633,7 @@ func extractSeedForUse(
 		return demandSeedSpec{isConst: true, constVal: c}, true
 	}
 
-	kinds := make([]seedPremiseKind, len(clause.Premises))
+	kinds := make([]premiseKind, len(clause.Premises))
 	for i, premise := range clause.Premises {
 		if i == useIdx {
 			continue
@@ -865,85 +659,49 @@ func classifySeedPremise(
 	targetPred ast.PredicateSym,
 	info *mangleanalysis.ProgramInfo,
 	predDeps map[ast.PredicateSym]map[ast.PredicateSym]struct{},
-) seedPremiseKind {
-	switch p := premise.(type) {
-	case ast.Atom:
-		if p.Predicate == globSym || p.Predicate == notGlobSym || !isOrdinaryRelationalAtom(p, info) {
-			return seedPremiseBlocked
-		}
-		if dependsOnPred(predDeps, p.Predicate, targetPred) {
-			return seedPremiseBlocked
-		}
-		if info != nil {
-			if decl := info.Decls[p.Predicate]; decl != nil && decl.IsMaybeTemporal() {
-				return seedPremiseBlocked
-			}
-		}
-		return seedPremisePos
-	case ast.NegAtom:
-		if p.Atom.Predicate == globSym || p.Atom.Predicate == notGlobSym || !isOrdinaryRelationalAtom(p.Atom, info) {
-			return seedPremiseBlocked
-		}
-		if hasWildcardTerm(p) || dependsOnPred(predDeps, p.Atom.Predicate, targetPred) {
-			return seedPremiseBlocked
-		}
-		if info != nil {
-			if decl := info.Decls[p.Atom.Predicate]; decl != nil && decl.IsMaybeTemporal() {
-				return seedPremiseBlocked
-			}
-		}
-		return seedPremiseFilter
-	case ast.Ineq:
-		if hasWildcardTerm(p) || !isPlainBaseTerm(p.Left) || !isPlainBaseTerm(p.Right) {
-			return seedPremiseBlocked
-		}
-		return seedPremiseFilter
-	default:
-		return seedPremiseBlocked
+) premiseKind {
+	kind := classifyPremise(premise, info)
+	if kind == premiseBarrier {
+		return premiseBarrier
 	}
+	if kind == premiseFilter && hasWildcardTerm(premise) {
+		return premiseBarrier
+	}
+	if pred, ok := premisePredicate(premise); ok {
+		if pred == globSym || pred == notGlobSym || dependsOnPred(predDeps, pred, targetPred) {
+			return premiseBarrier
+		}
+		if info != nil {
+			if decl := info.Decls[pred]; decl != nil && decl.IsMaybeTemporal() {
+				return premiseBarrier
+			}
+		}
+	}
+	return kind
 }
 
 func buildSeedSpec(
 	premises []ast.Term,
-	kinds []seedPremiseKind,
+	kinds []premiseKind,
 	boundVar ast.Variable,
 	avoidVar ast.Variable,
 	avoidOther bool,
 ) (demandSeedSpec, bool) {
-	eligible := make([]bool, len(premises))
-	bindable := make(map[ast.Variable]bool)
-
-	for i, premise := range premises {
-		if kinds[i] != seedPremisePos {
-			continue
-		}
-		vars := termVars(premise)
-		if avoidOther && vars[avoidVar] {
-			continue
-		}
-		eligible[i] = true
-		for v := range vars {
-			bindable[v] = true
-		}
-	}
-
-	if !bindable[boundVar] {
-		return demandSeedSpec{}, false
-	}
-
 	componentVars := map[ast.Variable]bool{boundVar: true}
 	selected := make([]bool, len(premises))
+	selectedCount := 0
 	for changed := true; changed; {
 		changed = false
 		for i, premise := range premises {
-			if !eligible[i] || selected[i] {
+			if kinds[i] != premisePositive || selected[i] {
 				continue
 			}
 			vars := termVars(premise)
-			if !mapIntersects(vars, componentVars) {
+			if (avoidOther && vars[avoidVar]) || !mapIntersects(vars, componentVars) {
 				continue
 			}
 			selected[i] = true
+			selectedCount++
 			for v := range vars {
 				if !componentVars[v] {
 					componentVars[v] = true
@@ -952,31 +710,24 @@ func buildSeedSpec(
 			}
 		}
 	}
-
-	out := make([]ast.Term, 0, len(premises))
-	emittedBound := make(map[ast.Variable]bool)
-	for i, premise := range premises {
-		if selected[i] {
-			out = append(out, premise)
-			for v := range termVars(premise) {
-				emittedBound[v] = true
-			}
-		}
-	}
-
-	if !emittedBound[boundVar] {
+	if selectedCount == 0 {
 		return demandSeedSpec{}, false
 	}
 
+	out := make([]ast.Term, 0, len(premises))
 	for i, premise := range premises {
-		if kinds[i] != seedPremiseFilter {
+		if selected[i] {
+			out = append(out, premise)
+		}
+	}
+	for i, premise := range premises {
+		if kinds[i] != premiseFilter {
 			continue
 		}
 		vars := termVars(premise)
-		if len(vars) == 0 || !allVarsInMap(vars, emittedBound) {
-			continue
+		if len(vars) > 0 && allVarsInMap(vars, componentVars) {
+			out = append(out, premise)
 		}
-		out = append(out, premise)
 	}
 
 	return demandSeedSpec{
@@ -1049,33 +800,25 @@ func buildRewrittenClosureClauses(rw demandClosureRewrite) []ast.Clause {
 		}
 		mid := ast.FreshVariable(usedVars)
 
+		seedVar := headB
+		recArgs := []ast.BaseTerm{mid, headB}
 		if rw.direction == demandForward {
-			basePremises := make([]ast.Term, 0, 1+len(edge.premises))
-			basePremises = append(basePremises, ast.Atom{Predicate: rw.seedPred, Args: []ast.BaseTerm{headA}})
-			basePremises = append(basePremises, edge.premises...)
-			clauses = append(clauses, ast.Clause{Head: head, Premises: basePremises})
-
-			subst := singleVarSubst{from: headA, to: mid}
-			recPremises := make([]ast.Term, 0, 1+len(edge.premises))
-			recPremises = append(recPremises, ast.Atom{Predicate: rw.pred, Args: []ast.BaseTerm{headA, mid}})
-			for _, premise := range edge.premises {
-				recPremises = append(recPremises, premise.ApplySubst(subst))
-			}
-			clauses = append(clauses, ast.Clause{Head: head, Premises: recPremises})
-		} else {
-			basePremises := make([]ast.Term, 0, 1+len(edge.premises))
-			basePremises = append(basePremises, ast.Atom{Predicate: rw.seedPred, Args: []ast.BaseTerm{headB}})
-			basePremises = append(basePremises, edge.premises...)
-			clauses = append(clauses, ast.Clause{Head: head, Premises: basePremises})
-
-			subst := singleVarSubst{from: headB, to: mid}
-			recPremises := make([]ast.Term, 0, 1+len(edge.premises))
-			recPremises = append(recPremises, ast.Atom{Predicate: rw.pred, Args: []ast.BaseTerm{mid, headB}})
-			for _, premise := range edge.premises {
-				recPremises = append(recPremises, premise.ApplySubst(subst))
-			}
-			clauses = append(clauses, ast.Clause{Head: head, Premises: recPremises})
+			seedVar = headA
+			recArgs = []ast.BaseTerm{headA, mid}
 		}
+
+		basePremises := make([]ast.Term, 0, 1+len(edge.premises))
+		basePremises = append(basePremises, ast.Atom{Predicate: rw.seedPred, Args: []ast.BaseTerm{seedVar}})
+		basePremises = append(basePremises, edge.premises...)
+		clauses = append(clauses, ast.Clause{Head: head, Premises: basePremises})
+
+		subst := singleVarSubst{from: seedVar, to: mid}
+		recPremises := make([]ast.Term, 0, 1+len(edge.premises))
+		recPremises = append(recPremises, ast.Atom{Predicate: rw.pred, Args: recArgs})
+		for _, premise := range edge.premises {
+			recPremises = append(recPremises, premise.ApplySubst(subst))
+		}
+		clauses = append(clauses, ast.Clause{Head: head, Premises: recPremises})
 	}
 	return clauses
 }

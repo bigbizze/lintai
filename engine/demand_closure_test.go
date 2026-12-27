@@ -373,16 +373,18 @@ func TestDemandClosureEligibility(t *testing.T) {
 
 func TestMintDemandSeedPredicateAvoidsCollisions(t *testing.T) {
 	used := map[string]struct{}{
-		"__demand_seed_reach":   {},
-		"__demand_seed_reach_2": {},
+		"__demand_seed_reach" + ast.InternalPredicateSuffix:   {},
+		"__demand_seed_reach_2" + ast.InternalPredicateSuffix: {},
 	}
 	got := mintDemandSeedPredicate(ast.PredicateSym{Symbol: "reach", Arity: 2}, used)
-	if got.Symbol != "__demand_seed_reach_3" || got.Arity != 1 {
-		t.Fatalf("minted = %v, want __demand_seed_reach_3/1", got)
+	want := "__demand_seed_reach_3" + ast.InternalPredicateSuffix
+	if got.Symbol != want || got.Arity != 1 || !got.IsInternalPredicate() {
+		t.Fatalf("minted = %v, want %s/1 (internal)", got, want)
 	}
 	gotSanitized := mintDemandSeedPredicate(ast.PredicateSym{Symbol: "a.b-c", Arity: 2}, used)
-	if gotSanitized.Symbol != "__demand_seed_a_b_c" || gotSanitized.Arity != 1 {
-		t.Fatalf("sanitized minted = %v, want __demand_seed_a_b_c/1", gotSanitized)
+	wantSanitized := "__demand_seed_a_b_c" + ast.InternalPredicateSuffix
+	if gotSanitized.Symbol != wantSanitized || gotSanitized.Arity != 1 || !gotSanitized.IsInternalPredicate() {
+		t.Fatalf("sanitized minted = %v, want %s/1 (internal)", gotSanitized, wantSanitized)
 	}
 }
 
@@ -959,37 +961,7 @@ export default rule("demand.explain").version(1).program(dl` + "`" + `
 ` + "`" + `).report("violation").message((row) => String(row.CalleeName));
 `
 
-	repoRoot, err := filepath.Abs("..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	root := t.TempDir()
-	writeTestFile(t, root, "src/app.ts", tsSource)
-	rulePath := writeTestFile(t, t.TempDir(), "rule.ts", ruleSource)
-	packRoot := testpack.Build(t, repoRoot, root, rulePath)
-
-	normalSession := openTestSession(t, Config{
-		WorkspaceRoot: packRoot,
-		Explain:       false,
-	}, typescript.New(typescript.Options{Files: typescript.FileScopeWalk}))
-	normalRes, err := normalSession.Check(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	explainSession := openTestSession(t, Config{
-		WorkspaceRoot: packRoot,
-		Explain:       true,
-	}, typescript.New(typescript.Options{Files: typescript.FileScopeWalk}))
-	explainRes, err := explainSession.Check(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	var retained *rulePlan
-	for _, entry := range explainSession.ruleEntries {
-		retained = entry.plan
-	}
+	normalRes, explainRes, _, retained := runNormalAndExplainSessions(t, tsSource, ruleSource)
 	if retained == nil || retained.demand == nil || !slices.Equal(retained.demand.rewritten, []string{"reach"}) {
 		t.Fatalf("expected demand-rewritten plan for explain rule, got %+v", retained)
 	}

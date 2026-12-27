@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"slices"
-	"strings"
 	"time"
 
 	mangleanalysis "codeberg.org/TauCeti/mangle-go/analysis"
@@ -215,10 +214,6 @@ func computeRecursiveStrata(info *mangleanalysis.ProgramInfo, strata []mangleana
 	return rec
 }
 
-func isInternalTimingPredicate(sym ast.PredicateSym) bool {
-	return sym.IsInternalPredicate() || strings.HasPrefix(sym.Symbol, "__demand_seed_")
-}
-
 func buildMergedStrataTimings(layout []plannedStratumMeta, sharedCounts map[ast.PredicateSym]int, stats mangleengine.Stats, counts map[ast.PredicateSym]int, reorderedStrata map[int]bool, recursiveStrata map[int]bool) []StratumTiming {
 	strata := make([]StratumTiming, 0, len(layout))
 	for _, entry := range layout {
@@ -262,7 +257,7 @@ func buildStrataTimings(stats mangleengine.Stats, counts map[ast.PredicateSym]in
 func buildStratumTiming(i int, syms []ast.PredicateSym, stats mangleengine.Stats, counts map[ast.PredicateSym]int, reorderedStrata map[int]bool, recursiveStrata map[int]bool) (StratumTiming, bool) {
 	predicates := make([]PredicateTiming, 0, len(syms))
 	for _, sym := range syms {
-		if isInternalTimingPredicate(sym) {
+		if sym.IsInternalPredicate() {
 			continue
 		}
 		predicates = append(predicates, PredicateTiming{
@@ -302,7 +297,7 @@ func (c *countingFactStore) Add(atom ast.Atom) bool {
 	if !c.MultiIndexedArrayInMemoryStore.Add(atom) {
 		return false
 	}
-	if !isInternalTimingPredicate(atom.Predicate) {
+	if !atom.Predicate.IsInternalPredicate() {
 		c.counts[atom.Predicate]++
 	}
 	return true
