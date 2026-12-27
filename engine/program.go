@@ -229,7 +229,7 @@ func prepareProgramWithVirtual(catalog []parse.SourceUnit, schemaDecls map[ast.P
 	}
 	var virtualSyms map[ast.PredicateSym]struct{}
 	if enableVirtual && graph != nil && len(graph.virtualClosures) > 0 {
-		virtualSyms = selectVirtualClosures(info, strata, predToStratum, reportDecls, expectSyms, graph.virtualClosures)
+		virtualSyms = selectVirtualClosures(info, predToStratum, reportDecls, expectSyms, graph.virtualClosures)
 	}
 	privatePlan, perr := buildPrivateRulePlan(info, strata, expectSyms, graph, virtualSyms)
 	if perr != nil {
