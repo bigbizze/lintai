@@ -861,7 +861,6 @@ func awaitConsumerInputs(ctx context.Context, cp consumerRulePlan) ([]consumerSh
 			store:      store,
 			predicates: u.unit.predSet,
 			counts:     u.counts,
-			recursive:  u.unit.recursive,
 		})
 	}
 	return inputs, nil, false

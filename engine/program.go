@@ -89,7 +89,6 @@ type rulePlan struct {
 	info             *mangleanalysis.ProgramInfo
 	strata           []mangleanalysis.Nodeset
 	predToStratum    map[ast.PredicateSym]int
-	recursiveStrata  map[int]bool
 	private          *privateRulePlan
 	ruleFacts        factstore.ReadOnlyFactStore
 	ruleFactCounts   map[ast.PredicateSym]int
@@ -220,10 +219,9 @@ func prepareProgram(catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym
 	allPairsClosures := analyzeAllPairsClosures(info, strata, predToStratum, reportDecls, expectSyms)
 	return &rulePlan{
 		info: info, strata: strata, predToStratum: predToStratum,
-		recursiveStrata: computeRecursiveStrata(info, strata, predToStratum),
-		private:         privatePlan,
-		ruleFacts:       ruleFacts,
-		ruleFactCounts:  ruleFactCounts, basePredicates: basePredicates, reportDecls: reportDecls,
+		private:        privatePlan,
+		ruleFacts:      ruleFacts,
+		ruleFactCounts: ruleFactCounts, basePredicates: basePredicates, reportDecls: reportDecls,
 		expectSyms: expectSyms, suppressionRules: policies, configSyms: configSyms, allPairsClosures: allPairsClosures,
 	}, nil
 }
@@ -321,7 +319,6 @@ type stratifiedEvalParams struct {
 	strata             []mangleanalysis.Nodeset
 	predToStratum      map[ast.PredicateSym]int
 	reads              routedReadSet
-	initialFacts       []ast.Atom
 	factLimit          int
 	priorRows          int
 	disableJoinReorder bool
@@ -371,7 +368,7 @@ func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult,
 			derived = counter
 		}
 		store := params.reads.store(derived)
-		for _, fact := range params.initialFacts {
+		for _, fact := range params.info.InitialFacts {
 			store.Add(fact)
 		}
 		return store, rawDerived, rawDerived.EstimateFactCount(), counter
@@ -440,23 +437,15 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 				inputByID[input.id] = input
 			}
 		}
-		directSet := make(map[string]struct{}, len(plan.private.directUnitIDs))
-		for _, id := range plan.private.directUnitIDs {
-			directSet[id] = struct{}{}
-		}
 		if options.timing != nil {
 			sharedCounts = make(map[ast.PredicateSym]int, len(plan.private.sharedPredicates))
 		}
 		for _, unitID := range plan.private.transitiveUnitIDs {
 			input, ok := inputByID[unitID]
-			_, isDirect := directSet[unitID]
 			if !ok {
-				if isDirect || options.explain {
-					return nil, failPhase("evaluation", "shared unit %s input is unavailable", unitID)
-				}
-				continue
+				return nil, failPhase("evaluation", "shared unit %s input is unavailable", unitID)
 			}
-			if input.store == nil && (isDirect || options.explain) {
+			if input.store == nil && (slices.Contains(plan.private.directUnitIDs, unitID) || options.explain) {
 				return nil, failPhase("evaluation", "shared unit %s store is unavailable", unitID)
 			}
 			for sym := range input.predicates {
@@ -489,7 +478,6 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 		strata:             physStrata,
 		predToStratum:      physPredToStratum,
 		reads:              reads,
-		initialFacts:       plan.info.InitialFacts,
 		factLimit:          options.factLimit,
 		priorRows:          catalogRows,
 		disableJoinReorder: options.disableJoinReorder,
@@ -502,6 +490,7 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 			options.timing.FallbackUS = durationUSPtr(*evalRes.fallbackDuration)
 		}
 		if evaluationErr == nil {
+			recursiveStrata := computeRecursiveStrata(physInfo, physStrata, physPredToStratum)
 			if usedShared {
 				options.timing.Strata = buildMergedStrataTimings(
 					plan.private.stratumLayout,
@@ -509,13 +498,9 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 					evalRes.stats,
 					evalRes.counts,
 					evalRes.reorderedStrata,
-					plan.private.recursiveStrata,
+					recursiveStrata,
 				)
 			} else {
-				recursiveStrata := plan.recursiveStrata
-				if recursiveStrata == nil {
-					recursiveStrata = computeRecursiveStrata(physInfo, physStrata, physPredToStratum)
-				}
 				options.timing.Strata = buildStrataTimings(evalRes.stats, evalRes.counts, evalRes.reorderedStrata, recursiveStrata)
 			}
 		}

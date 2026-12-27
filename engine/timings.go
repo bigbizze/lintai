@@ -133,14 +133,13 @@ func (r *timingRecorder) setShared(units []*catalogUnitRun) {
 	r.report.Shared = make([]SharedTiming, len(units))
 	for i, run := range units {
 		preds := make([]PredicateTiming, 0, len(run.unit.preds))
+		totalRows := 0
 		for _, sym := range run.unit.preds {
-			if sym.IsInternalPredicate() {
-				continue
-			}
 			rows := 0
 			if run.status == TimingStatusCompleted {
 				rows = run.counts[sym]
 			}
+			totalRows += rows
 			preds = append(preds, PredicateTiming{
 				Name:  sym.Symbol,
 				Arity: sym.Arity,
@@ -161,7 +160,7 @@ func (r *timingRecorder) setShared(units []*catalogUnitRun) {
 			Status:     run.status,
 			Predicates: preds,
 			Consumers:  consumers,
-			Rows:       run.totalRows,
+			Rows:       totalRows,
 			ElapsedUS:  elapsedUS,
 		}
 	}

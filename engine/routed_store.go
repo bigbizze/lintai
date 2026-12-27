@@ -93,19 +93,12 @@ func newRoutedReadSet(store factstore.ReadOnlyFactStore, preds map[ast.Predicate
 	reads := routedReadSet{
 		readOnly: make(map[ast.PredicateSym]routedRelation, len(preds)),
 	}
-	if err := reads.addSource(store, preds, knownCounts); err != nil {
-		return routedReadSet{}, err
-	}
-	return reads, nil
-}
-
-func (r *routedReadSet) addSource(store factstore.ReadOnlyFactStore, preds map[ast.PredicateSym]struct{}, knownCounts map[ast.PredicateSym]int) error {
 	for pred := range preds {
-		if _, err := r.addOne(pred, store, knownCounts); err != nil {
-			return err
+		if _, err := reads.addOne(pred, store, knownCounts); err != nil {
+			return routedReadSet{}, err
 		}
 	}
-	return nil
+	return reads, nil
 }
 
 func (r *routedReadSet) addOne(pred ast.PredicateSym, store factstore.ReadOnlyFactStore, knownCounts map[ast.PredicateSym]int) (int, error) {

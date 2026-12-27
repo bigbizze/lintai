@@ -314,7 +314,6 @@ type catalogUnitRun struct {
 	rootCauseID  string
 	rootCauseErr error
 	counts       map[ast.PredicateSym]int
-	totalRows    int
 	elapsed      *time.Duration
 
 	// Store lifetime guarded by storeMu.
@@ -372,7 +371,6 @@ type consumerSharedInput struct {
 	store      factstore.ReadOnlyFactStore
 	predicates map[ast.PredicateSym]struct{}
 	counts     map[ast.PredicateSym]int
-	recursive  bool
 }
 
 type plannedStratumMeta struct {
@@ -387,7 +385,6 @@ type privateRulePlan struct {
 	info              *mangleanalysis.ProgramInfo
 	strata            []mangleanalysis.Nodeset
 	predToStratum     map[ast.PredicateSym]int
-	recursiveStrata   map[int]bool
 	stratumLayout     []plannedStratumMeta
 	directUnitIDs     []string // sorted
 	transitiveUnitIDs []string // topological order; used for budget & explain
@@ -575,7 +572,6 @@ func buildPrivateRulePlan(
 		info:              &copied,
 		strata:            physStrata,
 		predToStratum:     physPredToStratum,
-		recursiveStrata:   computeRecursiveStrata(&copied, physStrata, physPredToStratum),
 		stratumLayout:     stratumLayout,
 		directUnitIDs:     directUnitIDs,
 		transitiveUnitIDs: transitiveUnitIDs,
@@ -714,7 +710,6 @@ func runCatalogUnit(
 		run.status = TimingStatusFailed
 		run.rootCauseID = run.unit.id
 		run.rootCauseErr = err
-		run.totalRows = 0
 		if !start.IsZero() {
 			d := time.Since(start)
 			run.elapsed = &d
@@ -740,7 +735,6 @@ func runCatalogUnit(
 		run.status = TimingStatusSkipped
 		run.rootCauseID = minFailID
 		run.rootCauseErr = minFailErr
-		run.totalRows = 0
 		run.elapsed = nil
 		return
 	}
@@ -798,15 +792,11 @@ func runCatalogUnit(
 	}
 
 	counts := make(map[ast.PredicateSym]int, len(run.unit.predSet))
-	totalRows := 0
 	for sym := range run.unit.predSet {
-		n := res.counts[sym]
-		counts[sym] = n
-		totalRows += n
+		counts[sym] = res.counts[sym]
 	}
 	d := time.Since(start)
 	run.counts = counts
-	run.totalRows = totalRows
 	run.elapsed = &d
 	run.status = TimingStatusCompleted
 	run.publishStore(res.rawDerived)
