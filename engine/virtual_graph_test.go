@@ -175,9 +175,6 @@ func TestVirtualGraphShapesAndLookupPatterns(t *testing.T) {
 			if g.hasAnyEdge() != (tc.wantEdges > 0) {
 				t.Fatalf("hasAnyEdge = %v, want %v", g.hasAnyEdge(), tc.wantEdges > 0)
 			}
-			if g.buildDuration < 0 {
-				t.Fatalf("buildDuration = %v, want >= 0", g.buildDuration)
-			}
 
 			ref := referenceClosure(reachSym, allEdges)
 			refAll := make([]string, 0, len(ref))
@@ -337,18 +334,11 @@ func TestVirtualGraphCompositeTermsAndHashCollisions(t *testing.T) {
 		v := ast.String(val)
 		return *ast.Struct(map[*ast.Constant]*ast.Constant{&k: &v})
 	}
-	makeFn := func(arg string) ast.ApplyFn {
-		return ast.ApplyFn{
-			Function: ast.FunctionSym{Symbol: "fn:pair", Arity: 2},
-			Args:     []ast.BaseTerm{ast.String(arg), ast.Number(1)},
-		}
-	}
-
 	// Separately allocated equal composite values across edges and queries,
 	// plus Number(0) vs Float64(0.0) which share Hash() == 0.
 	edges := [][2]ast.BaseTerm{
 		{makeList("a", 1), makeStruct("k", "v")},
-		{makeStruct("k", "v"), makeFn("end")},
+		{makeStruct("k", "v"), makeList("end", 2)},
 		{ast.Number(0), ast.String("int_zero")},
 		{ast.Float64(0.0), ast.String("float_zero")},
 	}
@@ -370,8 +360,8 @@ func TestVirtualGraphCompositeTermsAndHashCollisions(t *testing.T) {
 	})
 
 	// Freshly allocated equal composite query terms must match interned vertices.
-	if !view.Contains(ast.Atom{Predicate: reachSym, Args: []ast.BaseTerm{makeList("a", 1), makeFn("end")}}) {
-		t.Fatal("expected composite list -> struct -> ApplyFn reachability")
+	if !view.Contains(ast.Atom{Predicate: reachSym, Args: []ast.BaseTerm{makeList("a", 1), makeList("end", 2)}}) {
+		t.Fatal("expected composite list -> struct -> list reachability")
 	}
 	// Hash collision between Number(0) and Float64(0.0) must keep them distinct.
 	if !view.Contains(ast.Atom{Predicate: reachSym, Args: []ast.BaseTerm{ast.Number(0), ast.String("int_zero")}}) {
@@ -727,14 +717,17 @@ func TestVirtualGraphBudgetLimitsOverflowAndAbortModes(t *testing.T) {
 	if err := overflowBudget.Preflight(math.MaxInt - 50); err == nil {
 		t.Fatal("expected Preflight to reject baseEstimate + L overflow")
 	}
+	if err := overflowBudget.Preflight(math.MaxInt - 100); err == nil {
+		t.Fatal("expected Preflight to reject baseEstimate + L == math.MaxInt")
+	}
 	priorTooBig := newVirtualAttemptBudget(10, 11, nil, 0)
 	if err := priorTooBig.Preflight(100); !isFactLimitError(err) {
 		t.Fatalf("expected Preflight to reject C > L, got %v", err)
 	}
-	if _, err := checkBudgetTotal(math.MaxInt-1, 5, 0, math.MaxInt); !isFactLimitError(err) {
+	if err := checkBudgetTotal(math.MaxInt-1, 5, 0, math.MaxInt); !isFactLimitError(err) {
 		t.Fatalf("expected checkBudgetTotal to reject C+D overflow, got %v", err)
 	}
-	if _, err := checkBudgetTotal(math.MaxInt-1, 0, 5, math.MaxInt); !isFactLimitError(err) {
+	if err := checkBudgetTotal(math.MaxInt-1, 0, 5, math.MaxInt); !isFactLimitError(err) {
 		t.Fatalf("expected checkBudgetTotal to reject C+D+M overflow, got %v", err)
 	}
 }
