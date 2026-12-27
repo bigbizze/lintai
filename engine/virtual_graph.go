@@ -244,13 +244,6 @@ func (g *virtualGraph) hasAnyEdge() bool {
 	return g != nil && g.edgeCount > 0
 }
 
-func (g *virtualGraph) vertexCount() int {
-	if g == nil {
-		return 0
-	}
-	return len(g.terms)
-}
-
 func (g *virtualGraph) lookup(term ast.BaseTerm) (uint32, bool) {
 	if g == nil || len(g.index) == 0 {
 		return 0, false
@@ -314,54 +307,14 @@ func compareBaseTerms(a, b ast.BaseTerm) int {
 	if order := strings.Compare(a.String(), b.String()); order != 0 {
 		return order
 	}
-	if order := cmp.Compare(baseTermKindRank(a), baseTermKindRank(b)); order != 0 {
-		return order
-	}
-	switch left := a.(type) {
-	case ast.Constant:
+	if left, ok := a.(ast.Constant); ok {
 		if right, ok := b.(ast.Constant); ok {
 			if order := compareExplanationConstants(left, right); order != 0 {
 				return order
 			}
 		}
-	case ast.ApplyFn:
-		if right, ok := b.(ast.ApplyFn); ok {
-			if order := strings.Compare(left.Function.Symbol, right.Function.Symbol); order != 0 {
-				return order
-			}
-			if order := cmp.Compare(left.Function.Arity, right.Function.Arity); order != 0 {
-				return order
-			}
-			if order := cmp.Compare(len(left.Args), len(right.Args)); order != 0 {
-				return order
-			}
-			for i := range left.Args {
-				if order := compareBaseTerms(left.Args[i], right.Args[i]); order != 0 {
-					return order
-				}
-			}
-		}
-	case ast.Variable:
-		if right, ok := b.(ast.Variable); ok {
-			if order := strings.Compare(left.Symbol, right.Symbol); order != 0 {
-				return order
-			}
-		}
 	}
 	return cmp.Compare(a.Hash(), b.Hash())
-}
-
-func baseTermKindRank(t ast.BaseTerm) int {
-	switch t.(type) {
-	case ast.Constant:
-		return 0
-	case ast.ApplyFn:
-		return 1
-	case ast.Variable:
-		return 2
-	default:
-		return 3
-	}
 }
 
 func checkContextDone(ctx context.Context, done <-chan struct{}) error {
@@ -397,22 +350,19 @@ func saturatingAddInt(a, b int) int {
 	return sum
 }
 
-func checkBudgetTotal(priorRows, derivedRows, memoPairs, limit int) (int, error) {
-	if limit <= 0 {
-		return saturatingAddInt(saturatingAddInt(priorRows, derivedRows), memoPairs), nil
-	}
+func checkBudgetTotal(priorRows, derivedRows, memoPairs, limit int) error {
 	cd, ok := addIntChecked(priorRows, derivedRows)
 	if !ok {
-		return 0, fmt.Errorf("fact size limit reached: total exceeds %d", limit)
+		return fmt.Errorf("fact size limit reached: total exceeds %d", limit)
 	}
 	total, ok := addIntChecked(cd, memoPairs)
 	if !ok {
-		return 0, fmt.Errorf("fact size limit reached: total exceeds %d", limit)
+		return fmt.Errorf("fact size limit reached: total exceeds %d", limit)
 	}
 	if total > limit {
-		return 0, fmt.Errorf("fact size limit reached %d > %d", total, limit)
+		return fmt.Errorf("fact size limit reached %d > %d", total, limit)
 	}
-	return total, nil
+	return nil
 }
 
 // virtualAttemptBudget tracks the shared per-attempt memoized pair count M
@@ -454,43 +404,37 @@ func (b *virtualAttemptBudget) DerivedRows() int {
 }
 
 // Preflight verifies C <= L and that Mangle's initial EstimateFactCount() + L
-// does not overflow int.
+// stays strictly below math.MaxInt so Mangle's strict > check remains active.
 func (b *virtualAttemptBudget) Preflight(baseEstimate int) error {
-	if b == nil || b.limit <= 0 {
+	if b == nil {
 		return nil
 	}
 	if b.priorRows > b.limit {
 		return fmt.Errorf("fact size limit reached %d > %d", b.priorRows, b.limit)
 	}
-	if _, ok := addIntChecked(baseEstimate, b.limit); !ok {
+	if sum, ok := addIntChecked(baseEstimate, b.limit); !ok || sum == math.MaxInt {
 		return fmt.Errorf("fact size limit overflow: initial estimate %d + limit %d exceeds int range", baseEstimate, b.limit)
 	}
 	return nil
 }
 
 func (b *virtualAttemptBudget) CheckFinal() error {
-	if b == nil || b.limit <= 0 {
+	if b == nil {
 		return nil
 	}
-	_, err := checkBudgetTotal(b.priorRows, b.DerivedRows(), b.memoPairs, b.limit)
-	return err
+	return checkBudgetTotal(b.priorRows, b.DerivedRows(), b.memoPairs, b.limit)
 }
 
-func (b *virtualAttemptBudget) tryCharge(delta int) error {
-	if b == nil || delta <= 0 {
+func (b *virtualAttemptBudget) tryCharge() error {
+	if b == nil {
 		return nil
 	}
-	nextM, ok := addIntChecked(b.memoPairs, delta)
+	nextM, ok := addIntChecked(b.memoPairs, 1)
 	if !ok {
-		if b.limit > 0 {
-			return fmt.Errorf("fact size limit reached: memo count exceeds %d", b.limit)
-		}
-		return fmt.Errorf("fact size limit reached: memo count overflow")
+		return fmt.Errorf("fact size limit reached: memo count exceeds %d", b.limit)
 	}
-	if b.limit > 0 {
-		if _, err := checkBudgetTotal(b.priorRows, b.DerivedRows(), nextM, b.limit); err != nil {
-			return err
-		}
+	if err := checkBudgetTotal(b.priorRows, b.DerivedRows(), nextM, b.limit); err != nil {
+		return err
 	}
 	b.memoPairs = nextM
 	return nil
@@ -640,24 +584,17 @@ func (v *virtualGraphView) makeAtom(srcID, dstID uint32) ast.Atom {
 }
 
 func (v *virtualGraphView) hasPair(srcID, dstID uint32) bool {
-	if v.pairs == nil {
-		return false
-	}
 	_, ok := v.pairs[packPair(srcID, dstID)]
 	return ok
 }
 
 func (v *virtualGraphView) recordPair(srcID, dstID uint32) error {
 	key := packPair(srcID, dstID)
-	if v.pairs != nil {
-		if _, exists := v.pairs[key]; exists {
-			return nil
-		}
+	if _, exists := v.pairs[key]; exists {
+		return nil
 	}
-	if v.budget != nil {
-		if err := v.budget.tryCharge(1); err != nil {
-			return err
-		}
+	if err := v.budget.tryCharge(); err != nil {
+		return err
 	}
 	if v.pairs == nil {
 		v.pairs = make(map[uint64]struct{})
@@ -680,24 +617,23 @@ func (v *virtualGraphView) lookupMembership(srcTerm, dstTerm ast.BaseTerm, cb fu
 	if !okDst || v.graph.inDegree(dstID) == 0 {
 		return nil
 	}
+	return v.checkMembership(srcID, dstID, cb)
+}
 
-	if v.forwardComplete != nil {
-		if _, ok := v.forwardComplete[srcID]; ok {
-			v.counters.CacheHits++
-			if v.hasPair(srcID, dstID) {
-				return cb(v.makeAtom(srcID, dstID))
-			}
-			return nil
+func (v *virtualGraphView) checkMembership(srcID, dstID uint32, cb func(ast.Atom) error) error {
+	if _, ok := v.forwardComplete[srcID]; ok {
+		v.counters.CacheHits++
+		if v.hasPair(srcID, dstID) {
+			return cb(v.makeAtom(srcID, dstID))
 		}
+		return nil
 	}
-	if v.reverseComplete != nil {
-		if _, ok := v.reverseComplete[dstID]; ok {
-			v.counters.CacheHits++
-			if v.hasPair(srcID, dstID) {
-				return cb(v.makeAtom(srcID, dstID))
-			}
-			return nil
+	if _, ok := v.reverseComplete[dstID]; ok {
+		v.counters.CacheHits++
+		if v.hasPair(srcID, dstID) {
+			return cb(v.makeAtom(srcID, dstID))
 		}
+		return nil
 	}
 	if v.hasPair(srcID, dstID) {
 		v.counters.CacheHits++
@@ -716,14 +652,11 @@ func (v *virtualGraphView) lookupMembership(srcTerm, dstTerm ast.BaseTerm, cb fu
 	outDeg := v.graph.outDegree(srcID)
 	inDeg := v.graph.inDegree(dstID)
 	useReverse := inDeg < outDeg || (inDeg == outDeg && v.orientation == virtualRightRecursive)
-
-	var internalErr error
+	rootID := srcID
 	if useReverse {
-		_, internalErr = v.traverseReverse(dstID, false, nil)
-	} else {
-		_, internalErr = v.traverseForward(srcID, false, false, nil)
+		rootID = dstID
 	}
-	if internalErr != nil {
+	if _, internalErr := v.traverse(rootID, useReverse, false, nil); internalErr != nil {
 		return v.fail(internalErr)
 	}
 	if v.hasPair(srcID, dstID) {
@@ -741,25 +674,7 @@ func (v *virtualGraphView) lookupForward(srcTerm ast.BaseTerm, cb func(ast.Atom)
 	if !ok || v.graph.outDegree(srcID) == 0 {
 		return nil
 	}
-	if v.forwardComplete != nil {
-		if targets, cached := v.forwardComplete[srcID]; cached {
-			v.counters.CacheHits++
-			for _, targetID := range targets {
-				if err := checkContextDone(v.ctx, v.done); err != nil {
-					return v.fail(err)
-				}
-				if err := cb(v.makeAtom(srcID, targetID)); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-	}
-	cbErr, internalErr := v.traverseForward(srcID, false, true, cb)
-	if internalErr != nil {
-		return v.fail(internalErr)
-	}
-	return cbErr
+	return v.scanFrom(srcID, false, cb)
 }
 
 func (v *virtualGraphView) lookupReverse(dstTerm ast.BaseTerm, cb func(ast.Atom) error) error {
@@ -771,25 +686,7 @@ func (v *virtualGraphView) lookupReverse(dstTerm ast.BaseTerm, cb func(ast.Atom)
 	if !ok || v.graph.inDegree(dstID) == 0 {
 		return nil
 	}
-	if v.reverseComplete != nil {
-		if sources, cached := v.reverseComplete[dstID]; cached {
-			v.counters.CacheHits++
-			for _, srcID := range sources {
-				if err := checkContextDone(v.ctx, v.done); err != nil {
-					return v.fail(err)
-				}
-				if err := cb(v.makeAtom(srcID, dstID)); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-	}
-	cbErr, internalErr := v.traverseReverse(dstID, true, cb)
-	if internalErr != nil {
-		return v.fail(internalErr)
-	}
-	return cbErr
+	return v.scanFrom(dstID, true, cb)
 }
 
 func (v *virtualGraphView) lookupUnbound(sameVar bool, cb func(ast.Atom) error) error {
@@ -801,60 +698,48 @@ func (v *virtualGraphView) lookupUnbound(sameVar bool, cb func(ast.Atom) error) 
 		if err := checkContextDone(v.ctx, v.done); err != nil {
 			return v.fail(err)
 		}
-		if sameVar && v.graph.inDegree(srcID) == 0 {
+		if sameVar {
+			if v.graph.inDegree(srcID) == 0 {
+				continue
+			}
+			if err := v.checkMembership(srcID, srcID, cb); err != nil {
+				return err
+			}
 			continue
 		}
-		if v.forwardComplete != nil {
-			if targets, cached := v.forwardComplete[srcID]; cached {
-				v.counters.CacheHits++
-				if sameVar {
-					if v.hasPair(srcID, srcID) {
-						if err := cb(v.makeAtom(srcID, srcID)); err != nil {
-							return err
-						}
-					}
-					continue
-				}
-				for _, targetID := range targets {
-					if err := checkContextDone(v.ctx, v.done); err != nil {
-						return v.fail(err)
-					}
-					if err := cb(v.makeAtom(srcID, targetID)); err != nil {
-						return err
-					}
-				}
-				continue
-			}
-		}
-		if sameVar {
-			if v.reverseComplete != nil {
-				if _, cached := v.reverseComplete[srcID]; cached {
-					v.counters.CacheHits++
-					if v.hasPair(srcID, srcID) {
-						if err := cb(v.makeAtom(srcID, srcID)); err != nil {
-							return err
-						}
-					}
-					continue
-				}
-			}
-			if v.hasPair(srcID, srcID) {
-				v.counters.CacheHits++
-				if err := cb(v.makeAtom(srcID, srcID)); err != nil {
-					return err
-				}
-				continue
-			}
-		}
-		cbErr, internalErr := v.traverseForward(srcID, sameVar, true, cb)
-		if internalErr != nil {
-			return v.fail(internalErr)
-		}
-		if cbErr != nil {
-			return cbErr
+		if err := v.scanFrom(srcID, false, cb); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func (v *virtualGraphView) scanFrom(rootID uint32, reverse bool, cb func(ast.Atom) error) error {
+	cache := v.forwardComplete
+	if reverse {
+		cache = v.reverseComplete
+	}
+	if cached, ok := cache[rootID]; ok {
+		v.counters.CacheHits++
+		for _, otherID := range cached {
+			if err := checkContextDone(v.ctx, v.done); err != nil {
+				return v.fail(err)
+			}
+			srcID, dstID := rootID, otherID
+			if reverse {
+				srcID, dstID = otherID, rootID
+			}
+			if err := cb(v.makeAtom(srcID, dstID)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	cbErr, internalErr := v.traverse(rootID, reverse, true, cb)
+	if internalErr != nil {
+		return v.fail(internalErr)
+	}
+	return cbErr
 }
 
 func (v *virtualGraphView) acquireBitset() []uint64 {
@@ -866,7 +751,7 @@ func (v *virtualGraphView) acquireBitset() []uint64 {
 	return make([]uint64, (len(v.graph.terms)+63)/64)
 }
 
-func (v *virtualGraphView) traverseForward(srcID uint32, sameVar bool, emit bool, cb func(ast.Atom) error) (cbErr error, internalErr error) {
+func (v *virtualGraphView) traverse(rootID uint32, reverse bool, emit bool, cb func(ast.Atom) error) (cbErr error, internalErr error) {
 	v.counters.Traversals++
 	visited := v.acquireBitset()
 	var found []uint32
@@ -877,16 +762,17 @@ func (v *virtualGraphView) traverseForward(srcID uint32, sameVar bool, emit bool
 		v.bitsetPool = append(v.bitsetPool, visited)
 	}()
 
-	queue := []uint32{srcID}
+	queue := []uint32{rootID}
 	for head := 0; head < len(queue); head++ {
 		if err := checkContextDone(v.ctx, v.done); err != nil {
 			return nil, err
 		}
 		curr := queue[head]
-		for _, next := range v.graph.fwdNeighbors(curr) {
-			if err := checkContextDone(v.ctx, v.done); err != nil {
-				return nil, err
-			}
+		neighbors := v.graph.fwdNeighbors(curr)
+		if reverse {
+			neighbors = v.graph.revNeighbors(curr)
+		}
+		for _, next := range neighbors {
 			v.counters.EdgesInspected++
 			word := next >> 6
 			mask := uint64(1) << (next & 63)
@@ -895,77 +781,33 @@ func (v *virtualGraphView) traverseForward(srcID uint32, sameVar bool, emit bool
 			}
 			visited[word] |= mask
 			found = append(found, next)
-			if err := v.recordPair(srcID, next); err != nil {
+			srcID, dstID := rootID, next
+			if reverse {
+				srcID, dstID = next, rootID
+			}
+			if err := v.recordPair(srcID, dstID); err != nil {
 				return nil, err
 			}
-			if next != srcID {
+			if next != rootID {
 				queue = append(queue, next)
 			}
-			if emit && (!sameVar || next == srcID) {
-				if err := cb(v.makeAtom(srcID, next)); err != nil {
-					return err, nil
-				}
-			}
-		}
-	}
-
-	if v.forwardComplete == nil {
-		v.forwardComplete = make(map[uint32][]uint32)
-	}
-	if _, already := v.forwardComplete[srcID]; !already {
-		v.forwardComplete[srcID] = found
-	}
-	return nil, nil
-}
-
-func (v *virtualGraphView) traverseReverse(dstID uint32, emit bool, cb func(ast.Atom) error) (cbErr error, internalErr error) {
-	v.counters.Traversals++
-	visited := v.acquireBitset()
-	var found []uint32
-	defer func() {
-		for _, id := range found {
-			visited[id>>6] &^= uint64(1) << (id & 63)
-		}
-		v.bitsetPool = append(v.bitsetPool, visited)
-	}()
-
-	queue := []uint32{dstID}
-	for head := 0; head < len(queue); head++ {
-		if err := checkContextDone(v.ctx, v.done); err != nil {
-			return nil, err
-		}
-		curr := queue[head]
-		for _, prev := range v.graph.revNeighbors(curr) {
-			if err := checkContextDone(v.ctx, v.done); err != nil {
-				return nil, err
-			}
-			v.counters.EdgesInspected++
-			word := prev >> 6
-			mask := uint64(1) << (prev & 63)
-			if visited[word]&mask != 0 {
-				continue
-			}
-			visited[word] |= mask
-			found = append(found, prev)
-			if err := v.recordPair(prev, dstID); err != nil {
-				return nil, err
-			}
-			if prev != dstID {
-				queue = append(queue, prev)
-			}
 			if emit {
-				if err := cb(v.makeAtom(prev, dstID)); err != nil {
+				if err := cb(v.makeAtom(srcID, dstID)); err != nil {
 					return err, nil
 				}
 			}
 		}
 	}
 
-	if v.reverseComplete == nil {
-		v.reverseComplete = make(map[uint32][]uint32)
+	cache := &v.forwardComplete
+	if reverse {
+		cache = &v.reverseComplete
 	}
-	if _, already := v.reverseComplete[dstID]; !already {
-		v.reverseComplete[dstID] = found
+	if *cache == nil {
+		*cache = make(map[uint32][]uint32)
+	}
+	if _, already := (*cache)[rootID]; !already {
+		(*cache)[rootID] = found
 	}
 	return nil, nil
 }

@@ -686,24 +686,16 @@ func TestRoutedFactStoreVirtualRegistrationOverlayAndEstimate(t *testing.T) {
 	if err := reads.addMaterializedUnknown(unknownMatSym, unknownSpy); err != nil {
 		t.Fatal(err)
 	}
-	if err := reads.addVirtual(virtualSym, nil); err == nil {
-		t.Fatal("expected nil virtual store registration to fail")
-	}
-	if err := reads.addVirtual(virtualSym, virtualSpy); err != nil {
+	if err := reads.reserveVirtual(virtualSym); err != nil {
 		t.Fatal(err)
 	}
 	if err := reads.reserveVirtual(reservedSym); err != nil {
 		t.Fatal(err)
 	}
-	if err := reads.addVirtual(baseSym, virtualSpy); err == nil {
+	if err := reads.reserveVirtual(baseSym); err == nil {
 		t.Fatal("expected duplicate virtual registration on base predicate to fail")
 	}
 
-	// Virtual and unknown-count registration must never scan the underlying stores.
-	if virtualSpy.getCalls.Load() != 0 || virtualSpy.containsCalls.Load() != 0 || virtualSpy.listCalls.Load() != 0 || virtualSpy.estimateCalls.Load() != 0 {
-		t.Fatalf("virtual registration touched store: get=%d contains=%d list=%d est=%d",
-			virtualSpy.getCalls.Load(), virtualSpy.containsCalls.Load(), virtualSpy.listCalls.Load(), virtualSpy.estimateCalls.Load())
-	}
 	if unknownSpy.getCalls.Load() != 0 {
 		t.Fatalf("unknown-count materialized registration scanned store: get=%d", unknownSpy.getCalls.Load())
 	}
@@ -731,31 +723,38 @@ func TestRoutedFactStoreVirtualRegistrationOverlayAndEstimate(t *testing.T) {
 	if _, ok := reads.knownRowCount(unknownMatSym); ok {
 		t.Fatal("unknown-count materialized predicate must not report a known row count")
 	}
-	if got := reads.knownCounts(); !reflect.DeepEqual(got, map[ast.PredicateSym]int{baseSym: 1}) {
-		t.Fatalf("knownCounts = %v, want only base_a=1", got)
-	}
 
 	// Private per-attempt overlays leave shared reads.readOnly unmutated.
 	writable1 := factstore.NewMultiIndexedArrayInMemoryStore()
 	budget1 := newVirtualAttemptBudget(10, 0, writable1, 0)
 	view1 := newVirtualGraphView(virtualGraphViewConfig{pred: reservedSym, graph: graph, budget: budget1})
-	overrideView1 := newVirtualGraphView(virtualGraphViewConfig{pred: virtualSym, graph: graph, budget: budget1})
+
+	if _, err := reads.storeWithVirtualOverlay(writable1, map[ast.PredicateSym]factstore.ReadOnlyFactStore{
+		reservedSym: nil,
+	}, budget1); err == nil {
+		t.Fatal("expected nil virtual view in overlay to fail")
+	}
+	if _, err := reads.storeWithVirtualOverlay(writable1, map[ast.PredicateSym]factstore.ReadOnlyFactStore{
+		baseSym: view1,
+	}, budget1); err == nil {
+		t.Fatal("expected virtual overlay shadowing materialized predicate to fail")
+	}
 
 	store1, err := reads.storeWithVirtualOverlay(writable1, map[ast.PredicateSym]factstore.ReadOnlyFactStore{
 		reservedSym: view1,
-		virtualSym:  overrideView1,
+		virtualSym:  virtualSpy,
 	}, budget1)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Shadowing a materialized predicate in the overlay must fail.
-	if err := store1.bindVirtual(baseSym, view1); err == nil {
-		t.Fatal("expected binding virtual overlay over materialized predicate to fail")
-	}
-	// Shared reads.readOnly must still point to the original virtualSpy and nil reserved store.
-	if reads.readOnly[virtualSym].store != virtualSpy || reads.readOnly[reservedSym].store != nil {
+	// Shared reads.readOnly must remain unmutated (virtual slots keep nil store).
+	if reads.readOnly[virtualSym].store != nil || reads.readOnly[reservedSym].store != nil {
 		t.Fatal("per-attempt overlay mutated shared reads.readOnly map")
+	}
+	if virtualSpy.getCalls.Load() != 0 || virtualSpy.containsCalls.Load() != 0 || virtualSpy.listCalls.Load() != 0 || virtualSpy.estimateCalls.Load() != 0 {
+		t.Fatalf("overlay binding scanned virtualSpy: get=%d contains=%d list=%d est=%d",
+			virtualSpy.getCalls.Load(), virtualSpy.containsCalls.Load(), virtualSpy.listCalls.Load(), virtualSpy.estimateCalls.Load())
 	}
 
 	// Add and Merge skip virtual predicates without scanning them.
@@ -811,12 +810,8 @@ func TestRoutedFactStoreVirtualRegistrationOverlayAndEstimate(t *testing.T) {
 	if got := store1.EstimateFactCount(); got != 4 {
 		t.Fatalf("EstimateFactCount after membership = %d, want 4 (1 base + 1 priv + 2 memo)", got)
 	}
-	// Original virtualSpy was bypassed by store1's private overlay.
-	if virtualSpy.getCalls.Load() != 0 || virtualSpy.containsCalls.Load() != 0 {
-		t.Fatalf("store1 touched shared virtualSpy instead of private overlay")
-	}
 
-	// Clone for retry/explain shares readOnly without sharing overlay or budget.
+	// Separate attempt store shares readOnly without sharing overlay or budget.
 	writable2 := factstore.NewMultiIndexedArrayInMemoryStore()
 	budget2 := newVirtualAttemptBudget(1, 0, writable2, 0)
 	view2 := newVirtualGraphView(virtualGraphViewConfig{
@@ -825,14 +820,14 @@ func TestRoutedFactStoreVirtualRegistrationOverlayAndEstimate(t *testing.T) {
 		budget:       budget2,
 		abortOnError: true,
 	})
-	store2, err := store1.cloneWithVirtualOverlay(writable2, map[ast.PredicateSym]factstore.ReadOnlyFactStore{
+	store2, err := reads.storeWithVirtualOverlay(writable2, map[ast.PredicateSym]factstore.ReadOnlyFactStore{
 		reservedSym: view2,
 	}, budget2)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if store2.EstimateFactCount() != 1 {
-		t.Fatalf("cloned store2 EstimateFactCount = %d, want 1 (1 base + 0 writable + 0 memo)", store2.EstimateFactCount())
+		t.Fatalf("store2 EstimateFactCount = %d, want 1 (1 base + 0 writable + 0 memo)", store2.EstimateFactCount())
 	}
 	// Abort panic propagates through RoutedFactStore.Contains.
 	var panicked any

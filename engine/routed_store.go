@@ -131,32 +131,6 @@ func (s *RoutedFactStore) ListPredicates() []ast.PredicateSym {
 	return preds
 }
 
-func (s *RoutedFactStore) bindVirtual(pred ast.PredicateSym, view factstore.ReadOnlyFactStore) error {
-	if view == nil {
-		return fmt.Errorf("virtual predicate %s requires a non-nil view", pred)
-	}
-	if rel, exists := s.readOnly[pred]; exists && rel.kind != routedRelationVirtual {
-		return fmt.Errorf("virtual overlay cannot shadow materialized read-only predicate %s", pred)
-	}
-	if s.virtualOverlay == nil {
-		s.virtualOverlay = make(map[ast.PredicateSym]factstore.ReadOnlyFactStore)
-	}
-	s.virtualOverlay[pred] = view
-	return nil
-}
-
-func (s *RoutedFactStore) setVirtualBudget(budget *virtualAttemptBudget) {
-	s.virtualBudget = budget
-}
-
-func (s *RoutedFactStore) cloneWithVirtualOverlay(writable factstore.FactStore, views map[ast.PredicateSym]factstore.ReadOnlyFactStore, budget *virtualAttemptBudget) (*RoutedFactStore, error) {
-	reads := routedReadSet{
-		readOnly:      s.readOnly,
-		readOnlyTotal: s.readOnlyTotal,
-	}
-	return reads.storeWithVirtualOverlay(writable, views, budget)
-}
-
 func (s *RoutedFactStore) hasVirtualNonEmpty(pred ast.PredicateSym) (nonEmpty bool, isVirtual bool) {
 	store, ok := s.lookupReadOnly(pred)
 	if !ok || store == nil {
@@ -192,15 +166,22 @@ func newRoutedReadSet(store factstore.ReadOnlyFactStore, preds map[ast.Predicate
 	return reads, nil
 }
 
-func (r *routedReadSet) addOne(pred ast.PredicateSym, store factstore.ReadOnlyFactStore, knownCounts map[ast.PredicateSym]int) (int, error) {
-	if store == nil {
-		return 0, fmt.Errorf("read-only predicate %s requires a non-nil store", pred)
-	}
+func (r *routedReadSet) claimSlot(pred ast.PredicateSym) error {
 	if r.readOnly == nil {
 		r.readOnly = make(map[ast.PredicateSym]routedRelation)
 	}
 	if _, exists := r.readOnly[pred]; exists {
-		return 0, fmt.Errorf("read-only predicate %s is already owned by another store", pred)
+		return fmt.Errorf("read-only predicate %s is already owned by another store", pred)
+	}
+	return nil
+}
+
+func (r *routedReadSet) addOne(pred ast.PredicateSym, store factstore.ReadOnlyFactStore, knownCounts map[ast.PredicateSym]int) (int, error) {
+	if store == nil {
+		return 0, fmt.Errorf("read-only predicate %s requires a non-nil store", pred)
+	}
+	if err := r.claimSlot(pred); err != nil {
+		return 0, err
 	}
 	n := 0
 	if count, known := knownCounts[pred]; known {
@@ -220,70 +201,35 @@ func (r *routedReadSet) addMaterializedUnknown(pred ast.PredicateSym, store fact
 	if store == nil {
 		return fmt.Errorf("read-only predicate %s requires a non-nil store", pred)
 	}
-	if r.readOnly == nil {
-		r.readOnly = make(map[ast.PredicateSym]routedRelation)
-	}
-	if _, exists := r.readOnly[pred]; exists {
-		return fmt.Errorf("read-only predicate %s is already owned by another store", pred)
+	if err := r.claimSlot(pred); err != nil {
+		return err
 	}
 	r.readOnly[pred] = routedRelation{store: store, kind: routedRelationMissingCount}
 	return nil
 }
 
-func (r *routedReadSet) addVirtual(pred ast.PredicateSym, store factstore.ReadOnlyFactStore) error {
-	if store == nil {
-		return fmt.Errorf("virtual predicate %s requires a non-nil store", pred)
-	}
-	if r.readOnly == nil {
-		r.readOnly = make(map[ast.PredicateSym]routedRelation)
-	}
-	if _, exists := r.readOnly[pred]; exists {
-		return fmt.Errorf("read-only predicate %s is already owned by another store", pred)
-	}
-	r.readOnly[pred] = routedRelation{store: store, kind: routedRelationVirtual}
-	return nil
-}
-
 func (r *routedReadSet) reserveVirtual(pred ast.PredicateSym) error {
-	if r.readOnly == nil {
-		r.readOnly = make(map[ast.PredicateSym]routedRelation)
-	}
-	if _, exists := r.readOnly[pred]; exists {
-		return fmt.Errorf("read-only predicate %s is already owned by another store", pred)
+	if err := r.claimSlot(pred); err != nil {
+		return err
 	}
 	r.readOnly[pred] = routedRelation{kind: routedRelationVirtual}
 	return nil
 }
 
 func (r routedReadSet) relationKind(pred ast.PredicateSym) routedRelationKind {
-	rel, ok := r.readOnly[pred]
-	if !ok {
-		return routedRelationMissing
-	}
-	return rel.kind
+	return r.readOnly[pred].kind
 }
 
 func (r routedReadSet) knownRowCount(pred ast.PredicateSym) (int, bool) {
-	rel, ok := r.readOnly[pred]
-	if !ok || rel.kind != routedRelationKnownCount {
+	rel := r.readOnly[pred]
+	if rel.kind != routedRelationKnownCount {
 		return 0, false
 	}
 	return rel.rows, true
 }
 
 func (r routedReadSet) isVirtual(pred ast.PredicateSym) bool {
-	rel, ok := r.readOnly[pred]
-	return ok && rel.kind == routedRelationVirtual
-}
-
-func (r routedReadSet) knownCounts() map[ast.PredicateSym]int {
-	counts := make(map[ast.PredicateSym]int, len(r.readOnly))
-	for pred, rel := range r.readOnly {
-		if rel.kind == routedRelationKnownCount {
-			counts[pred] = rel.rows
-		}
-	}
-	return counts
+	return r.readOnly[pred].kind == routedRelationVirtual
 }
 
 func (r routedReadSet) store(writable factstore.FactStore) *RoutedFactStore {
@@ -303,9 +249,13 @@ func (r routedReadSet) storeWithVirtualOverlay(writable factstore.FactStore, vie
 	if len(views) > 0 {
 		store.virtualOverlay = make(map[ast.PredicateSym]factstore.ReadOnlyFactStore, len(views))
 		for pred, view := range views {
-			if err := store.bindVirtual(pred, view); err != nil {
-				return nil, err
+			if view == nil {
+				return nil, fmt.Errorf("virtual predicate %s requires a non-nil view", pred)
 			}
+			if rel, exists := r.readOnly[pred]; exists && rel.kind != routedRelationVirtual {
+				return nil, fmt.Errorf("virtual overlay cannot shadow materialized read-only predicate %s", pred)
+			}
+			store.virtualOverlay[pred] = view
 		}
 	}
 	return store, nil
