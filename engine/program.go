@@ -417,109 +417,158 @@ func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult,
 }
 
 func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[ast.PredicateSym]int, anchors map[string]facts.AnchorSupport, reportable map[facts.Predicate]map[string]struct{}, options evalOptions) ([]violation, *phaseError) {
-	reads, err := newRoutedReadSet(base, plan.basePredicates, factCounts)
-	if err != nil {
-		return nil, failPhase("evaluation", "%v", err)
-	}
-	for pred := range plan.ruleFactCounts {
-		if _, err := reads.addOne(pred, plan.ruleFacts, plan.ruleFactCounts); err != nil {
-			return nil, failPhase("evaluation", "%v", err)
-		}
+	type evalAttempt struct {
+		res           stratifiedEvalResult
+		physInfo      *mangleanalysis.ProgramInfo
+		physStrata    []mangleanalysis.Nodeset
+		physPredStrat map[ast.PredicateSym]int
+		activePrivate *privateRulePlan
+		usedShared    bool
+		sharedCounts  map[ast.PredicateSym]int
+		evalErr       error
 	}
 
-	physInfo := plan.info
-	physStrata := plan.strata
-	physPredToStratum := plan.predToStratum
-	activePrivate := plan.private
-	if !options.explain && !options.disableDemandRewrite && plan.demand != nil {
-		physInfo = plan.demand.info
-		physStrata = plan.demand.strata
-		physPredToStratum = plan.demand.predToStratum
-		activePrivate = plan.demand.private
-	}
-	usedShared := false
-	catalogRows := 0
-	var sharedCounts map[ast.PredicateSym]int
+	runAttempt := func(
+		info *mangleanalysis.ProgramInfo,
+		strata []mangleanalysis.Nodeset,
+		predToStratum map[ast.PredicateSym]int,
+		priv *privateRulePlan,
+		beforeEval func(),
+	) (evalAttempt, *phaseError) {
+		reads, err := newRoutedReadSet(base, plan.basePredicates, factCounts)
+		if err != nil {
+			return evalAttempt{}, failPhase("evaluation", "%v", err)
+		}
+		for pred := range plan.ruleFactCounts {
+			if _, err := reads.addOne(pred, plan.ruleFacts, plan.ruleFactCounts); err != nil {
+				return evalAttempt{}, failPhase("evaluation", "%v", err)
+			}
+		}
 
-	if activePrivate != nil && len(options.shared) > 0 {
-		inputByID := make(map[string]consumerSharedInput, len(options.shared))
-		for _, input := range options.shared {
-			if _, exists := inputByID[input.id]; !exists {
-				inputByID[input.id] = input
-			}
-		}
-		if options.timing != nil {
-			sharedCounts = make(map[ast.PredicateSym]int, len(activePrivate.sharedPredicates))
-		}
-		for _, unitID := range activePrivate.transitiveUnitIDs {
-			input, ok := inputByID[unitID]
-			if !ok {
-				return nil, failPhase("evaluation", "shared unit %s input is unavailable", unitID)
-			}
-			if input.store == nil && (slices.Contains(activePrivate.directUnitIDs, unitID) || options.explain) {
-				return nil, failPhase("evaluation", "shared unit %s store is unavailable", unitID)
-			}
-			for sym := range input.predicates {
-				if _, needed := activePrivate.sharedPredicates[sym]; !needed {
-					continue
+		physInfo := info
+		physStrata := strata
+		physPredToStratum := predToStratum
+		usedShared := false
+		catalogRows := 0
+		var sharedCounts map[ast.PredicateSym]int
+
+		if priv != nil && len(options.shared) > 0 {
+			inputByID := make(map[string]consumerSharedInput, len(options.shared))
+			for _, input := range options.shared {
+				if _, exists := inputByID[input.id]; !exists {
+					inputByID[input.id] = input
 				}
-				var n int
-				if input.store != nil {
-					n, err = reads.addOne(sym, input.store, input.counts)
-					if err != nil {
-						return nil, failPhase("evaluation", "%v", err)
+			}
+			if options.timing != nil {
+				sharedCounts = make(map[ast.PredicateSym]int, len(priv.sharedPredicates))
+			}
+			for _, unitID := range priv.transitiveUnitIDs {
+				input, ok := inputByID[unitID]
+				if !ok {
+					return evalAttempt{}, failPhase("evaluation", "shared unit %s input is unavailable", unitID)
+				}
+				if input.store == nil && (slices.Contains(priv.directUnitIDs, unitID) || options.explain) {
+					return evalAttempt{}, failPhase("evaluation", "shared unit %s store is unavailable", unitID)
+				}
+				for sym := range input.predicates {
+					if _, needed := priv.sharedPredicates[sym]; !needed {
+						continue
 					}
-				} else {
-					n = input.counts[sym]
-				}
-				catalogRows += n
-				if sharedCounts != nil {
-					sharedCounts[sym] = n
+					var n int
+					if input.store != nil {
+						n, err = reads.addOne(sym, input.store, input.counts)
+						if err != nil {
+							return evalAttempt{}, failPhase("evaluation", "%v", err)
+						}
+					} else {
+						n = input.counts[sym]
+					}
+					catalogRows += n
+					if sharedCounts != nil {
+						sharedCounts[sym] = n
+					}
 				}
 			}
+			usedShared = true
+			physInfo = priv.info
+			physStrata = priv.strata
+			physPredToStratum = priv.predToStratum
 		}
-		usedShared = true
-		physInfo = activePrivate.info
-		physStrata = activePrivate.strata
-		physPredToStratum = activePrivate.predToStratum
+
+		evalRes, evaluationErr := evalStratifiedWithRetry(stratifiedEvalParams{
+			info:               physInfo,
+			strata:             physStrata,
+			predToStratum:      physPredToStratum,
+			reads:              reads,
+			factLimit:          options.factLimit,
+			priorRows:          catalogRows,
+			disableJoinReorder: options.disableJoinReorder,
+			countRows:          options.timing != nil,
+			beforeEvaluation:   beforeEval,
+		})
+		return evalAttempt{
+			res:           evalRes,
+			physInfo:      physInfo,
+			physStrata:    physStrata,
+			physPredStrat: physPredToStratum,
+			activePrivate: priv,
+			usedShared:    usedShared,
+			sharedCounts:  sharedCounts,
+			evalErr:       evaluationErr,
+		}, nil
 	}
 
-	evalRes, evaluationErr := evalStratifiedWithRetry(stratifiedEvalParams{
-		info:               physInfo,
-		strata:             physStrata,
-		predToStratum:      physPredToStratum,
-		reads:              reads,
-		factLimit:          options.factLimit,
-		priorRows:          catalogRows,
-		disableJoinReorder: options.disableJoinReorder,
-		countRows:          options.timing != nil,
-		beforeEvaluation:   options.beforeEvaluation,
-	})
-	if options.timing != nil {
-		options.timing.EvaluationUS = durationUSPtr(evalRes.evalDuration)
-		if evalRes.fallbackDuration != nil {
-			options.timing.FallbackUS = durationUSPtr(*evalRes.fallbackDuration)
+	useDemand := !options.explain && !options.disableDemandRewrite && plan.demand != nil
+	var attempt evalAttempt
+	var setupErr *phaseError
+	if useDemand {
+		attempt, setupErr = runAttempt(plan.demand.info, plan.demand.strata, plan.demand.predToStratum, plan.demand.private, options.beforeEvaluation)
+	} else {
+		attempt, setupErr = runAttempt(plan.info, plan.strata, plan.predToStratum, plan.private, options.beforeEvaluation)
+	}
+	if setupErr != nil {
+		return nil, setupErr
+	}
+
+	totalEvalDuration := attempt.res.evalDuration
+	fallbackDuration := attempt.res.fallbackDuration
+	var limitErr *factLimitError
+	if useDemand && !options.explain && errors.As(attempt.evalErr, &limitErr) {
+		fallbackAttempt, fbSetupErr := runAttempt(plan.info, plan.strata, plan.predToStratum, plan.private, nil)
+		if fbSetupErr != nil {
+			return nil, fbSetupErr
 		}
-		if evaluationErr == nil {
-			recursiveStrata := computeRecursiveStrata(physInfo, physStrata, physPredToStratum)
-			if usedShared {
+		totalEvalDuration += fallbackAttempt.res.evalDuration
+		d := fallbackAttempt.res.evalDuration
+		fallbackDuration = &d
+		attempt = fallbackAttempt
+	}
+
+	if options.timing != nil {
+		options.timing.EvaluationUS = durationUSPtr(totalEvalDuration)
+		if fallbackDuration != nil {
+			options.timing.FallbackUS = durationUSPtr(*fallbackDuration)
+		}
+		if attempt.evalErr == nil {
+			recursiveStrata := computeRecursiveStrata(attempt.physInfo, attempt.physStrata, attempt.physPredStrat)
+			if attempt.usedShared {
 				options.timing.Strata = buildMergedStrataTimings(
-					activePrivate.stratumLayout,
-					sharedCounts,
-					evalRes.stats,
-					evalRes.counts,
-					evalRes.reorderedStrata,
+					attempt.activePrivate.stratumLayout,
+					attempt.sharedCounts,
+					attempt.res.stats,
+					attempt.res.counts,
+					attempt.res.reorderedStrata,
 					recursiveStrata,
 				)
 			} else {
-				options.timing.Strata = buildStrataTimings(evalRes.stats, evalRes.counts, evalRes.reorderedStrata, recursiveStrata)
+				options.timing.Strata = buildStrataTimings(attempt.res.stats, attempt.res.counts, attempt.res.reorderedStrata, recursiveStrata)
 			}
 		}
 	}
-	if evaluationErr != nil {
-		return nil, failPhase("evaluation", "%v", evaluationErr)
+	if attempt.evalErr != nil {
+		return nil, failPhase("evaluation", "%v", attempt.evalErr)
 	}
-	store := evalRes.store
+	store := attempt.res.store
 
 	empty := make([]string, 0)
 	for _, sym := range plan.expectSyms {

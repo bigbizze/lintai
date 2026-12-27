@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"slices"
+	"strings"
 	"time"
 
 	mangleanalysis "codeberg.org/TauCeti/mangle-go/analysis"
@@ -214,8 +215,11 @@ func computeRecursiveStrata(info *mangleanalysis.ProgramInfo, strata []mangleana
 	return rec
 }
 
+func isInternalTimingPredicate(sym ast.PredicateSym) bool {
+	return sym.IsInternalPredicate() || strings.HasPrefix(sym.Symbol, "__demand_seed_")
+}
+
 func buildMergedStrataTimings(layout []plannedStratumMeta, sharedCounts map[ast.PredicateSym]int, stats mangleengine.Stats, counts map[ast.PredicateSym]int, reorderedStrata map[int]bool, recursiveStrata map[int]bool) []StratumTiming {
-	localStrata := buildStrataTimings(stats, counts, reorderedStrata, recursiveStrata)
 	strata := make([]StratumTiming, 0, len(layout))
 	for _, entry := range layout {
 		if entry.shared {
@@ -236,8 +240,10 @@ func buildMergedStrataTimings(layout []plannedStratumMeta, sharedCounts map[ast.
 			})
 			continue
 		}
-		if entry.physIdx >= 0 && entry.physIdx < len(localStrata) {
-			strata = append(strata, localStrata[entry.physIdx])
+		if entry.physIdx >= 0 && entry.physIdx < len(stats.Strata) {
+			if st, ok := buildStratumTiming(entry.physIdx, stats.Strata[entry.physIdx], stats, counts, reorderedStrata, recursiveStrata); ok {
+				strata = append(strata, st)
+			}
 		}
 	}
 	return strata
@@ -246,34 +252,43 @@ func buildMergedStrataTimings(layout []plannedStratumMeta, sharedCounts map[ast.
 func buildStrataTimings(stats mangleengine.Stats, counts map[ast.PredicateSym]int, reorderedStrata map[int]bool, recursiveStrata map[int]bool) []StratumTiming {
 	strata := make([]StratumTiming, 0, len(stats.Strata))
 	for i, syms := range stats.Strata {
-		predicates := make([]PredicateTiming, 0, len(syms))
-		for _, sym := range syms {
-			if sym.IsInternalPredicate() {
-				continue
-			}
-			predicates = append(predicates, PredicateTiming{
-				Name:  sym.Symbol,
-				Arity: sym.Arity,
-				Rows:  counts[sym],
-			})
+		if st, ok := buildStratumTiming(i, syms, stats, counts, reorderedStrata, recursiveStrata); ok {
+			strata = append(strata, st)
 		}
-		sortPredicateTimings(predicates)
-		var elapsed *int64
-		if i < len(stats.Duration) {
-			elapsed = durationUSPtr(stats.Duration[i])
-		}
-		strategy := TimingStrategyOriginal
-		if reorderedStrata[i] {
-			strategy = TimingStrategyReordered
-		}
-		strata = append(strata, StratumTiming{
-			Predicates: predicates,
-			ElapsedUS:  elapsed,
-			Strategy:   strategy,
-			Recursive:  recursiveStrata[i],
-		})
 	}
 	return strata
+}
+
+func buildStratumTiming(i int, syms []ast.PredicateSym, stats mangleengine.Stats, counts map[ast.PredicateSym]int, reorderedStrata map[int]bool, recursiveStrata map[int]bool) (StratumTiming, bool) {
+	predicates := make([]PredicateTiming, 0, len(syms))
+	for _, sym := range syms {
+		if isInternalTimingPredicate(sym) {
+			continue
+		}
+		predicates = append(predicates, PredicateTiming{
+			Name:  sym.Symbol,
+			Arity: sym.Arity,
+			Rows:  counts[sym],
+		})
+	}
+	if len(predicates) == 0 {
+		return StratumTiming{}, false
+	}
+	sortPredicateTimings(predicates)
+	var elapsed *int64
+	if i < len(stats.Duration) {
+		elapsed = durationUSPtr(stats.Duration[i])
+	}
+	strategy := TimingStrategyOriginal
+	if reorderedStrata[i] {
+		strategy = TimingStrategyReordered
+	}
+	return StratumTiming{
+		Predicates: predicates,
+		ElapsedUS:  elapsed,
+		Strategy:   strategy,
+		Recursive:  recursiveStrata[i],
+	}, true
 }
 
 // countingFactStore wraps a job's private derived store to count successful Add
@@ -287,7 +302,7 @@ func (c *countingFactStore) Add(atom ast.Atom) bool {
 	if !c.MultiIndexedArrayInMemoryStore.Add(atom) {
 		return false
 	}
-	if !atom.Predicate.IsInternalPredicate() {
+	if !isInternalTimingPredicate(atom.Predicate) {
 		c.counts[atom.Predicate]++
 	}
 	return true

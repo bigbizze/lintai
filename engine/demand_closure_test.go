@@ -311,6 +311,25 @@ func TestDemandClosureEligibility(t *testing.T) {
 			report: []string{"violation"},
 		},
 		{
+			name: "ineligible: mixed-direction multi-edge closure",
+			program: `
+				Decl e1(A, B).
+				e1(A, B) :- ts.calls(A, B).
+				Decl e2(A, B).
+				e2(A, B) :- ts.calls(B, A).
+				Decl reach(A, B).
+				reach(A, B) :- e1(A, B).
+				reach(A, B) :- e2(A, B).
+				reach(A, C) :- reach(A, B), e1(B, C).
+				reach(A, C) :- e2(A, B), reach(B, C).
+				Decl root(Fn).
+				root(Fn) :- ts.fn(Fn, _, "entry").
+				Decl violation(Fn, Other).
+				violation(Fn, Other) :- root(Fn), reach(Fn, Other).
+			`,
+			report: []string{"violation"},
+		},
+		{
 			name: "ineligible: already root-seeded recursion",
 			program: `
 				Decl entry(Fn).
@@ -739,6 +758,7 @@ export default rule("demand.const-seed").version(1).program(dl` + "`" + `
 				if !slices.Equal(rewrittenRes.Warnings, baselineRes.Warnings) {
 					t.Fatalf("disableShared=%v: warnings mismatch\ngot:  %v\nwant: %v", disableShared, rewrittenRes.Warnings, baselineRes.Warnings)
 				}
+				assertNoDemandSeedInTimings(t, rewrittenTiming)
 
 				if !disableShared && strings.Contains(tc.rule, "ts.calls_reach") {
 					idx := slices.IndexFunc(rewrittenTiming.Shared, func(entry SharedTiming) bool {
@@ -861,6 +881,7 @@ export default rule("demand.perf-backward").version(1).program(dl` + "`" + `
 			if demandTiming == nil {
 				t.Fatal("expected timing report for demand run")
 			}
+			assertNoDemandSeedInTimings(t, *demandTiming)
 			demandRows, ok := findPredRows(*demandTiming, "reach")
 			if !ok {
 				t.Fatalf("expected reach predicate in timings, got %+v", demandTiming.Rules)
@@ -1004,5 +1025,331 @@ export default rule("demand.explain").version(1).program(dl` + "`" + `
 		if !sawReach || !sawRoot || !sawCalls {
 			t.Fatalf("expected clean user predicates (reach, root, ts.calls) in explanation, got %v", diag.Explanation)
 		}
+	}
+}
+
+func assertNoDemandSeedInTimings(t *testing.T, report TimingReport) {
+	t.Helper()
+	for _, ruleTiming := range report.Rules {
+		for _, stratum := range ruleTiming.Strata {
+			if len(stratum.Predicates) == 0 {
+				t.Fatalf("rule %s emitted empty timing stratum: %+v", ruleTiming.ID, stratum)
+			}
+			for _, pred := range stratum.Predicates {
+				if strings.HasPrefix(pred.Name, "__demand_seed_") {
+					t.Fatalf("rule %s leaked synthetic demand seed predicate in timings: %+v", ruleTiming.ID, pred)
+				}
+			}
+		}
+	}
+}
+
+func runNormalAndExplainSessions(t *testing.T, tsSource, ruleSource string) (normalRes, explainRes Result, normalTiming TimingReport, plan *rulePlan) {
+	t.Helper()
+	repoRoot, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	writeTestFile(t, root, "src/app.ts", tsSource)
+	rulePath := writeTestFile(t, t.TempDir(), "rule.ts", ruleSource)
+	packRoot := testpack.Build(t, repoRoot, root, rulePath)
+
+	normalSession := openTestSession(t, Config{
+		WorkspaceRoot: packRoot,
+		Explain:       false,
+	}, typescript.New(typescript.Options{Files: typescript.FileScopeWalk}))
+	var timing *TimingReport
+	normalRes, err = normalSession.Check(WithTimingSink(t.Context(), func(r TimingReport) {
+		timing = &r
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if timing == nil {
+		t.Fatal("expected timing report")
+	}
+	for _, entry := range normalSession.ruleEntries {
+		plan = entry.plan
+	}
+
+	explainSession := openTestSession(t, Config{
+		WorkspaceRoot: packRoot,
+		Explain:       true,
+	}, typescript.New(typescript.Options{Files: typescript.FileScopeWalk}))
+	explainRes, err = explainSession.Check(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return normalRes, explainRes, *timing, plan
+}
+
+func TestDemandClosureMixedDirectionMultiEdge(t *testing.T) {
+	const tsSource = "export function entry() {}\n"
+
+	cases := []struct {
+		name     string
+		rule     string
+		wantMsgs []string
+	}{
+		{
+			name: "positive use",
+			rule: `import { dl, rule } from "@lintai/sdk";
+export default rule("demand.mixed-dir-pos").version(1).program(dl` + "`" + `
+	Decl e1(A, B) descr [extensional()].
+	Decl e2(A, B) descr [extensional()].
+	Decl start(X) descr [extensional()].
+
+	Decl reach(A, B).
+	reach(A, B) :- e1(A, B).
+	reach(A, B) :- e2(A, B).
+	reach(A, C) :- reach(A, B), e1(B, C).
+	reach(A, C) :- e2(A, B), reach(B, C).
+
+	Decl violation(Fn, A, B).
+	violation(Fn, A, B) :-
+		ts.fn(Fn, _, "entry"),
+		start(A),
+		reach(A, B).
+` + "`" + `).facts(() => ({
+	e1: [["a", "b"], ["y", "z"]],
+	e2: [["b", "c"], ["x", "y"]],
+	start: [["a"], ["x"]],
+})).report("violation").message((row) => ` + "`${row.A}->${row.B}`" + `);
+`,
+			wantMsgs: []string{"a->b", "x->y", "x->z"},
+		},
+		{
+			name: "negated use",
+			rule: `import { dl, rule } from "@lintai/sdk";
+export default rule("demand.mixed-dir-neg").version(1).program(dl` + "`" + `
+	Decl e1(A, B) descr [extensional()].
+	Decl e2(A, B) descr [extensional()].
+	Decl node(X) descr [extensional()].
+
+	Decl reach(A, B).
+	reach(A, B) :- e1(A, B).
+	reach(A, B) :- e2(A, B).
+	reach(A, C) :- reach(A, B), e1(B, C).
+	reach(A, C) :- e2(A, B), reach(B, C).
+
+	Decl violation(Fn, B).
+	violation(Fn, B) :-
+		ts.fn(Fn, _, "entry"),
+		node(B),
+		!reach("a", B).
+` + "`" + `).facts(() => ({
+	e1: [["a", "b"], ["y", "z"]],
+	e2: [["b", "c"], ["x", "y"]],
+	node: [["a"], ["b"], ["c"], ["x"], ["y"], ["z"]],
+})).report("violation").message((row) => String(row.B));
+`,
+			wantMsgs: []string{"a", "c", "x", "y", "z"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			normalRes, explainRes, _, plan := runNormalAndExplainSessions(t, tsSource, tc.rule)
+			if plan == nil {
+				t.Fatal("expected retained rule plan")
+			}
+			if plan.demand != nil {
+				t.Fatalf("expected mixed-direction closure not to be rewritten, got %v", plan.demand.rewritten)
+			}
+			gotNormal := collectViolationMessages(t, normalRes)
+			gotExplain := collectViolationMessages(t, explainRes)
+			if !slices.Equal(gotNormal, tc.wantMsgs) {
+				t.Fatalf("normal violations = %v, want %v", gotNormal, tc.wantMsgs)
+			}
+			if !slices.Equal(gotNormal, gotExplain) {
+				t.Fatalf("normal vs explain mismatch: %v vs %v", gotNormal, gotExplain)
+			}
+		})
+	}
+}
+
+func TestDemandClosureSeedExtractionSoundness(t *testing.T) {
+	const tsSource = "export function entry() {}\n"
+
+	cases := []struct {
+		name          string
+		rule          string
+		wantRewritten []string
+		wantMsgs      []string
+	}{
+		{
+			name: "ApplyFn in Eq guarded by Ineq",
+			rule: `import { dl, rule } from "@lintai/sdk";
+export default rule("demand.sound-applyfn-eq").version(1).program(dl` + "`" + `
+	Decl pair(X, Y) descr [extensional()].
+	Decl edge(A, B) descr [extensional()].
+
+	Decl reach(A, B).
+	reach(A, B) :- edge(A, B).
+	reach(A, C) :- edge(A, B), reach(B, C).
+
+	Decl violation(Fn, A, B).
+	violation(Fn, A, B) :-
+		ts.fn(Fn, _, "entry"),
+		pair(X, Y),
+		Y != 0,
+		A = fn:div(X, Y),
+		reach(A, B).
+` + "`" + `).facts(() => ({
+	pair: [[10, 2], [10, 0]],
+	edge: [[5, 6], [6, 7]],
+})).report("violation").message((row) => ` + "`${row.A}->${row.B}`" + `);
+`,
+			wantRewritten: nil,
+			wantMsgs:      []string{"5->6", "5->7"},
+		},
+		{
+			name: "external lintai.glob not hoisted into seed",
+			rule: `import { dl, rule } from "@lintai/sdk";
+export default rule("demand.sound-glob").version(1).program(dl` + "`" + `
+	Decl item(A, Pat) descr [extensional()].
+	Decl edge(A, B) descr [extensional()].
+
+	Decl reach(A, B).
+	reach(A, B) :- edge(A, B).
+	reach(A, C) :- edge(A, B), reach(B, C).
+
+	Decl violation(Fn, A, B).
+	violation(Fn, A, B) :-
+		ts.fn(Fn, _, "entry"),
+		item(A, Pat),
+		reach(A, B),
+		lintai.glob(A, Pat).
+` + "`" + `).facts(() => ({
+	item: [["unrelated", "[invalid"], ["src/a.ts", "src/*.ts"], ["other/x.ts", "src/*.ts"]],
+	edge: [["src/a.ts", "src/b.ts"], ["other/x.ts", "other/y.ts"]],
+})).report("violation").message((row) => ` + "`${row.A}->${row.B}`" + `);
+`,
+			wantRewritten: []string{"reach"},
+			wantMsgs:      []string{"src/a.ts->src/b.ts"},
+		},
+		{
+			name: "builtin comparison not hoisted into seed",
+			rule: `import { dl, rule } from "@lintai/sdk";
+export default rule("demand.sound-builtin-gt").version(1).program(dl` + "`" + `
+	Decl item(A, Val) descr [extensional()].
+	Decl edge(A, B) descr [extensional()].
+
+	Decl reach(A, B).
+	reach(A, B) :- edge(A, B).
+	reach(A, C) :- edge(A, B), reach(B, C).
+
+	Decl violation(Fn, A, B).
+	violation(Fn, A, B) :-
+		ts.fn(Fn, _, "entry"),
+		item(A, Val),
+		reach(A, B),
+		Val > 0.
+` + "`" + `).facts(() => ({
+	item: [["bad", "not-a-number"], ["good", 5], ["zero", 0]],
+	edge: [["good", "target"], ["zero", "target"]],
+})).report("violation").message((row) => ` + "`${row.A}->${row.B}`" + `);
+`,
+			wantRewritten: []string{"reach"},
+			wantMsgs:      []string{"good->target"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			normalRes, explainRes, normalTiming, plan := runNormalAndExplainSessions(t, tsSource, tc.rule)
+			if plan == nil {
+				t.Fatal("expected retained rule plan")
+			}
+			var gotRewritten []string
+			if plan.demand != nil {
+				gotRewritten = plan.demand.rewritten
+			}
+			if !slices.Equal(gotRewritten, tc.wantRewritten) {
+				t.Fatalf("demand.rewritten = %v, want %v", gotRewritten, tc.wantRewritten)
+			}
+			assertNoDemandSeedInTimings(t, normalTiming)
+
+			gotNormal := collectViolationMessages(t, normalRes)
+			gotExplain := collectViolationMessages(t, explainRes)
+			if !slices.Equal(gotNormal, tc.wantMsgs) {
+				t.Fatalf("normal violations = %v, want %v", gotNormal, tc.wantMsgs)
+			}
+			if !slices.Equal(gotNormal, gotExplain) {
+				t.Fatalf("normal vs explain mismatch: %v vs %v", gotNormal, gotExplain)
+			}
+		})
+	}
+}
+
+func TestDemandClosureFactLimitFallback(t *testing.T) {
+	const tsSource = "export function entry() {}\n"
+
+	var seedRows strings.Builder
+	for i := range 60 {
+		if i > 0 {
+			seedRows.WriteString(", ")
+		}
+		fmt.Fprintf(&seedRows, `["s%d"]`, i)
+	}
+
+	ruleSource := fmt.Sprintf(`import { dl, rule } from "@lintai/sdk";
+export default rule("demand.fact-limit-fallback").version(1).program(dl`+"`"+`
+	Decl seed(X) descr [extensional()].
+	Decl edge(A, B) descr [extensional()].
+
+	Decl reach(A, B).
+	reach(A, B) :- edge(A, B).
+	reach(A, C) :- edge(A, B), reach(B, C).
+
+	Decl violation(Fn, A, B).
+	violation(Fn, A, B) :-
+		ts.fn(Fn, _, "entry"),
+		reach(A, B),
+		seed(A).
+`+"`"+`).facts(() => ({
+	seed: [%s],
+	edge: [],
+})).report("violation").message((row) => `+"`${row.A}->${row.B}`"+`);
+`, seedRows.String())
+
+	repoRoot, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	writeTestFile(t, root, "src/app.ts", tsSource)
+	rulePath := writeTestFile(t, t.TempDir(), "rule.ts", ruleSource)
+	packRoot := testpack.Build(t, repoRoot, root, rulePath)
+
+	session := openTestSession(t, Config{
+		WorkspaceRoot: packRoot,
+		FactLimit:     30,
+	}, typescript.New(typescript.Options{Files: typescript.FileScopeWalk}))
+
+	var timing *TimingReport
+	res, err := session.Check(WithTimingSink(t.Context(), func(r TimingReport) {
+		timing = &r
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var retained *rulePlan
+	for _, entry := range session.ruleEntries {
+		retained = entry.plan
+	}
+	if retained == nil || retained.demand == nil || !slices.Equal(retained.demand.rewritten, []string{"reach"}) {
+		t.Fatalf("expected demand-rewritten plan for fallback test, got %+v", retained)
+	}
+	if len(res.Diagnostics) != 0 {
+		t.Fatalf("expected 0 diagnostics after fact-limit fallback, got %+v", res.Diagnostics)
+	}
+	if timing == nil {
+		t.Fatal("expected timing report")
+	}
+	assertNoDemandSeedInTimings(t, *timing)
+	if len(timing.Rules) != 1 || timing.Rules[0].FallbackUS == nil {
+		t.Fatalf("expected fallback timing recorded, got %+v", timing.Rules)
 	}
 }
