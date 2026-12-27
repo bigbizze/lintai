@@ -24,11 +24,32 @@ type catalogSCCUnit struct {
 	recursive     bool
 	baseDeps      map[ast.PredicateSym]struct{}
 	unitDeps      []string
+	virtual       bool
+	virtualDef    *virtualClosureDef
 }
 
 type catalogGraph struct {
-	units      map[string]*catalogSCCUnit
-	predToUnit map[ast.PredicateSym]*catalogSCCUnit
+	units           map[string]*catalogSCCUnit
+	predToUnit      map[ast.PredicateSym]*catalogSCCUnit
+	virtualClosures map[ast.PredicateSym]virtualClosureDef
+	virtualUnits    map[string]*catalogSCCUnit
+}
+
+func virtualUnitID(ordinaryUnitID string) string {
+	return "virtual:" + ordinaryUnitID
+}
+
+func (g *catalogGraph) unitByID(id string) *catalogSCCUnit {
+	if g == nil {
+		return nil
+	}
+	if u, ok := g.units[id]; ok {
+		return u
+	}
+	if g.virtualUnits != nil {
+		return g.virtualUnits[id]
+	}
+	return nil
 }
 
 func premisePredicate(premise ast.Term) (ast.PredicateSym, bool) {
@@ -262,17 +283,41 @@ func buildCatalogGraph(sources []parse.SourceUnit, schemaDecls map[ast.Predicate
 		}
 	}
 
+	if defs := recognizeVirtualClosures(empty, prototypeVirtualClosures); len(defs) > 0 {
+		empty.virtualClosures = defs
+		empty.virtualUnits = make(map[string]*catalogSCCUnit, len(defs))
+		for _, def := range defs {
+			orig := empty.units[def.unitID]
+			if orig == nil {
+				continue
+			}
+			defCopy := def
+			vID := virtualUnitID(orig.id)
+			empty.virtualUnits[vID] = &catalogSCCUnit{
+				id:         vID,
+				preds:      orig.preds,
+				predSet:    orig.predSet,
+				info:       orig.info,
+				recursive:  true,
+				baseDeps:   orig.baseDeps,
+				unitDeps:   orig.unitDeps,
+				virtual:    true,
+				virtualDef: &defCopy,
+			}
+		}
+	}
+
 	return empty
 }
 
-func topoSortUnits(units map[string]*catalogSCCUnit, demanded map[string]struct{}) []string {
+func topoSortUnits(graph *catalogGraph, demanded map[string]struct{}) []string {
 	inDegree := make(map[string]int, len(demanded))
 	dependents := make(map[string][]string, len(demanded))
 	for id := range demanded {
 		inDegree[id] = 0
 	}
 	for id := range demanded {
-		u := units[id]
+		u := graph.unitByID(id)
 		for _, depID := range u.unitDeps {
 			if _, ok := demanded[depID]; ok {
 				inDegree[id]++
@@ -319,6 +364,7 @@ type catalogUnitRun struct {
 	// Store lifetime guarded by storeMu.
 	storeMu        sync.Mutex
 	store          factstore.ReadOnlyFactStore
+	graph          *virtualGraph
 	remainingUsers int
 	released       bool
 	onReleased     func(unitID string)
@@ -339,6 +385,21 @@ func (u *catalogUnitRun) loadStore() factstore.ReadOnlyFactStore {
 	return s
 }
 
+func (u *catalogUnitRun) publishGraph(g *virtualGraph) {
+	u.storeMu.Lock()
+	if !u.released {
+		u.graph = g
+	}
+	u.storeMu.Unlock()
+}
+
+func (u *catalogUnitRun) loadGraph() *virtualGraph {
+	u.storeMu.Lock()
+	g := u.graph
+	u.storeMu.Unlock()
+	return g
+}
+
 func (u *catalogUnitRun) releaseUser() {
 	notify := false
 	u.storeMu.Lock()
@@ -346,6 +407,7 @@ func (u *catalogUnitRun) releaseUser() {
 	if u.remainingUsers <= 0 && !u.released {
 		u.released = true
 		u.store = nil
+		u.graph = nil
 		notify = u.onReleased != nil
 	}
 	u.storeMu.Unlock()
@@ -367,9 +429,12 @@ type sharedPlan struct {
 }
 
 type consumerSharedInput struct {
-	store      factstore.ReadOnlyFactStore
-	predicates map[ast.PredicateSym]struct{}
-	counts     map[ast.PredicateSym]int
+	store       factstore.ReadOnlyFactStore
+	graph       *virtualGraph
+	virtual     bool
+	orientation virtualClosureOrientation
+	predicates  map[ast.PredicateSym]struct{}
+	counts      map[ast.PredicateSym]int
 }
 
 type plannedStratumMeta struct {
@@ -388,6 +453,7 @@ type privateRulePlan struct {
 	directUnitIDs     []string // sorted
 	transitiveUnitIDs []string // topological order; used for budget & explain
 	sharedPredicates  map[ast.PredicateSym]struct{}
+	virtualPredicates map[ast.PredicateSym]struct{}
 }
 
 func buildPrivateRulePlan(
@@ -395,9 +461,23 @@ func buildPrivateRulePlan(
 	strata []mangleanalysis.Nodeset,
 	expectSyms []ast.PredicateSym,
 	graph *catalogGraph,
+	virtualSyms map[ast.PredicateSym]struct{},
 ) (*privateRulePlan, *phaseError) {
 	if graph == nil || len(graph.units) == 0 || info == nil {
 		return nil, nil
+	}
+
+	unitForPred := func(pred ast.PredicateSym) (*catalogSCCUnit, bool) {
+		u, isShared := graph.predToUnit[pred]
+		if !isShared {
+			return nil, false
+		}
+		if _, isVirt := virtualSyms[pred]; isVirt {
+			if vu := graph.virtualUnits[virtualUnitID(u.id)]; vu != nil {
+				return vu, true
+			}
+		}
+		return u, true
 	}
 
 	directUnitSet := make(map[string]struct{})
@@ -410,13 +490,13 @@ func buildPrivateRulePlan(
 			if !ok {
 				continue
 			}
-			if u, isShared := graph.predToUnit[pred]; isShared {
+			if u, isShared := unitForPred(pred); isShared {
 				directUnitSet[u.id] = struct{}{}
 			}
 		}
 	}
 	for _, sym := range expectSyms {
-		if u, isShared := graph.predToUnit[sym]; isShared {
+		if u, isShared := unitForPred(sym); isShared {
 			directUnitSet[u.id] = struct{}{}
 		}
 	}
@@ -439,29 +519,36 @@ func buildPrivateRulePlan(
 		if _, seen := transitiveUnitSet[curr]; seen {
 			continue
 		}
-		u, ok := graph.units[curr]
-		if !ok {
+		u := graph.unitByID(curr)
+		if u == nil {
 			return nil, failPhase("program_analysis", "catalog graph references unknown unit %q", curr)
 		}
 		transitiveUnitSet[curr] = struct{}{}
 		stack = append(stack, u.unitDeps...)
 	}
 
-	transitiveUnitIDs := topoSortUnits(graph.units, transitiveUnitSet)
+	transitiveUnitIDs := topoSortUnits(graph, transitiveUnitSet)
 	if len(transitiveUnitIDs) != len(transitiveUnitSet) {
 		return nil, failPhase("program_analysis", "catalog unit dependency graph contains a cycle")
 	}
 
 	sharedPredicates := make(map[ast.PredicateSym]struct{})
+	var virtualPredicates map[ast.PredicateSym]struct{}
 	predToUnit := make(map[ast.PredicateSym]*catalogSCCUnit)
 	for _, id := range transitiveUnitIDs {
-		u := graph.units[id]
+		u := graph.unitByID(id)
 		for sym := range u.predSet {
 			if _, needed := info.IdbPredicates[sym]; !needed {
 				continue
 			}
 			sharedPredicates[sym] = struct{}{}
 			predToUnit[sym] = u
+			if u.virtual {
+				if virtualPredicates == nil {
+					virtualPredicates = make(map[ast.PredicateSym]struct{})
+				}
+				virtualPredicates[sym] = struct{}{}
+			}
 		}
 	}
 	if len(sharedPredicates) == 0 {
@@ -554,6 +641,7 @@ func buildPrivateRulePlan(
 		directUnitIDs:     directUnitIDs,
 		transitiveUnitIDs: transitiveUnitIDs,
 		sharedPredicates:  sharedPredicates,
+		virtualPredicates: virtualPredicates,
 	}, nil
 }
 
@@ -597,11 +685,11 @@ func planSharedEvaluations(
 		return plan
 	}
 
-	order := topoSortUnits(graph.units, demandedUnits)
+	order := topoSortUnits(graph, demandedUnits)
 	runByID := make(map[string]*catalogUnitRun, len(order))
 	plan.units = make([]*catalogUnitRun, 0, len(order))
 	for _, id := range order {
-		u := graph.units[id]
+		u := graph.unitByID(id)
 		consumers := make([]string, 0, len(unitConsumers[id]))
 		for cid := range unitConsumers[id] {
 			consumers = append(consumers, cid)
@@ -726,6 +814,52 @@ func runCatalogUnit(
 		}
 	}
 	if ctx.Err() != nil {
+		return
+	}
+
+	if run.unit.virtual {
+		def := run.unit.virtualDef
+		if def == nil {
+			fail(fmt.Errorf("catalog unit %s is missing virtual closure definition", run.unit.id))
+			return
+		}
+		depByPred := make(map[ast.PredicateSym]*catalogUnitRun, len(run.deps))
+		for _, dep := range run.deps {
+			for sym := range dep.unit.predSet {
+				depByPred[sym] = dep
+			}
+		}
+		sources := make([]virtualEdgeSource, 0, len(def.edges))
+		for _, edgePred := range def.edges {
+			if dep, ok := depByPred[edgePred]; ok {
+				depStore := dep.loadStore()
+				if depStore == nil {
+					fail(fmt.Errorf("catalog unit %s: store of dependency %s was released before use", run.unit.id, dep.unit.id))
+					return
+				}
+				sources = append(sources, virtualEdgeSource{
+					store: depStore,
+					pred:  edgePred,
+				})
+			} else {
+				sources = append(sources, virtualEdgeSource{
+					store: assembled.base,
+					pred:  edgePred,
+				})
+			}
+		}
+		graph, buildErr := buildVirtualGraph(ctx, sources)
+		if ctx.Err() != nil {
+			return
+		}
+		if buildErr != nil {
+			fail(buildErr)
+			return
+		}
+		d := time.Since(start)
+		run.elapsed = &d
+		run.status = TimingStatusCompleted
+		run.publishGraph(graph)
 		return
 	}
 

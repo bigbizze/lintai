@@ -49,11 +49,12 @@ type FilesResult struct {
 }
 
 type publishedResult struct {
-	result        Result
-	sourceDigests map[string]string
-	observations  observe.Set
-	packDigest    string
-	reusable      bool
+	result         Result
+	sourceDigests  map[string]string
+	observations   observe.Set
+	packDigest     string
+	reusable       bool
+	virtualEnabled bool
 }
 
 // fileIndex groups the diagnostics of one completed result by document. It

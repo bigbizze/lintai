@@ -125,14 +125,23 @@ type Session struct {
 
 // testHooks are in-package synchronization points for tests.
 type testHooks struct {
-	beforeCollect          func()
-	beforeEvaluation       func()
-	beforeSharedEvaluation func(id string) error
-	onUnitStoreReleased    func(id string)
-	afterDispatch          func()
-	beforeWrite            func()
-	disableJoinReorder     bool
-	disableSharedPrelude   bool
+	beforeCollect             func()
+	beforeEvaluation          func()
+	beforeSharedEvaluation    func(id string) error
+	onUnitStoreReleased       func(id string)
+	afterDispatch             func()
+	beforeWrite               func()
+	disableJoinReorder        bool
+	disableSharedPrelude      bool
+	enableVirtualReachability bool
+	onVirtualAttempt          func(virtualAttemptEvent)
+}
+
+func virtualReachabilityEnabled(hooks testHooks, explain bool) bool {
+	if explain || hooks.disableSharedPrelude {
+		return false
+	}
+	return hooks.enableVirtualReachability
 }
 
 // Open binds each producer's validated description once. On success, the
@@ -287,7 +296,7 @@ func (e *Session) refresh(ctx context.Context, files []string, all bool) (FilesR
 	current := e.currentResult
 	e.mu.Unlock()
 	expectedPack := rulepack.ExpectedDigest(checkCtx)
-	if current != nil && current.reusable && (expectedPack == "" || current.packDigest == expectedPack) {
+	if current != nil && current.reusable && current.virtualEnabled == virtualReachabilityEnabled(e.hooks, e.config.Explain) && (expectedPack == "" || current.packDigest == expectedPack) {
 		changed, err := current.observations.Changed(checkCtx, observe.Quick)
 		if err != nil {
 			return FilesResult{}, err
@@ -360,6 +369,7 @@ func (e *Session) runAndPublish(checkCtx context.Context, update SuppressionUpda
 	reusable := evidence.reusable && !update.writing()
 	published := newPublishedResult(result, config.WorkspaceRoot, verifiedSourceDigests(result, config.WorkspaceRoot, &evidence), observe.Union(evidence.observations, state.observations), reusable)
 	published.packDigest = evidence.packDigest
+	published.virtualEnabled = virtualReachabilityEnabled(e.hooks, config.Explain)
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
@@ -513,7 +523,7 @@ func (e *Session) analyzeWithEvidence(ctx context.Context, mode observe.Mode, st
 			run.complete = false
 		}
 	}
-	prepareRulePlans(ruleCatalog, producerCatalog)
+	prepareRulePlans(ruleCatalog, producerCatalog, virtualReachabilityEnabled(e.hooks, config.Explain))
 	jobs, requested := ruleRelationDemand(ruleCatalog)
 	if recorder != nil {
 		recorder.report.PrepareUS = durationUSPtr(time.Since(prepareStart))
@@ -853,13 +863,25 @@ func awaitConsumerInputs(ctx context.Context, cp consumerRulePlan) (map[string]c
 	loadAll := len(cp.heldDeps) == len(cp.transitiveDeps)
 	for _, u := range cp.transitiveDeps {
 		var store factstore.ReadOnlyFactStore
+		var graph *virtualGraph
 		if loadAll || slices.Contains(cp.heldDeps, u) {
-			store = u.loadStore()
+			if u.unit.virtual {
+				graph = u.loadGraph()
+			} else {
+				store = u.loadStore()
+			}
+		}
+		var orientation virtualClosureOrientation
+		if u.unit.virtual && u.unit.virtualDef != nil {
+			orientation = u.unit.virtualDef.orientation
 		}
 		inputs[u.unit.id] = consumerSharedInput{
-			store:      store,
-			predicates: u.unit.predSet,
-			counts:     u.counts,
+			store:       store,
+			graph:       graph,
+			virtual:     u.unit.virtual,
+			orientation: orientation,
+			predicates:  u.unit.predSet,
+			counts:      u.counts,
 		}
 	}
 	return inputs, nil, false
@@ -879,8 +901,8 @@ func runPreparedRule(ctx context.Context, rule *ruleRecord, assembled composedFa
 	}
 	outcome = ruleOutcome{ruleID: rule.metadata.ID}
 	violations, perr := rule.plan.evaluate(assembled.base, assembled.factCounts, assembled.anchors, assembled.reportable, evalOptions{
-		ctx: ctx, factLimit: options.FactLimit, explain: options.Explain, beforeEvaluation: hooks.beforeEvaluation,
-		timing: jobTiming, disableJoinReorder: hooks.disableJoinReorder, shared: sharedInputs,
+		ctx: ctx, ruleID: rule.metadata.ID, factLimit: options.FactLimit, explain: options.Explain, beforeEvaluation: hooks.beforeEvaluation,
+		onVirtualAttempt: hooks.onVirtualAttempt, timing: jobTiming, disableJoinReorder: hooks.disableJoinReorder, shared: sharedInputs,
 	})
 	if perr != nil {
 		outcome.diagnostics = []diagnostics.Diagnostic{errorDiagnostic(rule.metadata.ID, perr.phase, rule.metadata.Version, "", nil, perr.Error())}

@@ -110,7 +110,7 @@ func generateRulePrograms(catalog *ruleCatalog, options Config) {
 	}
 }
 
-func prepareRulePlans(catalog *ruleCatalog, producers producerCatalog) {
+func prepareRulePlans(catalog *ruleCatalog, producers producerCatalog, enableVirtual bool) {
 	for _, rule := range catalog.rules {
 		if rule.disposition != ruleGenerated {
 			continue
@@ -119,15 +119,15 @@ func prepareRulePlans(catalog *ruleCatalog, producers producerCatalog) {
 		key, keyErr := generatedRulePlanKey(producers.identity, rule.output, metadata.Report, metadata.ReportConfig, metadata.ExpectNonEmpty, metadata.Suppressions)
 		entry := rule.retained
 		var plan *rulePlan
-		if keyErr == nil && key != "" && entry.planKey == key {
+		if keyErr == nil && key != "" && entry.planKey == key && entry.planVirtual == enableVirtual {
 			plan = entry.plan
 		}
 		var perr *phaseError
 		if plan == nil {
-			plan, perr = prepareProgram(producers.sources, producers.schemaDecls, producers.graph, producers.namespaces,
-				rule.output, metadata.Report, metadata.ReportConfig, metadata.ExpectNonEmpty, metadata.Suppressions)
+			plan, perr = prepareProgramWithVirtual(producers.sources, producers.schemaDecls, producers.graph, producers.namespaces,
+				rule.output, metadata.Report, metadata.ReportConfig, metadata.ExpectNonEmpty, metadata.Suppressions, enableVirtual)
 			if perr == nil && keyErr == nil && key != "" {
-				entry.planKey, entry.plan = key, plan
+				entry.planKey, entry.planVirtual, entry.plan = key, enableVirtual, plan
 			}
 		}
 		if perr != nil {
