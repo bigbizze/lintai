@@ -102,57 +102,18 @@ func analyzeAllPairsClosures(
 	return warned
 }
 
-type closureEdgeSpec struct {
-	premises   []ast.Term
-	u, v       ast.Variable
-	coarse     string
-	localCount int
-}
-
-type parsedBinaryClosure struct {
-	base     []closureEdgeSpec
-	leftRec  []closureEdgeSpec
-	rightRec []closureEdgeSpec
-}
-
 func isUnrestrictedBinaryClosure(pred ast.PredicateSym, clauses []ast.Clause) bool {
-	parsed, ok := parseBinaryClosureClauses(pred, clauses, true)
-	if !ok || len(parsed.base) == 0 {
-		return false
-	}
-	baseSigs := make(map[string]struct{}, len(parsed.base))
-	for _, spec := range parsed.base {
-		baseSigs[spec.coarse] = struct{}{}
-	}
-	recSigs := make(map[string]struct{}, len(parsed.leftRec)+len(parsed.rightRec))
-	for _, spec := range parsed.leftRec {
-		recSigs[spec.coarse] = struct{}{}
-	}
-	for _, spec := range parsed.rightRec {
-		recSigs[spec.coarse] = struct{}{}
-	}
-	if len(baseSigs) != len(recSigs) {
-		return false
-	}
-	for sig := range baseSigs {
-		if _, ok := recSigs[sig]; !ok {
-			return false
-		}
-	}
-	return true
-}
-
-func parseBinaryClosureClauses(pred ast.PredicateSym, clauses []ast.Clause, allowPairIneq bool) (parsedBinaryClosure, bool) {
-	var parsed parsedBinaryClosure
+	baseSigs := make(map[string]struct{})
+	recSigs := make(map[string]struct{})
 
 	for _, clause := range clauses {
 		if clause.Transform != nil || clause.HeadTime != nil || len(clause.Head.Args) != 2 {
-			return parsedBinaryClosure{}, false
+			return false
 		}
 		headA, okA := clause.Head.Args[0].(ast.Variable)
 		headB, okB := clause.Head.Args[1].(ast.Variable)
 		if !okA || !okB || isWildcard(headA) || isWildcard(headB) || headA == headB {
-			return parsedBinaryClosure{}, false
+			return false
 		}
 
 		recIdx := -1
@@ -166,65 +127,64 @@ func parseBinaryClosureClauses(pred ast.PredicateSym, clauses []ast.Clause, allo
 				}
 			case ast.NegAtom:
 				if typed.Atom.Predicate == pred {
-					return parsedBinaryClosure{}, false
+					return false
 				}
-			case ast.TemporalAtom, ast.TemporalLiteral:
-				return parsedBinaryClosure{}, false
 			}
 		}
 
 		switch recCount {
 		case 0:
-			spec, ok := extractBinaryClosureEdgeSpec(clause.Premises, -1, headA, headB, headA, headB, allowPairIneq)
+			sig, ok := extractUnrestrictedEdgeSignature(clause.Premises, -1, headA, headB, headA, headB)
 			if !ok {
-				return parsedBinaryClosure{}, false
+				return false
 			}
-			parsed.base = append(parsed.base, spec)
+			baseSigs[sig] = struct{}{}
 		case 1:
 			recAtom := clause.Premises[recIdx].(ast.Atom)
 			if len(recAtom.Args) != 2 {
-				return parsedBinaryClosure{}, false
+				return false
 			}
 			rec0, ok0 := recAtom.Args[0].(ast.Variable)
 			rec1, ok1 := recAtom.Args[1].(ast.Variable)
 			if !ok0 || !ok1 || isWildcard(rec0) || isWildcard(rec1) || rec0 == rec1 {
-				return parsedBinaryClosure{}, false
+				return false
 			}
 			var edgeU, edgeV ast.Variable
-			var isLeftRec bool
 			switch {
 			case rec1 == headB && rec0 != headA && rec0 != headB:
 				edgeU, edgeV = headA, rec0
 			case rec0 == headA && rec1 != headA && rec1 != headB:
 				edgeU, edgeV = rec1, headB
-				isLeftRec = true
 			default:
-				return parsedBinaryClosure{}, false
+				return false
 			}
-			spec, ok := extractBinaryClosureEdgeSpec(clause.Premises, recIdx, edgeU, edgeV, headA, headB, allowPairIneq)
+			sig, ok := extractUnrestrictedEdgeSignature(clause.Premises, recIdx, edgeU, edgeV, headA, headB)
 			if !ok {
-				return parsedBinaryClosure{}, false
+				return false
 			}
-			if isLeftRec {
-				parsed.leftRec = append(parsed.leftRec, spec)
-			} else {
-				parsed.rightRec = append(parsed.rightRec, spec)
-			}
+			recSigs[sig] = struct{}{}
 		default:
-			return parsedBinaryClosure{}, false
+			return false
 		}
 	}
 
-	return parsed, true
+	if len(baseSigs) == 0 || len(baseSigs) != len(recSigs) {
+		return false
+	}
+	for sig := range baseSigs {
+		if _, ok := recSigs[sig]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
-func extractBinaryClosureEdgeSpec(
+func extractUnrestrictedEdgeSignature(
 	premises []ast.Term,
 	recIdx int,
 	u, v ast.Variable,
 	headA, headB ast.Variable,
-	allowPairIneq bool,
-) (closureEdgeSpec, bool) {
+) (string, bool) {
 	var carried ast.Variable
 	hasCarried := false
 	if recIdx >= 0 {
@@ -246,16 +206,13 @@ func extractBinaryClosureEdgeSpec(
 			continue
 		}
 		if isPairIneq(premise, headA, headB) {
-			if allowPairIneq {
-				continue
-			}
-			return closureEdgeSpec{}, false
+			continue
 		}
 		if hasCarried && termVars(premise)[carried] {
-			return closureEdgeSpec{}, false
+			return "", false
 		}
 		isPrimary := false
-		if atom, ok := premise.(ast.Atom); ok && atom.Predicate != globSym && atom.Predicate != notGlobSym && !atom.Predicate.IsBuiltin() {
+		if atom, ok := premise.(ast.Atom); ok && atom.Predicate != globSym && atom.Predicate != notGlobSym {
 			if atomHasDirectVars(atom, u, v) {
 				isPrimary = true
 				primaryCount++
@@ -270,18 +227,12 @@ func extractBinaryClosureEdgeSpec(
 		primaryEdge = append(primaryEdge, isPrimary)
 	}
 	if primaryCount == 0 {
-		return closureEdgeSpec{}, false
+		return "", false
 	}
 
 	expandConnectedVars(edgePremises, -1, knownEdgeLocal, u, v)
 
-	localSet := make(map[ast.Variable]struct{})
 	for i, premise := range edgePremises {
-		for variable := range termVars(premise) {
-			if variable != u && variable != v {
-				localSet[variable] = struct{}{}
-			}
-		}
 		if primaryEdge[i] {
 			continue
 		}
@@ -289,27 +240,21 @@ func extractBinaryClosureEdgeSpec(
 		case ast.Eq:
 			vars := termVars(typed)
 			if vars[u] || vars[v] {
-				return closureEdgeSpec{}, false
+				return "", false
 			}
 		case ast.Atom:
 			vars := termVars(typed)
 			hasU, hasV := vars[u], vars[v]
 			if (hasU || hasV) && !mapIntersects(vars, knownEdgeLocal) && !(hasU && hasV) {
-				return closureEdgeSpec{}, false
+				return "", false
 			}
 		case ast.NegAtom, ast.Ineq:
 		default:
-			return closureEdgeSpec{}, false
+			return "", false
 		}
 	}
 
-	return closureEdgeSpec{
-		premises:   edgePremises,
-		u:          u,
-		v:          v,
-		coarse:     canonicalizeEdgePremises(edgePremises, u, v),
-		localCount: len(localSet),
-	}, true
+	return canonicalizeEdgePremises(edgePremises, u, v), true
 }
 
 func isPairIneq(premise ast.Term, a, b ast.Variable) bool {
@@ -423,10 +368,10 @@ func hasOnlyOneSidedExternalUses(
 		var class0, class1 map[ast.Variable]bool
 		var hasConst0, hasConst1 bool
 		if named0 {
-			class0, _, hasConst0 = eqClass(var0, clause.Premises, use.index)
+			class0, hasConst0 = eqClass(var0, clause.Premises, use.index)
 		}
 		if named1 {
-			class1, _, hasConst1 = eqClass(var1, clause.Premises, use.index)
+			class1, hasConst1 = eqClass(var1, clause.Premises, use.index)
 		}
 
 		if use.neg {
@@ -469,12 +414,11 @@ func hasOnlyOneSidedExternalUses(
 	return externalUses > 0
 }
 
-func eqClass(start ast.Variable, premises []ast.Term, skipIdx int) (map[ast.Variable]bool, ast.Constant, bool) {
+func eqClass(start ast.Variable, premises []ast.Term, skipIdx int) (map[ast.Variable]bool, bool) {
 	if isWildcard(start) {
-		return nil, ast.Constant{}, false
+		return nil, false
 	}
 	class := map[ast.Variable]bool{start: true}
-	var constVal ast.Constant
 	hasConst := false
 	for changed := true; changed; {
 		changed = false
@@ -498,19 +442,17 @@ func eqClass(start ast.Variable, premises []ast.Term, skipIdx int) (map[ast.Vari
 					changed = true
 				}
 			case okL && class[left]:
-				if c, isConst := eq.Right.(ast.Constant); isConst && !hasConst {
-					constVal = c
+				if _, isConst := eq.Right.(ast.Constant); isConst {
 					hasConst = true
 				}
 			case okR && class[right]:
-				if c, isConst := eq.Left.(ast.Constant); isConst && !hasConst {
-					constVal = c
+				if _, isConst := eq.Left.(ast.Constant); isConst {
 					hasConst = true
 				}
 			}
 		}
 	}
-	return class, constVal, hasConst
+	return class, hasConst
 }
 
 func expandConnectedVars(premises []ast.Term, skipIdx int, seen map[ast.Variable]bool, exclude ...ast.Variable) {

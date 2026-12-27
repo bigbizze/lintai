@@ -72,11 +72,10 @@ type evalOptions struct {
 	explain   bool
 	// beforeEvaluation is an in-package synchronization point for tests. It is
 	// called from the production evaluator immediately before Mangle runs.
-	beforeEvaluation     func()
-	timing               *RuleTiming
-	disableJoinReorder   bool
-	disableDemandRewrite bool
-	shared               []consumerSharedInput
+	beforeEvaluation   func()
+	timing             *RuleTiming
+	disableJoinReorder bool
+	shared             []consumerSharedInput
 }
 
 type suppressionPolicy struct {
@@ -91,7 +90,6 @@ type rulePlan struct {
 	strata           []mangleanalysis.Nodeset
 	predToStratum    map[ast.PredicateSym]int
 	private          *privateRulePlan
-	demand           *demandRulePlan
 	ruleFacts        factstore.ReadOnlyFactStore
 	ruleFactCounts   map[ast.PredicateSym]int
 	basePredicates   map[ast.PredicateSym]struct{}
@@ -218,12 +216,10 @@ func prepareProgram(catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym
 	if perr != nil {
 		return nil, perr
 	}
-	demandPlan := buildDemandRulePlan(catalogView, unit, info, strata, predToStratum, schemaDecls, graph, reportDecls, expectSyms, privatePlan)
 	allPairsClosures := analyzeAllPairsClosures(info, strata, predToStratum, reportDecls, expectSyms)
 	return &rulePlan{
 		info: info, strata: strata, predToStratum: predToStratum,
 		private:        privatePlan,
-		demand:         demandPlan,
 		ruleFacts:      ruleFacts,
 		ruleFactCounts: ruleFactCounts, basePredicates: basePredicates, reportDecls: reportDecls,
 		expectSyms: expectSyms, suppressionRules: policies, configSyms: configSyms, allPairsClosures: allPairsClosures,
@@ -417,158 +413,102 @@ func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult,
 }
 
 func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[ast.PredicateSym]int, anchors map[string]facts.AnchorSupport, reportable map[facts.Predicate]map[string]struct{}, options evalOptions) ([]violation, *phaseError) {
-	type evalAttempt struct {
-		res           stratifiedEvalResult
-		physInfo      *mangleanalysis.ProgramInfo
-		physStrata    []mangleanalysis.Nodeset
-		physPredStrat map[ast.PredicateSym]int
-		activePrivate *privateRulePlan
-		usedShared    bool
-		sharedCounts  map[ast.PredicateSym]int
-		evalErr       error
+	reads, err := newRoutedReadSet(base, plan.basePredicates, factCounts)
+	if err != nil {
+		return nil, failPhase("evaluation", "%v", err)
+	}
+	for pred := range plan.ruleFactCounts {
+		if _, err := reads.addOne(pred, plan.ruleFacts, plan.ruleFactCounts); err != nil {
+			return nil, failPhase("evaluation", "%v", err)
+		}
 	}
 
-	runAttempt := func(
-		info *mangleanalysis.ProgramInfo,
-		strata []mangleanalysis.Nodeset,
-		predToStratum map[ast.PredicateSym]int,
-		priv *privateRulePlan,
-		beforeEval func(),
-	) (evalAttempt, *phaseError) {
-		reads, err := newRoutedReadSet(base, plan.basePredicates, factCounts)
-		if err != nil {
-			return evalAttempt{}, failPhase("evaluation", "%v", err)
-		}
-		for pred := range plan.ruleFactCounts {
-			if _, err := reads.addOne(pred, plan.ruleFacts, plan.ruleFactCounts); err != nil {
-				return evalAttempt{}, failPhase("evaluation", "%v", err)
+	physInfo := plan.info
+	physStrata := plan.strata
+	physPredToStratum := plan.predToStratum
+	usedShared := false
+	catalogRows := 0
+	var sharedCounts map[ast.PredicateSym]int
+
+	if plan.private != nil && len(options.shared) > 0 {
+		inputByID := make(map[string]consumerSharedInput, len(options.shared))
+		for _, input := range options.shared {
+			if _, exists := inputByID[input.id]; !exists {
+				inputByID[input.id] = input
 			}
 		}
-
-		physInfo := info
-		physStrata := strata
-		physPredToStratum := predToStratum
-		usedShared := false
-		catalogRows := 0
-		var sharedCounts map[ast.PredicateSym]int
-
-		if priv != nil && len(options.shared) > 0 {
-			inputByID := make(map[string]consumerSharedInput, len(options.shared))
-			for _, input := range options.shared {
-				if _, exists := inputByID[input.id]; !exists {
-					inputByID[input.id] = input
-				}
+		if options.timing != nil {
+			sharedCounts = make(map[ast.PredicateSym]int, len(plan.private.sharedPredicates))
+		}
+		for _, unitID := range plan.private.transitiveUnitIDs {
+			input, ok := inputByID[unitID]
+			if !ok {
+				return nil, failPhase("evaluation", "shared unit %s input is unavailable", unitID)
 			}
-			if options.timing != nil {
-				sharedCounts = make(map[ast.PredicateSym]int, len(priv.sharedPredicates))
+			if input.store == nil && (slices.Contains(plan.private.directUnitIDs, unitID) || options.explain) {
+				return nil, failPhase("evaluation", "shared unit %s store is unavailable", unitID)
 			}
-			for _, unitID := range priv.transitiveUnitIDs {
-				input, ok := inputByID[unitID]
-				if !ok {
-					return evalAttempt{}, failPhase("evaluation", "shared unit %s input is unavailable", unitID)
+			for sym := range input.predicates {
+				if _, needed := plan.private.sharedPredicates[sym]; !needed {
+					continue
 				}
-				if input.store == nil && (slices.Contains(priv.directUnitIDs, unitID) || options.explain) {
-					return evalAttempt{}, failPhase("evaluation", "shared unit %s store is unavailable", unitID)
-				}
-				for sym := range input.predicates {
-					if _, needed := priv.sharedPredicates[sym]; !needed {
-						continue
+				var n int
+				if input.store != nil {
+					n, err = reads.addOne(sym, input.store, input.counts)
+					if err != nil {
+						return nil, failPhase("evaluation", "%v", err)
 					}
-					var n int
-					if input.store != nil {
-						n, err = reads.addOne(sym, input.store, input.counts)
-						if err != nil {
-							return evalAttempt{}, failPhase("evaluation", "%v", err)
-						}
-					} else {
-						n = input.counts[sym]
-					}
-					catalogRows += n
-					if sharedCounts != nil {
-						sharedCounts[sym] = n
-					}
+				} else {
+					n = input.counts[sym]
+				}
+				catalogRows += n
+				if sharedCounts != nil {
+					sharedCounts[sym] = n
 				}
 			}
-			usedShared = true
-			physInfo = priv.info
-			physStrata = priv.strata
-			physPredToStratum = priv.predToStratum
 		}
-
-		evalRes, evaluationErr := evalStratifiedWithRetry(stratifiedEvalParams{
-			info:               physInfo,
-			strata:             physStrata,
-			predToStratum:      physPredToStratum,
-			reads:              reads,
-			factLimit:          options.factLimit,
-			priorRows:          catalogRows,
-			disableJoinReorder: options.disableJoinReorder,
-			countRows:          options.timing != nil,
-			beforeEvaluation:   beforeEval,
-		})
-		return evalAttempt{
-			res:           evalRes,
-			physInfo:      physInfo,
-			physStrata:    physStrata,
-			physPredStrat: physPredToStratum,
-			activePrivate: priv,
-			usedShared:    usedShared,
-			sharedCounts:  sharedCounts,
-			evalErr:       evaluationErr,
-		}, nil
+		usedShared = true
+		physInfo = plan.private.info
+		physStrata = plan.private.strata
+		physPredToStratum = plan.private.predToStratum
 	}
 
-	useDemand := !options.explain && !options.disableDemandRewrite && plan.demand != nil
-	var attempt evalAttempt
-	var setupErr *phaseError
-	if useDemand {
-		attempt, setupErr = runAttempt(plan.demand.info, plan.demand.strata, plan.demand.predToStratum, plan.demand.private, options.beforeEvaluation)
-	} else {
-		attempt, setupErr = runAttempt(plan.info, plan.strata, plan.predToStratum, plan.private, options.beforeEvaluation)
-	}
-	if setupErr != nil {
-		return nil, setupErr
-	}
-
-	totalEvalDuration := attempt.res.evalDuration
-	fallbackDuration := attempt.res.fallbackDuration
-	var limitErr *factLimitError
-	if useDemand && !options.explain && errors.As(attempt.evalErr, &limitErr) {
-		fallbackAttempt, fbSetupErr := runAttempt(plan.info, plan.strata, plan.predToStratum, plan.private, nil)
-		if fbSetupErr != nil {
-			return nil, fbSetupErr
-		}
-		totalEvalDuration += fallbackAttempt.res.evalDuration
-		d := fallbackAttempt.res.evalDuration
-		fallbackDuration = &d
-		attempt = fallbackAttempt
-	}
-
+	evalRes, evaluationErr := evalStratifiedWithRetry(stratifiedEvalParams{
+		info:               physInfo,
+		strata:             physStrata,
+		predToStratum:      physPredToStratum,
+		reads:              reads,
+		factLimit:          options.factLimit,
+		priorRows:          catalogRows,
+		disableJoinReorder: options.disableJoinReorder,
+		countRows:          options.timing != nil,
+		beforeEvaluation:   options.beforeEvaluation,
+	})
 	if options.timing != nil {
-		options.timing.EvaluationUS = durationUSPtr(totalEvalDuration)
-		if fallbackDuration != nil {
-			options.timing.FallbackUS = durationUSPtr(*fallbackDuration)
+		options.timing.EvaluationUS = durationUSPtr(evalRes.evalDuration)
+		if evalRes.fallbackDuration != nil {
+			options.timing.FallbackUS = durationUSPtr(*evalRes.fallbackDuration)
 		}
-		if attempt.evalErr == nil {
-			recursiveStrata := computeRecursiveStrata(attempt.physInfo, attempt.physStrata, attempt.physPredStrat)
-			if attempt.usedShared {
+		if evaluationErr == nil {
+			recursiveStrata := computeRecursiveStrata(physInfo, physStrata, physPredToStratum)
+			if usedShared {
 				options.timing.Strata = buildMergedStrataTimings(
-					attempt.activePrivate.stratumLayout,
-					attempt.sharedCounts,
-					attempt.res.stats,
-					attempt.res.counts,
-					attempt.res.reorderedStrata,
+					plan.private.stratumLayout,
+					sharedCounts,
+					evalRes.stats,
+					evalRes.counts,
+					evalRes.reorderedStrata,
 					recursiveStrata,
 				)
 			} else {
-				options.timing.Strata = buildStrataTimings(attempt.res.stats, attempt.res.counts, attempt.res.reorderedStrata, recursiveStrata)
+				options.timing.Strata = buildStrataTimings(evalRes.stats, evalRes.counts, evalRes.reorderedStrata, recursiveStrata)
 			}
 		}
 	}
-	if attempt.evalErr != nil {
-		return nil, failPhase("evaluation", "%v", attempt.evalErr)
+	if evaluationErr != nil {
+		return nil, failPhase("evaluation", "%v", evaluationErr)
 	}
-	store := attempt.res.store
+	store := evalRes.store
 
 	empty := make([]string, 0)
 	for _, sym := range plan.expectSyms {

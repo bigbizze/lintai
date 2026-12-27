@@ -37,10 +37,6 @@ func premisePredicate(premise ast.Term) (ast.PredicateSym, bool) {
 		return typed.Predicate, true
 	case ast.NegAtom:
 		return typed.Atom.Predicate, true
-	case ast.TemporalAtom:
-		return typed.Atom.Predicate, true
-	case ast.TemporalLiteral:
-		return premisePredicate(typed.Literal)
 	default:
 		return ast.PredicateSym{}, false
 	}
@@ -154,13 +150,6 @@ func buildCatalogGraph(sources []parse.SourceUnit, schemaDecls map[ast.Predicate
 				break
 			}
 			for _, premise := range clause.Premises {
-				switch premise.(type) {
-				case ast.TemporalAtom, ast.TemporalLiteral:
-					isEligible = false
-				}
-				if !isEligible {
-					break
-				}
 				pred, ok := premisePredicate(premise)
 				if !ok {
 					switch premise.(type) {
