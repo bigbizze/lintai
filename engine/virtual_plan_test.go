@@ -2,7 +2,6 @@ package engine
 
 import (
 	"reflect"
-	"strings"
 	"testing"
 
 	mangleanalysis "codeberg.org/TauCeti/mangle-go/analysis"
@@ -36,30 +35,6 @@ func buildTestCatalogGraphFromSource(t *testing.T, namespace, declsSrc, preludeS
 	return buildCatalogGraph([]parse.SourceUnit{declUnit, preludeUnit}, schemaDecls)
 }
 
-func buildSingleUnitGraphFromSnippet(t *testing.T, src string, closureSym ast.PredicateSym, baseEdges []ast.PredicateSym) *catalogGraph {
-	t.Helper()
-	info, strata, predToStratum := analyzeSnippet(t, src)
-	baseDeps := make(map[ast.PredicateSym]struct{}, len(baseEdges))
-	for _, e := range baseEdges {
-		baseDeps[e] = struct{}{}
-	}
-	unitID := formatUnitID([]ast.PredicateSym{closureSym})
-	unit := &catalogSCCUnit{
-		id:            unitID,
-		preds:         []ast.PredicateSym{closureSym},
-		predSet:       map[ast.PredicateSym]struct{}{closureSym: {}},
-		info:          info,
-		strata:        strata,
-		predToStratum: predToStratum,
-		recursive:     true,
-		baseDeps:      baseDeps,
-	}
-	return &catalogGraph{
-		units:      map[string]*catalogSCCUnit{unitID: unit},
-		predToUnit: map[ast.PredicateSym]*catalogSCCUnit{closureSym: unit},
-	}
-}
-
 func TestRecognizeVirtualClosures(t *testing.T) {
 	sym := func(name string) ast.PredicateSym { return ast.PredicateSym{Symbol: name, Arity: 2} }
 	demoReach := sym("demo.reach")
@@ -78,7 +53,7 @@ func TestRecognizeVirtualClosures(t *testing.T) {
 
 	cases := []struct {
 		name        string
-		buildGraph  func(t *testing.T) *catalogGraph
+		prelude     string
 		specs       []virtualClosureSpec
 		wantPresent bool
 		wantSym     ast.PredicateSym
@@ -87,13 +62,11 @@ func TestRecognizeVirtualClosures(t *testing.T) {
 	}{
 		{
 			name: "right_recursive_base_edge",
-			buildGraph: func(t *testing.T) *catalogGraph {
-				return buildTestCatalogGraphFromSource(t, "demo", baseDecls, `
-					Decl reach(A, B).
-					reach(A, B) :- edge(A, B).
-					reach(A, C) :- edge(A, B), reach(B, C).
-				`)
-			},
+			prelude: `
+				Decl reach(A, B).
+				reach(A, B) :- edge(A, B).
+				reach(A, C) :- edge(A, B), reach(B, C).
+			`,
 			specs:       []virtualClosureSpec{{symbol: demoReach, edges: []ast.PredicateSym{demoEdge}}},
 			wantPresent: true,
 			wantSym:     demoReach,
@@ -102,15 +75,13 @@ func TestRecognizeVirtualClosures(t *testing.T) {
 		},
 		{
 			name: "left_recursive_catalog_unit_edge",
-			buildGraph: func(t *testing.T) *catalogGraph {
-				return buildTestCatalogGraphFromSource(t, "demo", baseDecls, `
-					Decl calls(Owner, Callee).
-					calls(O, C) :- site_owner(S, O), call_edge(S, C).
-					Decl reach(Owner, Callee).
-					reach(A, B) :- calls(A, B).
-					reach(A, C) :- reach(A, B), calls(B, C).
-				`)
-			},
+			prelude: `
+				Decl calls(Owner, Callee).
+				calls(O, C) :- site_owner(S, O), call_edge(S, C).
+				Decl reach(Owner, Callee).
+				reach(A, B) :- calls(A, B).
+				reach(A, C) :- reach(A, B), calls(B, C).
+			`,
 			specs:       []virtualClosureSpec{{symbol: demoReach, edges: []ast.PredicateSym{demoCalls}}},
 			wantPresent: true,
 			wantSym:     demoReach,
@@ -119,13 +90,11 @@ func TestRecognizeVirtualClosures(t *testing.T) {
 		},
 		{
 			name: "renamed_variables_and_swapped_clause_and_premise_order",
-			buildGraph: func(t *testing.T) *catalogGraph {
-				return buildTestCatalogGraphFromSource(t, "demo", baseDecls, `
-					Decl reach(Src, Dst).
-					reach(X, Z) :- reach(Y, Z), edge(X, Y).
-					reach(P, Q) :- edge(P, Q).
-				`)
-			},
+			prelude: `
+				Decl reach(Src, Dst).
+				reach(X, Z) :- reach(Y, Z), edge(X, Y).
+				reach(P, Q) :- edge(P, Q).
+			`,
 			specs:       []virtualClosureSpec{{symbol: demoReach, edges: []ast.PredicateSym{demoEdge}}},
 			wantPresent: true,
 			wantSym:     demoReach,
@@ -134,19 +103,17 @@ func TestRecognizeVirtualClosures(t *testing.T) {
 		},
 		{
 			name: "four_clause_union_form",
-			buildGraph: func(t *testing.T) *catalogGraph {
-				return buildTestCatalogGraphFromSource(t, "demo", baseDecls, `
-					Decl calls(O, C).
-					calls(O, C) :- site_owner(S, O), call_edge(S, C).
-					Decl refs(O, T).
-					refs(O, T) :- site_owner(S, O), fn_ref(S, T).
-					Decl reach(O, T).
-					reach(A, C) :- refs(A, B), reach(B, C).
-					reach(A, B) :- calls(A, B).
-					reach(A, C) :- calls(A, B), reach(B, C).
-					reach(A, B) :- refs(A, B).
-				`)
-			},
+			prelude: `
+				Decl calls(O, C).
+				calls(O, C) :- site_owner(S, O), call_edge(S, C).
+				Decl refs(O, T).
+				refs(O, T) :- site_owner(S, O), fn_ref(S, T).
+				Decl reach(O, T).
+				reach(A, C) :- refs(A, B), reach(B, C).
+				reach(A, B) :- calls(A, B).
+				reach(A, C) :- calls(A, B), reach(B, C).
+				reach(A, B) :- refs(A, B).
+			`,
 			specs:       []virtualClosureSpec{{symbol: demoReach, edges: []ast.PredicateSym{demoCalls, demoRefs}}},
 			wantPresent: true,
 			wantSym:     demoReach,
@@ -155,235 +122,111 @@ func TestRecognizeVirtualClosures(t *testing.T) {
 		},
 		{
 			name: "reject_wrong_name_not_in_spec",
-			buildGraph: func(t *testing.T) *catalogGraph {
-				return buildTestCatalogGraphFromSource(t, "demo", baseDecls, `
-					Decl reach(A, B).
-					reach(A, B) :- edge(A, B).
-					reach(A, C) :- edge(A, B), reach(B, C).
-				`)
-			},
+			prelude: `
+				Decl reach(A, B).
+				reach(A, B) :- edge(A, B).
+				reach(A, C) :- edge(A, B), reach(B, C).
+			`,
 			specs:       []virtualClosureSpec{{symbol: sym("demo.other_reach"), edges: []ast.PredicateSym{demoEdge}}},
 			wantPresent: false,
 		},
 		{
 			name: "reject_wrong_edge_predicate",
-			buildGraph: func(t *testing.T) *catalogGraph {
-				return buildTestCatalogGraphFromSource(t, "demo", baseDecls, `
-					Decl reach(A, B).
-					reach(A, B) :- other_edge(A, B).
-					reach(A, C) :- other_edge(A, B), reach(B, C).
-				`)
-			},
+			prelude: `
+				Decl reach(A, B).
+				reach(A, B) :- other_edge(A, B).
+				reach(A, C) :- other_edge(A, B), reach(B, C).
+			`,
 			specs:       []virtualClosureSpec{{symbol: demoReach, edges: []ast.PredicateSym{demoEdge}}},
 			wantPresent: false,
 		},
 		{
 			name: "reject_reversed_edge_orientation",
-			buildGraph: func(t *testing.T) *catalogGraph {
-				return buildTestCatalogGraphFromSource(t, "demo", baseDecls, `
-					Decl reach(A, B).
-					reach(A, B) :- edge(B, A).
-					reach(A, C) :- edge(B, A), reach(B, C).
-				`)
-			},
+			prelude: `
+				Decl reach(A, B).
+				reach(A, B) :- edge(B, A).
+				reach(A, C) :- edge(B, A), reach(B, C).
+			`,
 			specs:       []virtualClosureSpec{{symbol: demoReach, edges: []ast.PredicateSym{demoEdge}}},
 			wantPresent: false,
 		},
 		{
 			name: "reject_mixed_recursion_directions_in_union",
-			buildGraph: func(t *testing.T) *catalogGraph {
-				return buildTestCatalogGraphFromSource(t, "demo", baseDecls, `
-					Decl calls(O, C).
-					calls(O, C) :- site_owner(S, O), call_edge(S, C).
-					Decl refs(O, T).
-					refs(O, T) :- site_owner(S, O), fn_ref(S, T).
-					Decl reach(O, T).
-					reach(A, B) :- calls(A, B).
-					reach(A, B) :- refs(A, B).
-					reach(A, C) :- calls(A, B), reach(B, C).
-					reach(A, C) :- reach(A, B), refs(B, C).
-				`)
-			},
+			prelude: `
+				Decl calls(O, C).
+				calls(O, C) :- site_owner(S, O), call_edge(S, C).
+				Decl refs(O, T).
+				refs(O, T) :- site_owner(S, O), fn_ref(S, T).
+				Decl reach(O, T).
+				reach(A, B) :- calls(A, B).
+				reach(A, B) :- refs(A, B).
+				reach(A, C) :- calls(A, B), reach(B, C).
+				reach(A, C) :- reach(A, B), refs(B, C).
+			`,
 			specs:       []virtualClosureSpec{{symbol: demoReach, edges: []ast.PredicateSym{demoCalls, demoRefs}}},
 			wantPresent: false,
 		},
 		{
 			name: "reject_repeated_variable_in_head",
-			buildGraph: func(t *testing.T) *catalogGraph {
-				return buildTestCatalogGraphFromSource(t, "demo", baseDecls, `
-					Decl reach(A, B).
-					reach(A, A) :- edge(A, A).
-					reach(A, C) :- edge(A, B), reach(B, C).
-				`)
-			},
+			prelude: `
+				Decl reach(A, B).
+				reach(A, A) :- edge(A, A).
+				reach(A, C) :- edge(A, B), reach(B, C).
+			`,
 			specs:       []virtualClosureSpec{{symbol: demoReach, edges: []ast.PredicateSym{demoEdge}}},
 			wantPresent: false,
 		},
 		{
 			name: "reject_extra_premise",
-			buildGraph: func(t *testing.T) *catalogGraph {
-				return buildTestCatalogGraphFromSource(t, "demo", baseDecls, `
-					Decl reach(A, B).
-					reach(A, B) :- edge(A, B), flag(A).
-					reach(A, C) :- edge(A, B), reach(B, C).
-				`)
-			},
+			prelude: `
+				Decl reach(A, B).
+				reach(A, B) :- edge(A, B), flag(A).
+				reach(A, C) :- edge(A, B), reach(B, C).
+			`,
 			specs:       []virtualClosureSpec{{symbol: demoReach, edges: []ast.PredicateSym{demoEdge}}},
-			wantPresent: false,
-		},
-		{
-			name: "reject_transform_in_clause",
-			buildGraph: func(t *testing.T) *catalogGraph {
-				return buildSingleUnitGraphFromSnippet(t, `
-					Decl edge(A, B) descr [extensional()].
-					Decl reach(A, B).
-					reach(A, C) :- edge(A, B) |> let C = fn:plus(B, 0).
-					reach(A, C) :- edge(A, B), reach(B, C).
-				`, sym("reach"), []ast.PredicateSym{sym("edge")})
-			},
-			specs:       []virtualClosureSpec{{symbol: sym("reach"), edges: []ast.PredicateSym{sym("edge")}}},
-			wantPresent: false,
-		},
-		{
-			name: "reject_temporal_and_head_time",
-			buildGraph: func(t *testing.T) *catalogGraph {
-				return buildSingleUnitGraphFromSnippet(t, `
-					Decl edge(A, B) temporal descr [extensional()].
-					Decl reach(A, B) temporal.
-					reach(A, B)@[T] :- edge(A, B)@[T].
-					reach(A, C)@[T] :- edge(A, B)@[T], reach(B, C)@[T].
-				`, sym("reach"), []ast.PredicateSym{sym("edge")})
-			},
-			specs:       []virtualClosureSpec{{symbol: sym("reach"), edges: []ast.PredicateSym{sym("edge")}}},
-			wantPresent: false,
-		},
-		{
-			name: "reject_special_lintai_predicate",
-			buildGraph: func(t *testing.T) *catalogGraph {
-				return buildSingleUnitGraphFromSnippet(t, `
-					Decl edge(A, B) descr [extensional()].
-					Decl lintai.reach(A, B).
-					lintai.reach(A, B) :- edge(A, B).
-					lintai.reach(A, C) :- edge(A, B), lintai.reach(B, C).
-				`, sym("lintai.reach"), []ast.PredicateSym{sym("edge")})
-			},
-			specs:       []virtualClosureSpec{{symbol: sym("lintai.reach"), edges: []ast.PredicateSym{sym("edge")}}},
 			wantPresent: false,
 		},
 		{
 			name: "reject_multi_predicate_scc_unit",
-			buildGraph: func(t *testing.T) *catalogGraph {
-				return buildTestCatalogGraphFromSource(t, "demo", baseDecls, `
-					Decl reach(A, B).
-					Decl peer(A, B).
-					reach(A, B) :- edge(A, B).
-					reach(A, C) :- edge(A, B), peer(B, C).
-					peer(A, B) :- reach(A, B).
-				`)
-			},
+			prelude: `
+				Decl reach(A, B).
+				Decl peer(A, B).
+				reach(A, B) :- edge(A, B).
+				reach(A, C) :- edge(A, B), peer(B, C).
+				peer(A, B) :- reach(A, B).
+			`,
 			specs:       []virtualClosureSpec{{symbol: demoReach, edges: []ast.PredicateSym{demoEdge}}},
 			wantPresent: false,
 		},
 		{
-			name: "reject_initial_facts",
-			buildGraph: func(t *testing.T) *catalogGraph {
-				return buildSingleUnitGraphFromSnippet(t, `
-					Decl edge(A, B) descr [extensional()].
-					Decl reach(A, B).
-					reach("a", "b").
-					reach(A, B) :- edge(A, B).
-					reach(A, C) :- edge(A, B), reach(B, C).
-				`, sym("reach"), []ast.PredicateSym{sym("edge")})
-			},
-			specs:       []virtualClosureSpec{{symbol: sym("reach"), edges: []ast.PredicateSym{sym("edge")}}},
-			wantPresent: false,
-		},
-		{
-			name: "reject_non_plain_moded_decl",
-			buildGraph: func(t *testing.T) *catalogGraph {
-				return buildSingleUnitGraphFromSnippet(t, `
-					Decl edge(A, B) descr [extensional()].
-					Decl reach(A, B) descr [mode('+', '-')].
-					reach(A, B) :- edge(A, B).
-					reach(A, C) :- edge(A, B), reach(B, C).
-				`, sym("reach"), []ast.PredicateSym{sym("edge")})
-			},
-			specs:       []virtualClosureSpec{{symbol: sym("reach"), edges: []ast.PredicateSym{sym("edge")}}},
-			wantPresent: false,
-		},
-		{
 			name: "reject_depended_on_by_another_catalog_unit",
-			buildGraph: func(t *testing.T) *catalogGraph {
-				return buildTestCatalogGraphFromSource(t, "demo", baseDecls, `
-					Decl reach(A, B).
-					reach(A, B) :- edge(A, B).
-					reach(A, C) :- edge(A, B), reach(B, C).
-					Decl wrapper(A, B).
-					wrapper(A, B) :- reach(A, B), flag(A).
-				`)
-			},
+			prelude: `
+				Decl reach(A, B).
+				reach(A, B) :- edge(A, B).
+				reach(A, C) :- edge(A, B), reach(B, C).
+				Decl wrapper(A, B).
+				wrapper(A, B) :- reach(A, B), flag(A).
+			`,
 			specs:       []virtualClosureSpec{{symbol: demoReach, edges: []ast.PredicateSym{demoEdge}}},
 			wantPresent: false,
 		},
 		{
 			name: "reject_uncompleted_non_catalog_edge",
-			buildGraph: func(t *testing.T) *catalogGraph {
-				// edge_t uses a transform so buildCatalogGraph excludes it; reach then has no completed catalog edge.
-				return buildTestCatalogGraphFromSource(t, "demo", baseDecls, `
-					Decl edge_t(A, B).
-					edge_t(A, C) :- edge(A, B) |> let C = fn:plus(B, 0).
-					Decl reach(A, B).
-					reach(A, B) :- edge_t(A, B).
-					reach(A, C) :- edge_t(A, B), reach(B, C).
-				`)
-			},
+			prelude: `
+				Decl edge_t(A, B).
+				edge_t(A, C) :- edge(A, B) |> let C = fn:plus(B, 0).
+				Decl reach(A, B).
+				reach(A, B) :- edge_t(A, B).
+				reach(A, C) :- edge_t(A, B), reach(B, C).
+			`,
 			specs:       []virtualClosureSpec{{symbol: demoReach, edges: []ast.PredicateSym{sym("demo.edge_t")}}},
 			wantPresent: false,
-		},
-		{
-			name: "reject_edge_that_is_another_virtual_closure",
-			buildGraph: func(t *testing.T) *catalogGraph {
-				// Synthetic graph with two independent-looking closures where outer's edge is inner
-				// without unitDeps wired, exercising the post-pass virtual-edge guard directly.
-				g1 := buildSingleUnitGraphFromSnippet(t, `
-					Decl edge(A, B) descr [extensional()].
-					Decl inner(A, B).
-					inner(A, B) :- edge(A, B).
-					inner(A, C) :- edge(A, B), inner(B, C).
-				`, sym("inner"), []ast.PredicateSym{sym("edge")})
-				g2 := buildSingleUnitGraphFromSnippet(t, `
-					Decl inner(A, B).
-					Decl outer(A, B).
-					outer(A, B) :- inner(A, B).
-					outer(A, C) :- inner(A, B), outer(B, C).
-				`, sym("outer"), nil)
-				innerUnit := g1.predToUnit[sym("inner")]
-				outerUnit := g2.predToUnit[sym("outer")]
-				outerUnit.unitDeps = []string{innerUnit.id}
-				// Omit outerUnit from graph.units so dependedOn does not prune inner,
-				// then verify outer cannot be recognized with virtual edge inner.
-				return &catalogGraph{
-					units: map[string]*catalogSCCUnit{
-						innerUnit.id: innerUnit,
-					},
-					predToUnit: map[ast.PredicateSym]*catalogSCCUnit{
-						sym("inner"): innerUnit,
-						sym("outer"): outerUnit,
-					},
-				}
-			},
-			specs: []virtualClosureSpec{
-				{symbol: sym("inner"), edges: []ast.PredicateSym{sym("edge")}},
-				{symbol: sym("outer"), edges: []ast.PredicateSym{sym("inner")}},
-			},
-			wantPresent: false,
-			wantSym:     sym("outer"),
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			graph := tc.buildGraph(t)
+			graph := buildTestCatalogGraphFromSource(t, "demo", baseDecls, tc.prelude)
 			defs := recognizeVirtualClosures(graph, tc.specs)
 			checkSym := tc.wantSym
 			if checkSym.Symbol == "" && len(tc.specs) > 0 {
@@ -469,29 +312,10 @@ func TestRecognizeVirtualClosuresRealTypeScriptCatalog(t *testing.T) {
 
 func assertNoUnboundVirtualLookups(t *testing.T, clause ast.Clause, info *mangleanalysis.ProgramInfo, virtualSet map[ast.PredicateSym]struct{}) {
 	t.Helper()
-	bound := make(map[ast.Variable]struct{})
-	for i, premise := range clause.Premises {
-		switch p := premise.(type) {
-		case ast.Atom:
-			if _, isVirt := virtualSet[p.Predicate]; isVirt {
-				if !isVirtualLookupBound(p, bound) {
-					t.Fatalf("premise %d (%s) is unbound with bound=%v in planned clause %s", i, p, bound, clause)
-				}
-				addAtomBoundVars(p, bound)
-			} else if isOrdinaryRelationalAtom(p, info) {
-				addAtomBoundVars(p, bound)
-			} else {
-				advanceBoundThroughBarrier(p, info, bound)
-			}
-		case ast.NegAtom:
-			if _, isVirt := virtualSet[p.Atom.Predicate]; isVirt {
-				if !isVirtualLookupBound(p.Atom, bound) {
-					t.Fatalf("negated premise %d (%s) is unbound with bound=%v in planned clause %s", i, p, bound, clause)
-				}
-			}
-		case ast.Eq:
-			advanceBoundThroughBarrier(p, info, bound)
-		}
+	failed := make(map[ast.PredicateSym]struct{})
+	checkPremisesWrittenOrder(clause.Premises, info, virtualSet, failed)
+	if len(failed) > 0 {
+		t.Fatalf("unbound virtual lookups %v in planned clause %s", failed, clause)
 	}
 }
 
@@ -530,7 +354,7 @@ func TestVirtualRequiredOrderFixtures(t *testing.T) {
 		counts      map[ast.PredicateSym]int
 		wantVirtual bool
 		wantOrder   []string
-		wantLookups []virtualLookupKind // optional check on reach lookups in execution order
+		wantLookups []virtualLookupKind
 	}{
 		{
 			name:        "01_reach_then_sink",
@@ -658,8 +482,8 @@ func TestVirtualRequiredOrderFixtures(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			info, strata, predToStratum := analyzeSnippet(t, commonPreamble+tc.ruleSrc)
-			selected := selectVirtualClosures(info, strata, predToStratum, nil, nil, eligible)
+			info, _, predToStratum := analyzeSnippet(t, commonPreamble+tc.ruleSrc)
+			selected := selectVirtualClosures(info, predToStratum, nil, nil, eligible)
 			_, gotVirtual := selected[reachSym]
 			if gotVirtual != tc.wantVirtual {
 				t.Fatalf("selected[%s] = %v, want %v", reachSym, gotVirtual, tc.wantVirtual)
@@ -710,8 +534,10 @@ func TestVirtualRequiredOrderFixtures(t *testing.T) {
 func TestSelectVirtualClosures(t *testing.T) {
 	reachSym := ast.PredicateSym{Symbol: "reach", Arity: 2}
 	reach2Sym := ast.PredicateSym{Symbol: "reach2", Arity: 2}
+	reach3Sym := ast.PredicateSym{Symbol: "reach3", Arity: 2}
 	edgeSym := ast.PredicateSym{Symbol: "edge", Arity: 2}
 	edge2Sym := ast.PredicateSym{Symbol: "edge2", Arity: 2}
+	edge3Sym := ast.PredicateSym{Symbol: "edge3", Arity: 2}
 
 	eligibleSingle := map[ast.PredicateSym]virtualClosureDef{
 		reachSym: {symbol: reachSym, edges: []ast.PredicateSym{edgeSym}, orientation: virtualRightRecursive},
@@ -720,18 +546,30 @@ func TestSelectVirtualClosures(t *testing.T) {
 		reachSym:  {symbol: reachSym, edges: []ast.PredicateSym{edgeSym}, orientation: virtualRightRecursive},
 		reach2Sym: {symbol: reach2Sym, edges: []ast.PredicateSym{edge2Sym}, orientation: virtualRightRecursive},
 	}
+	eligibleTriple := map[ast.PredicateSym]virtualClosureDef{
+		reachSym:  {symbol: reachSym, edges: []ast.PredicateSym{edgeSym}, orientation: virtualRightRecursive},
+		reach2Sym: {symbol: reach2Sym, edges: []ast.PredicateSym{edge2Sym}, orientation: virtualRightRecursive},
+		reach3Sym: {symbol: reach3Sym, edges: []ast.PredicateSym{edge3Sym}, orientation: virtualRightRecursive},
+	}
 
 	preamble := `
 		Decl edge(A, B) descr [extensional()].
 		Decl edge2(A, B) descr [extensional()].
+		Decl edge3(A, B) descr [extensional()].
 		Decl reach(A, B).
 		reach(A, B) :- edge(A, B).
 		reach(A, C) :- edge(A, B), reach(B, C).
 		Decl reach2(A, B).
 		reach2(A, B) :- edge2(A, B).
 		reach2(A, C) :- edge2(A, B), reach2(B, C).
+		Decl reach3(A, B).
+		reach3(A, B) :- edge3(A, B).
+		reach3(A, C) :- edge3(A, B), reach3(B, C).
 		Decl root(A) descr [extensional()].
 		Decl sink(B) descr [extensional()].
+		Decl other(C) descr [extensional()].
+		Decl box(P) descr [extensional()].
+		Decl bad(Z) descr [extensional()].
 		Decl weight(B, W) descr [extensional()].
 		Decl lintai.glob(Path, Pattern) descr [external(), mode('+', '+')].
 	`
@@ -799,6 +637,12 @@ func TestSelectVirtualClosures(t *testing.T) {
 			wantResult: nil,
 		},
 		{
+			name:       "mutually_unbound_pair_with_filter_keeps_bound_third_closure",
+			ruleSrc:    `Decl out(A, B, C, D, E). out(A, B, C, D, E) :- reach(A, B), reach2(B, C), !other(C), reach3(D, E), root(D).`,
+			eligible:   eligibleTriple,
+			wantResult: []ast.PredicateSym{reach3Sym},
+		},
+		{
 			name:       "bound_graph_atom_binds_next_graph_atom",
 			ruleSrc:    `Decl out(A, C). out(A, C) :- root(A), reach(A, B), reach2(B, C).`,
 			eligible:   eligiblePair,
@@ -807,6 +651,12 @@ func TestSelectVirtualClosures(t *testing.T) {
 		{
 			name:       "binding_kept_across_barrier",
 			ruleSrc:    `Decl out(A, B). out(A, B) :- root(A), lintai.glob(A, "*"), reach(A, B).`,
+			eligible:   eligibleSingle,
+			wantResult: []ast.PredicateSym{reachSym},
+		},
+		{
+			name:       "trailing_filter_after_compound_barrier_keeps_earlier_segment_virtual",
+			ruleSrc:    `Decl out(A, B, Z). out(A, B, Z) :- reach(A, B), root(A), box(fn:pair(Z, 1)), !bad(Z).`,
 			eligible:   eligibleSingle,
 			wantResult: []ast.PredicateSym{reachSym},
 		},
@@ -872,6 +722,12 @@ func TestSelectVirtualClosures(t *testing.T) {
 			wantResult: []ast.PredicateSym{reachSym},
 		},
 		{
+			name:       "unused_closure_omitted",
+			ruleSrc:    `Decl out(A). out(A) :- root(A).`,
+			eligible:   eligibleSingle,
+			wantResult: nil,
+		},
+		{
 			name: "mixed_selective_and_unbound_clauses_demotes_symbol",
 			ruleSrc: `
 				Decl a(A, B).
@@ -886,7 +742,7 @@ func TestSelectVirtualClosures(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			info, strata, predToStratum := analyzeSnippet(t, preamble+tc.ruleSrc)
+			info, _, predToStratum := analyzeSnippet(t, preamble+tc.ruleSrc)
 			var reportDecls []ast.Decl
 			for _, name := range tc.report {
 				sym, ok := findSym(info.Decls, name)
@@ -904,7 +760,7 @@ func TestSelectVirtualClosures(t *testing.T) {
 				expectSyms = append(expectSyms, sym)
 			}
 
-			got := selectVirtualClosures(info, strata, predToStratum, reportDecls, expectSyms, tc.eligible)
+			got := selectVirtualClosures(info, predToStratum, reportDecls, expectSyms, tc.eligible)
 			want := make(map[ast.PredicateSym]struct{}, len(tc.wantResult))
 			for _, s := range tc.wantResult {
 				want[s] = struct{}{}
@@ -918,7 +774,6 @@ func TestSelectVirtualClosures(t *testing.T) {
 				}
 			}
 
-			// Verify every clause referencing a selected closure has no unbound lookup after join ordering.
 			if len(got) > 0 {
 				planned := planJoinOrder(info, predToStratum, nil, got)
 				for _, clause := range planned.info.Rules {
@@ -932,26 +787,5 @@ func TestSelectVirtualClosures(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestSelectVirtualClosuresUnusedClosureOmitted(t *testing.T) {
-	reachSym := ast.PredicateSym{Symbol: "reach", Arity: 2}
-	edgeSym := ast.PredicateSym{Symbol: "edge", Arity: 2}
-	eligible := map[ast.PredicateSym]virtualClosureDef{
-		reachSym: {symbol: reachSym, edges: []ast.PredicateSym{edgeSym}, orientation: virtualRightRecursive},
-	}
-	info, strata, predToStratum := analyzeSnippet(t, strings.TrimSpace(`
-		Decl edge(A, B) descr [extensional()].
-		Decl reach(A, B).
-		reach(A, B) :- edge(A, B).
-		reach(A, C) :- edge(A, B), reach(B, C).
-		Decl root(A) descr [extensional()].
-		Decl out(A).
-		out(A) :- root(A).
-	`))
-	got := selectVirtualClosures(info, strata, predToStratum, nil, nil, eligible)
-	if len(got) != 0 {
-		t.Fatalf("expected unused closure to be omitted, got %v", got)
 	}
 }

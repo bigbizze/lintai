@@ -151,25 +151,19 @@ func isRecursiveClause(clause ast.Clause, predToStratum map[ast.PredicateSym]int
 	return false
 }
 
-func isFixedOrderClause(clause ast.Clause, info *mangleanalysis.ProgramInfo, predToStratum map[ast.PredicateSym]int) bool {
-	if clause.HeadTime != nil || clause.Transform != nil {
-		return true
-	}
-	if info != nil {
-		if decl := info.Decls[clause.Head.Predicate]; decl != nil {
-			if decl.DeferredPredicate() || decl.IsTemporal() || len(decl.Modes()) > 0 {
-				return true
-			}
-		}
-	}
-	return isRecursiveClause(clause, predToStratum)
-}
-
 func reorderClause(clause ast.Clause, info *mangleanalysis.ProgramInfo, predToStratum map[ast.PredicateSym]int, knownCounts map[ast.PredicateSym]int, virtualPreds map[ast.PredicateSym]struct{}) (ast.Clause, bool) {
 	if len(clause.Premises) <= 1 {
 		return clause, false
 	}
-	if isFixedOrderClause(clause, info, predToStratum) {
+	if clause.HeadTime != nil || clause.Transform != nil {
+		return clause, false
+	}
+	if decl := info.Decls[clause.Head.Predicate]; decl != nil {
+		if decl.DeferredPredicate() || decl.IsTemporal() || len(decl.Modes()) > 0 {
+			return clause, false
+		}
+	}
+	if isRecursiveClause(clause, predToStratum) {
 		return clause, false
 	}
 
@@ -321,7 +315,6 @@ type filterItem struct {
 func reorderSegment(segment []ast.Term, initialBound map[ast.Variable]struct{}, knownCounts map[ast.PredicateSym]int, virtualPreds map[ast.PredicateSym]struct{}) ([]ast.Term, bool) {
 	var positives []posCandidate
 	var filters []filterItem
-	hasVirtual := false
 
 	for idx, term := range segment {
 		switch p := term.(type) {
@@ -331,7 +324,6 @@ func reorderSegment(segment []ast.Term, initialBound map[ast.Variable]struct{}, 
 			if isVirtual {
 				hasCount = false
 				count = 0
-				hasVirtual = true
 			}
 			positives = append(positives, posCandidate{
 				atom:      p,
@@ -358,7 +350,7 @@ func reorderSegment(segment []ast.Term, initialBound map[ast.Variable]struct{}, 
 		return segment, true
 	}
 
-	orderedPos := orderPositives(positives, initialBound, hasVirtual)
+	orderedPos := orderPositives(positives, initialBound)
 
 	out := make([]ast.Term, 0, len(segment))
 	bound := make(map[ast.Variable]struct{}, len(initialBound)+len(positives)*2)
@@ -414,11 +406,11 @@ func allVarsBound(vars []ast.Variable, bound map[ast.Variable]struct{}) bool {
 
 const startOverrideRatio = 10
 
-func orderPositives(positives []posCandidate, initialBound map[ast.Variable]struct{}, hasVirtual bool) []posCandidate {
+func orderPositives(positives []posCandidate, initialBound map[ast.Variable]struct{}) []posCandidate {
 	if len(positives) <= 1 {
 		return positives
 	}
-	ordered := runGreedyOrder(positives, initialBound, -1, hasVirtual)
+	ordered := runGreedyOrder(positives, initialBound, -1)
 	if len(initialBound) == 0 && !positives[0].hasCount && len(positives[0].atom.Args) > 0 && ordered[0].posIdx == 0 {
 		// positives[0] has an unknown (derived) row count. Retain it as the start
 		// unless starting there joins through a larger known EDB before reaching
@@ -443,13 +435,13 @@ func orderPositives(positives []posCandidate, initialBound map[ast.Variable]stru
 			}
 		}
 		if hasOverride {
-			return runGreedyOrder(positives, nil, bestOverride.idx, hasVirtual)
+			return runGreedyOrder(positives, nil, bestOverride.idx)
 		}
 	}
 	return ordered
 }
 
-func runGreedyOrder(positives []posCandidate, initialBound map[ast.Variable]struct{}, forcedFirst int, hasVirtual bool) []posCandidate {
+func runGreedyOrder(positives []posCandidate, initialBound map[ast.Variable]struct{}, forcedFirst int) []posCandidate {
 	n := len(positives)
 	used := make([]bool, n)
 	ordered := make([]posCandidate, 0, n)
@@ -465,7 +457,7 @@ func runGreedyOrder(positives []posCandidate, initialBound map[ast.Variable]stru
 	}
 
 	for len(ordered) < n {
-		next := pickNextCandidate(positives, used, bound, hasVirtual)
+		next := pickNextCandidate(positives, used, bound)
 		used[next] = true
 		ordered = append(ordered, positives[next])
 		addAtomBoundVars(positives[next].atom, bound)
@@ -485,26 +477,7 @@ type stepMetrics struct {
 	firstBoundIsVar bool
 }
 
-func pickNextCandidate(positives []posCandidate, used []bool, bound map[ast.Variable]struct{}, hasVirtual bool) int {
-	if !hasVirtual {
-		bestTier := math.MaxInt
-		var best stepMetrics
-
-		for i, c := range positives {
-			if used[i] {
-				continue
-			}
-			m := measureStep(i, c, bound)
-			if m.tier < bestTier {
-				bestTier = m.tier
-				best = m
-			} else if m.tier == bestTier && (m.hasCount == best.hasCount || bestTier == 1) && (bestTier != 3 || best.hasCount) && compareStepMetrics(m, best) < 0 {
-				best = m
-			}
-		}
-		return best.idx
-	}
-
+func pickNextCandidate(positives []posCandidate, used []bool, bound map[ast.Variable]struct{}) int {
 	metrics := make([]stepMetrics, len(positives))
 	minTier := math.MaxInt
 	firstUnusedIdx := -1
@@ -638,7 +611,11 @@ func measureStep(idx int, c posCandidate, bound map[ast.Variable]struct{}) stepM
 	if c.isVirtual {
 		switch classifyVirtualLookup(c.atom, bound) {
 		case virtualLookupMembership:
-			tier = 1
+			if connected {
+				tier = 1
+			} else {
+				tier = 3
+			}
 			graphRank = 1
 		case virtualLookupForward, virtualLookupReverse:
 			if connected {

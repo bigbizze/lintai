@@ -2,7 +2,6 @@ package engine
 
 import (
 	"slices"
-	"strings"
 
 	mangleanalysis "codeberg.org/TauCeti/mangle-go/analysis"
 	"codeberg.org/TauCeti/mangle-go/ast"
@@ -75,17 +74,11 @@ func isEndpointBound(term ast.BaseTerm, bound map[ast.Variable]struct{}) bool {
 	}
 }
 
-// orderIndependentReducers lists every Mangle v0.7.0 reducer proven invariant
-// under input row permutation for all accepted value types:
-//   - fn:count returns len(rows).
-//   - fn:sum/max/min, fn:duration:sum/max/min, fn:time:max/min reduce strictly
-//     typed int64 values via modular addition or int64 min/max (commutative and
-//     associative).
-//
-// Collection reducers (fn:collect, fn:collect_distinct, fn:collect_to_map,
-// fn:pick_any), floating-point reducers (fn:float:sum, fn:float:max,
-// fn:float:min, fn:avg), fn:count_distinct, and all unknown reducers are
-// excluded.
+// orderIndependentReducers lists Mangle v0.7.0 reducers whose success or
+// failure and all valid results do not depend on input row order (fn:count and
+// the strictly typed int64 sum/min/max reducers). The text of a mixed-type
+// error can still vary by row order, as it already does under ordinary
+// evaluation.
 var orderIndependentReducers = map[string]struct{}{
 	symbols.Count.Symbol:       {},
 	symbols.Sum.Symbol:         {},
@@ -103,7 +96,18 @@ func recognizeVirtualClosures(graph *catalogGraph, specs []virtualClosureSpec) m
 		return nil
 	}
 
-	dependedOn := collectCatalogDependedUnits(graph)
+	dependedOn := make(map[string]struct{})
+	for _, u := range graph.units {
+		if u == nil {
+			continue
+		}
+		for _, depID := range u.unitDeps {
+			if depID != u.id {
+				dependedOn[depID] = struct{}{}
+			}
+		}
+	}
+
 	defs := make(map[ast.PredicateSym]virtualClosureDef)
 	seenSpec := make(map[ast.PredicateSym]struct{}, len(specs))
 
@@ -120,73 +124,10 @@ func recognizeVirtualClosures(graph *catalogGraph, specs []virtualClosureSpec) m
 		defs[spec.symbol] = def
 	}
 
-	// Ensure no recognized closure uses another recognized virtual closure as an edge.
-	for changed := true; changed; {
-		changed = false
-		for sym, def := range defs {
-			for _, edge := range def.edges {
-				if _, isVirtualEdge := defs[edge]; isVirtualEdge {
-					delete(defs, sym)
-					changed = true
-					break
-				}
-			}
-		}
-	}
-
 	if len(defs) == 0 {
 		return nil
 	}
 	return defs
-}
-
-func collectCatalogDependedUnits(graph *catalogGraph) map[string]struct{} {
-	dependedOn := make(map[string]struct{})
-	for _, u := range graph.units {
-		if u == nil {
-			continue
-		}
-		for _, depID := range u.unitDeps {
-			if depID != u.id {
-				dependedOn[depID] = struct{}{}
-			}
-		}
-		if u.info == nil {
-			continue
-		}
-		for _, clause := range u.info.Rules {
-			for _, premise := range clause.Premises {
-				pred, ok := premisePredicate(premise)
-				if !ok {
-					continue
-				}
-				if target, exists := graph.predToUnit[pred]; exists && target != nil && target.id != u.id {
-					dependedOn[target.id] = struct{}{}
-				}
-			}
-		}
-	}
-	return dependedOn
-}
-
-func isPlainClosureDecl(decl *ast.Decl, extensional bool) bool {
-	if !isPlainSharedDecl(decl, extensional) {
-		return false
-	}
-	if decl.IsSynthetic() {
-		return false
-	}
-	if _, reflects := decl.Reflects(); reflects {
-		return false
-	}
-	return true
-}
-
-func isEligibleClosureSym(sym ast.PredicateSym) bool {
-	return sym.Arity == 2 &&
-		!sym.IsBuiltin() &&
-		!sym.IsInternalPredicate() &&
-		!strings.HasPrefix(sym.Symbol, "lintai.")
 }
 
 func recognizeOneVirtualClosure(
@@ -195,13 +136,13 @@ func recognizeOneVirtualClosure(
 	spec virtualClosureSpec,
 ) (virtualClosureDef, bool) {
 	sym := spec.symbol
-	if !isEligibleClosureSym(sym) || len(spec.edges) == 0 {
+	if sym.Arity != 2 || len(spec.edges) == 0 {
 		return virtualClosureDef{}, false
 	}
 
 	edgeSet := make(map[ast.PredicateSym]struct{}, len(spec.edges))
 	for _, edge := range spec.edges {
-		if !isEligibleClosureSym(edge) || edge == sym {
+		if edge.Arity != 2 || edge == sym {
 			return virtualClosureDef{}, false
 		}
 		if _, dup := edgeSet[edge]; dup {
@@ -217,42 +158,15 @@ func recognizeOneVirtualClosure(
 	if _, hasDep := dependedOn[unit.id]; hasDep {
 		return virtualClosureDef{}, false
 	}
-	if len(unit.preds) != 1 || unit.preds[0] != sym || len(unit.predSet) != 1 {
-		return virtualClosureDef{}, false
-	}
-	if len(unit.strata) != 1 || len(unit.strata[0]) != 1 || !unit.recursive {
-		return virtualClosureDef{}, false
-	}
-	if len(unit.info.InitialFacts) > 0 {
-		return virtualClosureDef{}, false
-	}
-	if !isPlainClosureDecl(unit.info.Decls[sym], false) {
+	if len(unit.preds) != 1 || unit.preds[0] != sym || !unit.recursive {
 		return virtualClosureDef{}, false
 	}
 	if len(unit.info.EdbPredicates) != len(edgeSet) {
 		return virtualClosureDef{}, false
 	}
-
 	for _, edge := range spec.edges {
 		if _, isEDB := unit.info.EdbPredicates[edge]; !isEDB {
 			return virtualClosureDef{}, false
-		}
-		_, isBase := unit.baseDeps[edge]
-		edgeUnit, isUnit := graph.predToUnit[edge]
-		if isBase == isUnit {
-			return virtualClosureDef{}, false
-		}
-		if isBase {
-			if !isPlainClosureDecl(unit.info.Decls[edge], true) {
-				return virtualClosureDef{}, false
-			}
-		} else {
-			if edgeUnit == nil || edgeUnit == unit || !slices.Contains(unit.unitDeps, edgeUnit.id) {
-				return virtualClosureDef{}, false
-			}
-			if !isPlainClosureDecl(unit.info.Decls[edge], false) {
-				return virtualClosureDef{}, false
-			}
 		}
 	}
 
@@ -301,10 +215,12 @@ func recognizeOneVirtualClosure(
 				return virtualClosureDef{}, false
 			}
 			var recAtom, edgeAtom ast.Atom
+			_, p0Edge := edgeSet[p0.Predicate]
+			_, p1Edge := edgeSet[p1.Predicate]
 			switch {
-			case p0.Predicate == sym && hasPredicate(edgeSet, p1.Predicate):
+			case p0.Predicate == sym && p1Edge:
 				recAtom, edgeAtom = p0, p1
-			case p1.Predicate == sym && hasPredicate(edgeSet, p0.Predicate):
+			case p1.Predicate == sym && p0Edge:
 				recAtom, edgeAtom = p1, p0
 			default:
 				return virtualClosureDef{}, false
@@ -355,14 +271,8 @@ func recognizeOneVirtualClosure(
 	}, true
 }
 
-func hasPredicate(set map[ast.PredicateSym]struct{}, sym ast.PredicateSym) bool {
-	_, ok := set[sym]
-	return ok
-}
-
 func selectVirtualClosures(
 	info *mangleanalysis.ProgramInfo,
-	strata []mangleanalysis.Nodeset,
 	predToStratum map[ast.PredicateSym]int,
 	reportDecls []ast.Decl,
 	expectSyms []ast.PredicateSym,
@@ -379,10 +289,6 @@ func selectVirtualClosures(
 	expected := make(map[ast.PredicateSym]struct{}, len(expectSyms))
 	for _, sym := range expectSyms {
 		expected[sym] = struct{}{}
-	}
-	initialFactPreds := make(map[ast.PredicateSym]struct{}, len(info.InitialFacts))
-	for _, fact := range info.InitialFacts {
-		initialFactPreds[fact.Predicate] = struct{}{}
 	}
 
 	referenced := make(map[ast.PredicateSym]struct{})
@@ -403,19 +309,10 @@ func selectVirtualClosures(
 		if _, isReported := reported[sym]; isReported {
 			continue
 		}
-		if _, hasInit := initialFactPreds[sym]; hasInit {
-			continue
-		}
 		_, isExpected := expected[sym]
 		_, isReferenced := referenced[sym]
 		if !isExpected && !isReferenced {
 			continue
-		}
-		if _, isIDB := info.IdbPredicates[sym]; isIDB {
-			stratumIdx, ok := predToStratum[sym]
-			if !ok || stratumIdx < 0 || stratumIdx >= len(strata) || len(strata[stratumIdx]) != 1 {
-				continue
-			}
 		}
 		if hasDownstreamOrderSensitiveReduction(sym, info.Rules) {
 			continue
@@ -549,155 +446,19 @@ func findFailingVirtualClosures(
 		if !clauseReferencesAny(clause, virtualSet) {
 			continue
 		}
-		checkClauseVirtualBinding(clause, info, predToStratum, virtualSet, failed)
+		rewritten, _ := reorderClause(clause, info, predToStratum, nil, virtualSet)
+		checkPremisesWrittenOrder(rewritten.Premises, info, virtualSet, failed)
 	}
 	return failed
-}
-
-func checkClauseVirtualBinding(
-	clause ast.Clause,
-	info *mangleanalysis.ProgramInfo,
-	predToStratum map[ast.PredicateSym]int,
-	virtualSet map[ast.PredicateSym]struct{},
-	failed map[ast.PredicateSym]struct{},
-) {
-	if len(clause.Premises) <= 1 || isFixedOrderClause(clause, info, predToStratum) {
-		checkPremisesWrittenOrder(clause.Premises, info, make(map[ast.Variable]struct{}), virtualSet, failed)
-		return
-	}
-
-	localFailed := make(map[ast.PredicateSym]struct{})
-	bound := make(map[ast.Variable]struct{})
-	segStart := 0
-
-	for i := 0; i <= len(clause.Premises); i++ {
-		atEnd := i == len(clause.Premises)
-		if !atEnd && classifyPremise(clause.Premises[i], info) != premiseBarrier {
-			continue
-		}
-		if i > segStart {
-			seg := clause.Premises[segStart:i]
-			nextBound, filtersOK := checkSegmentVirtualBinding(seg, bound, virtualSet, localFailed)
-			if !filtersOK {
-				// reorderSegment returns ok=false and reorderClause falls back
-				// to written order for the whole clause.
-				checkPremisesWrittenOrder(clause.Premises, info, make(map[ast.Variable]struct{}), virtualSet, failed)
-				return
-			}
-			bound = nextBound
-		}
-		if atEnd {
-			break
-		}
-		barrier := clause.Premises[i]
-		switch p := barrier.(type) {
-		case ast.Atom:
-			if _, isVirt := virtualSet[p.Predicate]; isVirt && !isVirtualLookupBound(p, bound) {
-				localFailed[p.Predicate] = struct{}{}
-			}
-		case ast.NegAtom:
-			if _, isVirt := virtualSet[p.Atom.Predicate]; isVirt && !isVirtualLookupBound(p.Atom, bound) {
-				localFailed[p.Atom.Predicate] = struct{}{}
-			}
-		}
-		if !advanceBoundThroughBarrier(barrier, info, bound) {
-			checkPremisesWrittenOrder(clause.Premises[i+1:], info, bound, virtualSet, localFailed)
-			break
-		}
-		segStart = i + 1
-	}
-
-	for sym := range localFailed {
-		failed[sym] = struct{}{}
-	}
-}
-
-func checkSegmentVirtualBinding(
-	segment []ast.Term,
-	initialBound map[ast.Variable]struct{},
-	virtualSet map[ast.PredicateSym]struct{},
-	failed map[ast.PredicateSym]struct{},
-) (map[ast.Variable]struct{}, bool) {
-	segBound := make(map[ast.Variable]struct{}, len(initialBound)+len(segment)*2)
-	for v := range initialBound {
-		segBound[v] = struct{}{}
-	}
-
-	var virtualPos []ast.Atom
-	var filters []filterItem
-	var virtualNegs []ast.Atom
-
-	for _, term := range segment {
-		switch p := term.(type) {
-		case ast.Atom:
-			if _, isVirt := virtualSet[p.Predicate]; isVirt {
-				virtualPos = append(virtualPos, p)
-			} else {
-				addAtomBoundVars(p, segBound)
-			}
-		case ast.NegAtom:
-			filters = append(filters, filterItem{
-				term:    p,
-				reqVars: termNonWildcardVars(p.Atom),
-			})
-			if _, isVirt := virtualSet[p.Atom.Predicate]; isVirt {
-				virtualNegs = append(virtualNegs, p.Atom)
-			}
-		case ast.Ineq:
-			filters = append(filters, filterItem{
-				term:    p,
-				reqVars: termNonWildcardVars(p),
-			})
-		}
-	}
-
-	visited := make([]bool, len(virtualPos))
-	for progress := true; progress; {
-		progress = false
-		for i, atom := range virtualPos {
-			if visited[i] {
-				continue
-			}
-			if isVirtualLookupBound(atom, segBound) {
-				visited[i] = true
-				addAtomBoundVars(atom, segBound)
-				progress = true
-			}
-		}
-	}
-
-	for _, f := range filters {
-		if !allVarsBound(f.reqVars, segBound) {
-			return nil, false
-		}
-	}
-
-	for i, atom := range virtualPos {
-		if !visited[i] {
-			failed[atom.Predicate] = struct{}{}
-		}
-	}
-	for _, negAtom := range virtualNegs {
-		if !isVirtualLookupBound(negAtom, segBound) {
-			failed[negAtom.Predicate] = struct{}{}
-		}
-	}
-
-	return segBound, true
 }
 
 func checkPremisesWrittenOrder(
 	premises []ast.Term,
 	info *mangleanalysis.ProgramInfo,
-	initialBound map[ast.Variable]struct{},
 	virtualSet map[ast.PredicateSym]struct{},
 	failed map[ast.PredicateSym]struct{},
 ) {
-	bound := make(map[ast.Variable]struct{}, len(initialBound)+len(premises)*2)
-	for v := range initialBound {
-		bound[v] = struct{}{}
-	}
-
+	bound := make(map[ast.Variable]struct{}, len(premises)*2)
 	for _, premise := range premises {
 		switch p := premise.(type) {
 		case ast.Atom:
