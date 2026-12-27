@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"reflect"
@@ -1199,29 +1200,7 @@ export default rule("limit.cycle").version(1)
 	skewWorkspace := t.TempDir()
 	// Message callback counts invocations via a counter inside JS to verify
 	// callbacks are never repeated after fallback.
-	writeTestFile(t, skewWorkspace, "lintai-rules/skew.ts", `import { dl, rule } from "@lintai/sdk";
-let calls = 0;
-export default rule("limit.skew").version(1)
-	.facts(() => {
-		const medium = [];
-		for (let i = 0; i < 5; i++) medium.push(["hot", `+"`y${i}`"+`]);
-		for (let i = 0; i < 7; i++) medium.push([`+"`cold${i}`"+`, "y0"]);
-		const filt = [["catalog:x0", "z0"]];
-		for (let i = 1; i < 15; i++) filt.push([`+"`unrelated${i}`"+`, `+"`z${i}`"+`]);
-		return { medium, filt };
-	})
-	.program(dl`+"`"+`
-		Decl filt(X, Z) descr [extensional()].
-		Decl medium(K, Y) descr [extensional()].
-		Decl hit(X, K, Y, Z).
-		hit(X, K, Y, Z) :- filt(X, Z), catalog.item(X, K), medium(K, Y).
-	`+"`"+`)
-	.report("hit")
-	.message((row) => {
-		calls += 1;
-		return `+"`${row.K}:${row.X}:${row.Y}:${calls}`"+`;
-	});
-`)
+	writeTestFile(t, skewWorkspace, "lintai-rules/skew.ts", skewRetryRuleSource("limit.skew", "catalog:x0", "catalog.item"))
 	skewItems := make([][2]string, 10)
 	for i := range 10 {
 		skewItems[i] = [2]string{fmt.Sprintf("x%d", i), "hot"}
@@ -1270,6 +1249,26 @@ export default rule("limit.skew").version(1)
 		}
 		if !strings.Contains(string(raw), `"fallback_us":`) {
 			t.Fatalf("expected fallback_us in JSON: %s", raw)
+		}
+	})
+
+	t.Run("cancelled_check_does_not_retry", func(t *testing.T) {
+		session := openTestSession(t, Config{WorkspaceRoot: skewRoot, RuleWorkers: 1, FactLimit: 25}, newCatalogFixtureProducer(skewItems))
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		session.hooks.beforeEvaluation = cancel
+		var report *TimingReport
+		_, err := session.Check(WithTimingSink(ctx, func(r TimingReport) {
+			report = &r
+		}))
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if report == nil || len(report.Rules) != 1 {
+			t.Fatalf("unexpected timing report: %+v", report)
+		}
+		if rt := report.Rules[0]; rt.EvaluationUS == nil || rt.FallbackUS != nil {
+			t.Fatalf("expected one evaluation and no retry after cancellation, got %+v", rt)
 		}
 	})
 

@@ -196,18 +196,37 @@ func TestMergeSnapshotTrackingRules(t *testing.T) {
 		{Tracking: map[string]TrackingSupport{"fn:1": a}, SourceTracking: map[string]TrackingSupport{"decl:1": a}},
 		{Tracking: map[string]TrackingSupport{"fn:1": aCopy}, SourceTracking: map[string]TrackingSupport{"decl:1": b}},
 	} {
-		if err := mergeSnapshot(merged, &validatedContribution{Snapshot: snap}); err != nil {
-			t.Fatal(err)
-		}
+		mergeSnapshot(merged, snap)
 	}
 	if merged.trackingConflict != "" || !reflect.DeepEqual(merged.Tracking["fn:1"], a) || !reflect.DeepEqual(merged.SourceTracking["decl:1"], a) {
 		t.Fatalf("unexpected conflict or overwrite: conflict=%q tracking=%+v source=%+v", merged.trackingConflict, merged.Tracking["fn:1"], merged.SourceTracking["decl:1"])
 	}
-	if err := mergeSnapshot(merged, &validatedContribution{Snapshot: &Snapshot{Tracking: map[string]TrackingSupport{"fn:1": b}}}); err != nil {
-		t.Fatal(err)
-	}
+	mergeSnapshot(merged, &Snapshot{Tracking: map[string]TrackingSupport{"fn:1": b}})
 	if err := finalizeSnapshot(merged, "", nil, nil, 0, nil, nil, nil, nil, nil); merged.trackingConflict != "fn:1" || err == nil || !strings.Contains(err.Error(), "inconsistent TypeScript tracking support for fn:1") {
 		t.Fatalf("conflict=%q err=%v, want tracking conflict for fn:1", merged.trackingConflict, err)
+	}
+}
+
+func TestMergeSnapshotOwnedFamilyRules(t *testing.T) {
+	root := t.TempDir()
+	files := writeWorkspace(t, root, map[string]string{
+		"a/tsconfig.json": `{"compilerOptions":{"module":"preserve","moduleResolution":"bundler"},"include":["*.ts"]}`,
+		"b/tsconfig.json": `{"compilerOptions":{"module":"preserve","moduleResolution":"bundler"},"include":["*.ts"]}`,
+		"a/app.ts": `import { shared } from "../b/lib";
+export function run(path: string) {
+  shared();
+  return import(path);
+}
+`,
+		"b/lib.ts": `export function shared() { return 1; }`,
+	})
+	snap, err := BuildSnapshot(context.Background(), BuildSnapshotRequest{WorkspaceRoot: root, Files: files})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := []int{len(snap.ContextPaths), len(snap.Modules), len(snap.Functions), len(snap.ImportEdges), len(snap.ImportsOpaque), len(snap.CallEdges)}
+	if want := []int{2, 2, 2, 1, 1, 1}; !slices.Equal(got, want) {
+		t.Fatalf("contexts, modules, functions, imports, opaque imports, calls = %v, want %v", got, want)
 	}
 }
 

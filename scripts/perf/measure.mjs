@@ -1,11 +1,25 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import {
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	readdirSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { generateWorkload, normalizeWorkload, sameFile, WORKLOADS } from "../../testdata/perf/generate.mjs";
+import { parseArgs as parseUtilArgs } from "node:util";
+import {
+	DEFAULT_WORKLOAD,
+	WORKLOADS,
+	generateWorkload,
+	normalizeWorkload,
+	sameFile,
+} from "../../testdata/perf/generate.mjs";
 
 const MIB = 1024 * 1024;
 
@@ -19,7 +33,7 @@ function formatUsage() {
 		"  --candidate-bin <path>    Candidate lintai binary (required)",
 		"  --out-dir <dir>           Output directory for raw-results.json (required)",
 		"  --work-dir <dir>          Directory for generated workload (default: temp dir)",
-		`  --workload <name>         Workload: ${WORKLOADS.join(", ")} (default: default)`,
+		`  --workload <name>         Workload: ${WORKLOADS.join(", ")} (default: ${DEFAULT_WORKLOAD})`,
 		"  --pairs <n>               Number of measured alternating pairs (default: 5)",
 		"  --warmups <n>             Number of warm-up pairs before measurement (default: 1)",
 		"  --gomaxprocs <n>          Fixed GOMAXPROCS value (default: 4)",
@@ -31,10 +45,7 @@ function formatUsage() {
 }
 
 function parseIntArg(flag, raw, min = 1) {
-	if (raw === undefined || raw === "") {
-		throw new Error(`${flag} requires an integer value`);
-	}
-	const val = Number(raw);
+	const val = raw.trim() === "" ? Number.NaN : Number(raw);
 	if (!Number.isInteger(val) || val < min) {
 		throw new Error(`${flag} must be an integer >= ${min}; got "${raw}"`);
 	}
@@ -42,9 +53,6 @@ function parseIntArg(flag, raw, min = 1) {
 }
 
 function parseGogc(raw) {
-	if (raw === undefined || raw === "") {
-		throw new Error("--gogc requires a value (default, off, or positive integer)");
-	}
 	if (raw === "default") return null;
 	if (raw === "off") return "off";
 	const val = Number(raw);
@@ -54,60 +62,41 @@ function parseGogc(raw) {
 	return val;
 }
 
-function requireArgValue(argv, index, flag) {
-	const next = argv[index + 1];
-	if (next === undefined) {
-		throw new Error(`${flag} requires a value`);
-	}
-	return next;
-}
-
 export function parseArgs(argv) {
-	const opts = {
-		help: false,
-		baselineBin: "",
-		candidateBin: "",
-		workDir: "",
-		outDir: "",
-		workload: "default",
-		gomaxprocs: 4,
-		ruleWorkers: 4,
-		gogc: null,
-		pairs: 5,
-		warmups: 1,
-		timings: false,
-	};
+	const { values } = parseUtilArgs({
+		args: argv,
+		strict: true,
+		allowPositionals: false,
+		options: {
+			help: { type: "boolean", short: "h", default: false },
+			"baseline-bin": { type: "string", default: "" },
+			"candidate-bin": { type: "string", default: "" },
+			"work-dir": { type: "string", default: "" },
+			"out-dir": { type: "string", default: "" },
+			workload: { type: "string", default: DEFAULT_WORKLOAD },
+			gomaxprocs: { type: "string", default: "4" },
+			"rule-workers": { type: "string", default: "4" },
+			gogc: { type: "string", default: "default" },
+			pairs: { type: "string", default: "5" },
+			warmups: { type: "string", default: "1" },
+			timings: { type: "boolean", default: false },
+		},
+	});
 
-	for (let i = 0; i < argv.length; i++) {
-		const arg = argv[i];
-		if (arg === "-h" || arg === "--help") {
-			opts.help = true;
-		} else if (arg === "--baseline-bin") {
-			opts.baselineBin = requireArgValue(argv, i++, arg);
-		} else if (arg === "--candidate-bin") {
-			opts.candidateBin = requireArgValue(argv, i++, arg);
-		} else if (arg === "--work-dir") {
-			opts.workDir = requireArgValue(argv, i++, arg);
-		} else if (arg === "--out-dir") {
-			opts.outDir = requireArgValue(argv, i++, arg);
-		} else if (arg === "--workload") {
-			opts.workload = normalizeWorkload(requireArgValue(argv, i++, arg));
-		} else if (arg === "--gomaxprocs") {
-			opts.gomaxprocs = parseIntArg(arg, requireArgValue(argv, i++, arg), 1);
-		} else if (arg === "--rule-workers") {
-			opts.ruleWorkers = parseIntArg(arg, requireArgValue(argv, i++, arg), 1);
-		} else if (arg === "--gogc") {
-			opts.gogc = parseGogc(requireArgValue(argv, i++, arg));
-		} else if (arg === "--pairs") {
-			opts.pairs = parseIntArg(arg, requireArgValue(argv, i++, arg), 1);
-		} else if (arg === "--warmups") {
-			opts.warmups = parseIntArg(arg, requireArgValue(argv, i++, arg), 0);
-		} else if (arg === "--timings") {
-			opts.timings = true;
-		} else {
-			throw new Error(`Unknown argument: ${arg}`);
-		}
-	}
+	const opts = {
+		help: values.help,
+		baselineBin: values["baseline-bin"],
+		candidateBin: values["candidate-bin"],
+		workDir: values["work-dir"],
+		outDir: values["out-dir"],
+		workload: normalizeWorkload(values.workload),
+		gomaxprocs: parseIntArg("--gomaxprocs", values.gomaxprocs, 1),
+		ruleWorkers: parseIntArg("--rule-workers", values["rule-workers"], 1),
+		gogc: parseGogc(values.gogc),
+		pairs: parseIntArg("--pairs", values.pairs, 1),
+		warmups: parseIntArg("--warmups", values.warmups, 0),
+		timings: values.timings,
+	};
 
 	if (opts.help) return opts;
 
@@ -119,18 +108,6 @@ export function parseArgs(argv) {
 	}
 
 	return opts;
-}
-
-export function detectTimeFormat(platform = process.platform) {
-	if (platform === "darwin") return "bsd";
-	if (platform === "linux") return "gnu";
-	throw new Error(`Unsupported platform "${platform}" for /usr/bin/time`);
-}
-
-export function buildTimeArgs(format, binary, lintaiArgs) {
-	if (format === "bsd") return ["-l", binary, ...lintaiArgs];
-	if (format === "gnu") return ["-v", binary, ...lintaiArgs];
-	throw new Error(`Unsupported time format: ${format}`);
 }
 
 function parseGnuElapsed(raw) {
@@ -200,10 +177,17 @@ function parseTimeGnu(stderr) {
 	};
 }
 
+const TIME_FORMATS = {
+	bsd: { flag: "-l", parse: parseTimeBsd },
+	gnu: { flag: "-v", parse: parseTimeGnu },
+};
+
 export function parseTimeOutput(stderr, format) {
-	if (format === "bsd") return parseTimeBsd(stderr);
-	if (format === "gnu") return parseTimeGnu(stderr);
-	throw new Error(`Unsupported time format: ${format}`);
+	const spec = TIME_FORMATS[format];
+	if (!spec) {
+		throw new Error(`Unsupported time format: ${format}`);
+	}
+	return spec.parse(stderr);
 }
 
 function parseTimingReport(stderr) {
@@ -215,14 +199,29 @@ function parseTimingReport(stderr) {
 	return null;
 }
 
+function medianFromSorted(sorted) {
+	const mid = Math.floor(sorted.length / 2);
+	return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
 function median(values) {
 	if (values.length === 0) {
 		throw new Error("Cannot compute median of empty array");
 	}
+	return medianFromSorted([...values].sort((a, b) => a - b));
+}
+
+function summarizeDeltaSeries(values, decimals) {
+	if (values.length === 0) {
+		throw new Error("Cannot summarize empty array");
+	}
 	const sorted = [...values].sort((a, b) => a - b);
-	const mid = Math.floor(sorted.length / 2);
-	if (sorted.length % 2 === 1) return sorted[mid];
-	return (sorted[mid - 1] + sorted[mid]) / 2;
+	const round = (v) => Number(v.toFixed(decimals)) || 0;
+	return {
+		median: round(medianFromSorted(sorted)),
+		min: round(sorted[0]),
+		max: round(sorted[sorted.length - 1]),
+	};
 }
 
 export function summarizeGroup(runs) {
@@ -242,24 +241,28 @@ export function summarizeGroup(runs) {
 	};
 }
 
-function pctDelta(baseline, candidate) {
-	if (baseline === 0) return null;
-	return Number((((candidate - baseline) / baseline) * 100).toFixed(2));
+function summarizePctDelta(pairs, field) {
+	const deltas = [];
+	for (const { baseline, candidate } of pairs) {
+		if (baseline[field] === 0) return null;
+		deltas.push(((candidate[field] - baseline[field]) / baseline[field]) * 100);
+	}
+	return summarizeDeltaSeries(deltas, 2);
 }
 
-export function computeDeltas(baselineSummary, candidateSummary) {
+export function computeDeltas(pairs) {
 	return {
-		real_s_pct: pctDelta(baselineSummary.median_real_s, candidateSummary.median_real_s),
-		wall_hr_s_pct: pctDelta(baselineSummary.median_wall_hr_s, candidateSummary.median_wall_hr_s),
-		user_s_pct: pctDelta(baselineSummary.median_user_s, candidateSummary.median_user_s),
-		sys_s_pct: pctDelta(baselineSummary.median_sys_s, candidateSummary.median_sys_s),
-		cpu_s_pct: pctDelta(baselineSummary.median_cpu_s, candidateSummary.median_cpu_s),
-		max_rss_bytes_pct: pctDelta(
-			baselineSummary.median_max_rss_bytes,
-			candidateSummary.median_max_rss_bytes,
-		),
-		max_rss_mib_delta: Number(
-			(candidateSummary.median_max_rss_mib - baselineSummary.median_max_rss_mib).toFixed(1),
+		real_s_pct: summarizePctDelta(pairs, "real_s"),
+		wall_hr_s_pct: summarizePctDelta(pairs, "wall_hr_s"),
+		user_s_pct: summarizePctDelta(pairs, "user_s"),
+		sys_s_pct: summarizePctDelta(pairs, "sys_s"),
+		cpu_s_pct: summarizePctDelta(pairs, "cpu_s"),
+		max_rss_bytes_pct: summarizePctDelta(pairs, "max_rss_bytes"),
+		max_rss_mib_delta: summarizeDeltaSeries(
+			pairs.map(
+				({ baseline, candidate }) => (candidate.max_rss_bytes - baseline.max_rss_bytes) / MIB,
+			),
+			1,
 		),
 	};
 }
@@ -294,7 +297,7 @@ function describeBinary(flag, raw) {
 	};
 }
 
-function runCheck(opts, { binary, gogc = null, timings = false, label = "" }) {
+function runCheck(opts, binary, label) {
 	const lintaiArgs = [
 		"check",
 		"--workspace-root",
@@ -304,13 +307,14 @@ function runCheck(opts, { binary, gogc = null, timings = false, label = "" }) {
 		"--rule-workers",
 		String(opts.ruleWorkers),
 	];
-	if (timings) lintaiArgs.push("--timings");
+	if (opts.timings) lintaiArgs.push("--timings");
 
 	const env = { ...process.env, GOMAXPROCS: String(opts.gomaxprocs) };
-	if (gogc !== null) env.GOGC = String(gogc);
+	if (opts.gogc !== null) env.GOGC = String(opts.gogc);
 	else delete env.GOGC;
 
-	const timeArgs = buildTimeArgs(opts.resolvedTimeFormat, binary, lintaiArgs);
+	const timeFormat = TIME_FORMATS[opts.resolvedTimeFormat];
+	const timeArgs = [timeFormat.flag, binary, ...lintaiArgs];
 	const startNs = process.hrtime.bigint();
 	const res = spawnSync("/usr/bin/time", timeArgs, {
 		env,
@@ -320,10 +324,8 @@ function runCheck(opts, { binary, gogc = null, timings = false, label = "" }) {
 	const wallS = Number(process.hrtime.bigint() - startNs) / 1e9;
 	if (res.error) throw res.error;
 
-	const stdoutBuf = Buffer.isBuffer(res.stdout) ? res.stdout : Buffer.from(res.stdout ?? "");
-	const stderrText = Buffer.isBuffer(res.stderr)
-		? res.stderr.toString("utf8")
-		: String(res.stderr ?? "");
+	const stdoutBuf = res.stdout;
+	const stderrText = res.stderr.toString("utf8");
 
 	if (res.status !== 0 && res.status !== 1) {
 		throw new Error(
@@ -331,9 +333,9 @@ function runCheck(opts, { binary, gogc = null, timings = false, label = "" }) {
 		);
 	}
 
-	const timeStats = parseTimeOutput(stderrText, opts.resolvedTimeFormat);
-	const timingReport = timings ? parseTimingReport(stderrText) : null;
-	if (timings && !timingReport) {
+	const timeStats = timeFormat.parse(stderrText);
+	const timingReport = opts.timings ? parseTimingReport(stderrText) : null;
+	if (opts.timings && !timingReport) {
 		throw new Error(`Expected timing report for ${label}, got stderr:\n${stderrText}`);
 	}
 	const stdoutSha256 = createHash("sha256").update(stdoutBuf).digest("hex");
@@ -343,8 +345,8 @@ function runCheck(opts, { binary, gogc = null, timings = false, label = "" }) {
 	return {
 		label,
 		binary: path.resolve(binary),
-		gogc: gogc === null ? "default" : String(gogc),
-		timings,
+		gogc: opts.gogc === null ? "default" : String(opts.gogc),
+		timings: opts.timings,
 		exit_code: res.status,
 		diagnostic_lines: diagLines,
 		stdout_bytes: stdoutBuf.length,
@@ -355,103 +357,91 @@ function runCheck(opts, { binary, gogc = null, timings = false, label = "" }) {
 	};
 }
 
-function assertByteIdentical(context, runA, tagA, runB, tagB) {
+function assertByteIdentical(expected, actual) {
 	const same =
-		runA.exit_code === runB.exit_code &&
-		runA.stdout_bytes === runB.stdout_bytes &&
-		runA.stdout_sha256 === runB.stdout_sha256;
+		expected.exit_code === actual.exit_code &&
+		expected.stdout_bytes === actual.stdout_bytes &&
+		expected.stdout_sha256 === actual.stdout_sha256;
 	if (!same) {
 		throw new Error(
-			`Output mismatch in ${context}: ${tagA}(exit=${runA.exit_code},bytes=${runA.stdout_bytes},sha256=${runA.stdout_sha256}) vs ${tagB}(exit=${runB.exit_code},bytes=${runB.stdout_bytes},sha256=${runB.stdout_sha256})`,
+			`Output mismatch: ${expected.label}(exit=${expected.exit_code},bytes=${expected.stdout_bytes},sha256=${expected.stdout_sha256}) vs ${actual.label}(exit=${actual.exit_code},bytes=${actual.stdout_bytes},sha256=${actual.stdout_sha256})`,
 		);
 	}
 }
 
-export function runTwoBinaryComparison(opts, runner = runCheck, logger = console.error) {
+function runTwoBinaryComparison(opts) {
 	const schedule = buildAlternatingSchedule(opts.pairs, opts.warmups);
 	const binaries = {
 		baseline: opts.baselineBin,
 		candidate: opts.candidateBin,
 	};
 
-	logger(
+	console.error(
 		`\n=== Two-binary comparison: baseline vs candidate (${opts.pairs} alternating pairs after ${opts.warmups} warm-up pair(s), workload=${opts.workload}) ===`,
 	);
 
 	const warmups = [];
-	const baselineRuns = [];
-	const candidateRuns = [];
+	const pairs = [];
 	let referenceRun = null;
 
 	for (const step of schedule) {
 		const pairResults = {};
 		for (const side of step.order) {
 			const label = `${step.phase}${step.index}:${side}`;
-			const res = runner(opts, {
-				binary: binaries[side],
-				gogc: opts.gogc,
-				timings: opts.timings,
-				label,
-			});
-			pairResults[side] = res;
-			if (step.phase === "warmup") {
-				warmups.push(res);
+			const res = runCheck(opts, binaries[side], label);
+			if (referenceRun === null) {
+				referenceRun = res;
+			} else {
+				assertByteIdentical(referenceRun, res);
 			}
+			pairResults[side] = res;
 		}
 
-		assertByteIdentical(
-			`${step.phase} ${step.index}`,
-			pairResults.baseline,
-			"baseline",
-			pairResults.candidate,
-			"candidate",
-		);
-		if (referenceRun === null) {
-			referenceRun = pairResults.baseline;
-		} else {
-			assertByteIdentical(
-				`${step.phase} ${step.index} vs first run`,
-				referenceRun,
-				"first",
-				pairResults.baseline,
-				"baseline",
-			);
-		}
-
-		const b = pairResults.baseline;
-		const c = pairResults.candidate;
+		const entry = {
+			index: step.index,
+			order: step.order,
+			baseline: pairResults.baseline,
+			candidate: pairResults.candidate,
+		};
+		const tag = step.phase === "warmup" ? "warmup" : "pair";
 		if (step.phase === "warmup") {
-			logger(
-				`  warmup ${step.index} [${step.order.join(" -> ")}]: baseline(real=${b.real_s}s,cpu=${b.cpu_s}s,rss=${(b.max_rss_bytes / MIB).toFixed(1)}MiB) | candidate(real=${c.real_s}s,cpu=${c.cpu_s}s,rss=${(c.max_rss_bytes / MIB).toFixed(1)}MiB)`,
-			);
+			warmups.push(entry);
 		} else {
-			baselineRuns.push(b);
-			candidateRuns.push(c);
-			logger(
-				`  pair ${step.index} [${step.order.join(" -> ")}]: baseline(real=${b.real_s}s,cpu=${b.cpu_s}s,rss=${(b.max_rss_bytes / MIB).toFixed(1)}MiB) | candidate(real=${c.real_s}s,cpu=${c.cpu_s}s,rss=${(c.max_rss_bytes / MIB).toFixed(1)}MiB)`,
-			);
+			pairs.push(entry);
 		}
+		const b = entry.baseline;
+		const c = entry.candidate;
+		console.error(
+			`  ${tag} ${step.index} [${step.order.join(" -> ")}]: baseline(real=${b.real_s}s,cpu=${b.cpu_s}s,rss=${(b.max_rss_bytes / MIB).toFixed(1)}MiB) | candidate(real=${c.real_s}s,cpu=${c.cpu_s}s,rss=${(c.max_rss_bytes / MIB).toFixed(1)}MiB)`,
+		);
 	}
 
-	const baselineSummary = summarizeGroup(baselineRuns);
-	const candidateSummary = summarizeGroup(candidateRuns);
-	const deltas = computeDeltas(baselineSummary, candidateSummary);
+	const baselineSummary = summarizeGroup(pairs.map((p) => p.baseline));
+	const candidateSummary = summarizeGroup(pairs.map((p) => p.candidate));
+	const deltas = computeDeltas(pairs);
 
-	const fmtPct = (v) => (v === null ? "n/a" : `${v >= 0 ? "+" : ""}${v.toFixed(2)}%`);
-	logger("\n=== Median Summary (candidate vs baseline) ===");
-	logger(
-		`  elapsed (real): baseline=${baselineSummary.median_real_s}s  candidate=${candidateSummary.median_real_s}s  delta=${fmtPct(deltas.real_s_pct)}`,
+	const fmtSigned = (v, decimals, unit) => `${v >= 0 ? "+" : ""}${v.toFixed(decimals)}${unit}`;
+	const fmtPctDelta = (stat) =>
+		stat === null
+			? "n/a"
+			: `${fmtSigned(stat.median, 2, "%")} [min ${fmtSigned(stat.min, 2, "%")}, max ${fmtSigned(stat.max, 2, "%")}]`;
+	const fmtMibDelta = (stat) =>
+		`${fmtSigned(stat.median, 1, "MiB")} [min ${fmtSigned(stat.min, 1, "MiB")}, max ${fmtSigned(stat.max, 1, "MiB")}]`;
+
+	console.error("\n=== Median Summary (candidate vs baseline, per-pair deltas) ===");
+	console.error(
+		`  elapsed (real): baseline=${baselineSummary.median_real_s}s  candidate=${candidateSummary.median_real_s}s  pair-delta=${fmtPctDelta(deltas.real_s_pct)}`,
 	);
-	logger(
-		`  wall (hrtime):  baseline=${baselineSummary.median_wall_hr_s}s  candidate=${candidateSummary.median_wall_hr_s}s  delta=${fmtPct(deltas.wall_hr_s_pct)}`,
+	console.error(
+		`  wall (hrtime):  baseline=${baselineSummary.median_wall_hr_s}s  candidate=${candidateSummary.median_wall_hr_s}s  pair-delta=${fmtPctDelta(deltas.wall_hr_s_pct)}`,
 	);
-	logger(
-		`  cpu (user+sys): baseline=${baselineSummary.median_cpu_s}s (u=${baselineSummary.median_user_s}s, s=${baselineSummary.median_sys_s}s)  candidate=${candidateSummary.median_cpu_s}s (u=${candidateSummary.median_user_s}s, s=${candidateSummary.median_sys_s}s)  delta=${fmtPct(deltas.cpu_s_pct)}`,
+	console.error(
+		`  cpu (user+sys): baseline=${baselineSummary.median_cpu_s}s (u=${baselineSummary.median_user_s}s, s=${baselineSummary.median_sys_s}s)  candidate=${candidateSummary.median_cpu_s}s (u=${candidateSummary.median_user_s}s, s=${candidateSummary.median_sys_s}s)  pair-delta=${fmtPctDelta(deltas.cpu_s_pct)}`,
 	);
-	logger(
-		`  max RSS:        baseline=${baselineSummary.median_max_rss_mib}MiB  candidate=${candidateSummary.median_max_rss_mib}MiB  delta=${fmtPct(deltas.max_rss_bytes_pct)} (${deltas.max_rss_mib_delta >= 0 ? "+" : ""}${deltas.max_rss_mib_delta}MiB)`,
+	console.error(
+		`  max RSS:        baseline=${baselineSummary.median_max_rss_mib}MiB  candidate=${candidateSummary.median_max_rss_mib}MiB  pair-delta=${fmtPctDelta(deltas.max_rss_bytes_pct)} (${fmtMibDelta(deltas.max_rss_mib_delta)})`,
 	);
-	logger(
+	console.error(
 		`  stdout check:   byte-identical (exit=${referenceRun.exit_code}, bytes=${referenceRun.stdout_bytes}, sha256=${referenceRun.stdout_sha256.slice(0, 16)})`,
 	);
 
@@ -461,8 +451,7 @@ export function runTwoBinaryComparison(opts, runner = runCheck, logger = console
 		stdout_sha256: referenceRun.stdout_sha256,
 		exit_code: referenceRun.exit_code,
 		warmups,
-		runs_baseline: baselineRuns,
-		runs_candidate: candidateRuns,
+		pairs,
 		summary_baseline: baselineSummary,
 		summary_candidate: candidateSummary,
 		deltas,
@@ -510,7 +499,11 @@ function main() {
 	const baseline = describeBinary("--baseline-bin", opts.baselineBin);
 	const candidate = describeBinary("--candidate-bin", opts.candidateBin);
 
-	const resolvedTimeFormat = detectTimeFormat(process.platform);
+	const resolvedTimeFormat =
+		process.platform === "darwin" ? "bsd" : process.platform === "linux" ? "gnu" : null;
+	if (!resolvedTimeFormat) {
+		throw new Error(`Unsupported platform "${process.platform}" for /usr/bin/time`);
+	}
 	mkdirSync(opts.outDir, { recursive: true });
 
 	const workDir = opts.workDir

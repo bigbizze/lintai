@@ -19,10 +19,7 @@ func sortedAmbientOrigins(origins []AmbientImportOrigin) []AmbientImportOrigin {
 	return slices.Compact(origins)
 }
 
-func (e *extractor) collectImport(node *ast.Node, moduleSpecifier *ast.Node, form string, typeOnly bool, owner *functionState, origin observationOrigin) {
-	if !e.validateOrigin(origin, "collectImport", node) {
-		return
-	}
+func (e *extractor) collectImport(node *ast.Node, moduleSpecifier *ast.Node, form string, typeOnly bool, owner *functionState) {
 	file := ast.GetSourceFileOfNode(node)
 	if file == nil {
 		return
@@ -241,10 +238,7 @@ func packageNameForResolvedImport(resolved *module.ResolvedModule, resolvedPath,
 
 // collectOpaqueImport records an import() or require() whose specifier is
 // not a string literal.
-func (e *extractor) collectOpaqueImport(node *ast.Node, owner *functionState, origin observationOrigin) {
-	if !e.validateOrigin(origin, "collectOpaqueImport", node) {
-		return
-	}
+func (e *extractor) collectOpaqueImport(node *ast.Node, owner *functionState) {
 	file := ast.GetSourceFileOfNode(node)
 	if file == nil {
 		return

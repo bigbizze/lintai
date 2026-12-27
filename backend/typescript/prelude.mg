@@ -105,6 +105,14 @@ type_child(T, C) :- type_member(T, C).
 type_child(T, C) :- type_prop(T, _, C).
 type_child(T, C) :- type_sig_param(T, _, C).
 type_child(T, C) :- type_sig_returns(T, C).
+Decl type_prop_hidden(Type, Name).
+type_prop_hidden(T, N) :- type_prop_visibility(T, N, _).
+Decl type_child_public(Type, Child).
+type_child_public(T, C) :- type_arg(T, _, C).
+type_child_public(T, C) :- type_member(T, C).
+type_child_public(T, C) :- type_prop(T, N, C), !type_prop_hidden(T, N).
+type_child_public(T, C) :- type_sig_param(T, _, C).
+type_child_public(T, C) :- type_sig_returns(T, C).
 Decl type_contains(Type, Inner).
 type_contains(T, C) :- type_child(T, C).
 type_contains(T, D) :- type_child(T, C), type_contains(C, D).

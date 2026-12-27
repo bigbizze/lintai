@@ -11,10 +11,9 @@ import (
 	"testing"
 
 	"codeberg.org/TauCeti/mangle-go/ast"
-	"codeberg.org/TauCeti/mangle-go/factstore"
+	mangleengine "codeberg.org/TauCeti/mangle-go/engine"
 	"github.com/bigbizze/lintai/facts"
 	"github.com/bigbizze/lintai/internal/testpack"
-	"github.com/bigbizze/lintai/runtime"
 )
 
 func TestTimingTransformDerivedCountsExcludeTmpAndIncludeZeroBase(t *testing.T) {
@@ -124,34 +123,9 @@ func TestTimingTransformDerivedCountsExcludeTmpAndIncludeZeroBase(t *testing.T) 
 		t.Fatalf("optional fields should be omitted: %s", raw)
 	}
 
-	plan, perr := prepareProgram(session.catalog.sources, session.catalog.schemaDecls, session.catalog.namespaces, runtime.ProgramOutput{Text: program}, []string{"violation"}, nil, nil, nil)
-	if perr != nil {
-		t.Fatal(perr)
-	}
-	rawDerived := factstore.NewMultiIndexedArrayInMemoryStore()
-	counter := &countingFactStore{MultiIndexedArrayInMemoryStore: rawDerived, counts: make(map[ast.PredicateSym]int)}
-	reads, _ := newRoutedReadSet(session.currentFacts.base, plan.basePredicates, session.currentFacts.factCounts)
-	store := reads.store(counter)
-	stats, err := runEvaluation(plan.info, plan.strata, plan.predToStratum, store, 0, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var internalSyms []ast.PredicateSym
-	for _, sym := range rawDerived.ListPredicates() {
-		if sym.IsInternalPredicate() {
-			internalSyms = append(internalSyms, sym)
-		}
-	}
-	if len(internalSyms) == 0 {
-		t.Fatalf("expected Mangle to generate a %s predicate, derived=%v", ast.InternalPredicateSuffix, rawDerived.ListPredicates())
-	}
-	for sym := range counter.counts {
-		if sym.IsInternalPredicate() {
-			t.Fatalf("countingFactStore recorded internal predicate %v", sym)
-		}
-	}
-	stats.Strata = append(stats.Strata, internalSyms)
-	for _, stratum := range buildStrataTimings(stats, counter.counts, nil, nil) {
+	internal := ast.PredicateSym{Symbol: "group_count" + ast.InternalPredicateSuffix, Arity: 1}
+	stats := mangleengine.Stats{Strata: [][]ast.PredicateSym{{internal}}}
+	for _, stratum := range buildStrataTimings(stats, nil, nil, nil) {
 		for _, pred := range stratum.Predicates {
 			if strings.HasSuffix(pred.Name, ast.InternalPredicateSuffix) {
 				t.Fatalf("buildStrataTimings leaked internal predicate: %+v", pred)

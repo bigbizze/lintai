@@ -36,12 +36,9 @@ type callDeclarationObservation struct {
 	Incomplete  []string
 }
 
-func (e *extractor) collectCallDeclaration(node *ast.Node, site string, origin observationOrigin) {
+func (e *extractor) collectCallDeclaration(node *ast.Node, site string) {
 	if e.programState.visits != nil {
 		e.programState.visits.callDeclarations++
-	}
-	if !e.validateOrigin(origin, "call declaration", node) {
-		return
 	}
 	observation := callDeclarationObservation{Site: site}
 	defer func() {
@@ -68,13 +65,13 @@ func (e *extractor) collectCallDeclaration(node *ast.Node, site string, origin o
 		observation.Incomplete = []string{"unsupported"}
 		return
 	}
-	id, supported := e.addCallDeclarationMetadata(origin, declaration)
+	id, supported := e.addCallDeclarationMetadata(declaration)
 	observation.Declaration = id
 	if id == "" || !supported {
 		observation.Incomplete = []string{"unsupported"}
 		return
 	}
-	member, lexicalMember, unsupported := e.callDeclarationMember(origin, declaration, id)
+	member, lexicalMember, unsupported := e.callDeclarationMember(declaration, id)
 	observation.Member = member
 	if unsupported || e.callUsesUnassociatedProperty(node, declaration, lexicalMember) {
 		observation.Incomplete = []string{"unsupported"}
@@ -96,7 +93,7 @@ func concreteCallDeclaration(node *ast.Node) bool {
 	return start >= node.Pos() && start < node.End()
 }
 
-func (e *extractor) addCallDeclarationMetadata(origin observationOrigin, node *ast.Node) (string, bool) {
+func (e *extractor) addCallDeclarationMetadata(node *ast.Node) (string, bool) {
 	if !concreteCallDeclaration(node) {
 		return "", false
 	}
@@ -104,7 +101,7 @@ func (e *extractor) addCallDeclarationMetadata(origin observationOrigin, node *a
 	if node.Name() != nil {
 		name, _ = ast.TryGetTextOfPropertyName(node.Name())
 	}
-	id, fact, supported := e.addDeclarationMetadata(origin, node, node.Symbol(), name)
+	id, fact, supported := e.collectDeclarationMetadata(node, node.Symbol(), name, false)
 	if fact != nil {
 		// A symbol fallback can select a different overload or implementation.
 		if function := e.functionNodes[node]; function != nil {
@@ -114,7 +111,7 @@ func (e *extractor) addCallDeclarationMetadata(origin observationOrigin, node *a
 	return id, supported
 }
 
-func (e *extractor) callDeclarationMember(origin observationOrigin, declaration *ast.Node, id string) (*DeclarationMemberFact, *ast.Node, bool) {
+func (e *extractor) callDeclarationMember(declaration *ast.Node, id string) (*DeclarationMemberFact, *ast.Node, bool) {
 	member := declaration
 	switch declaration.Kind {
 	case ast.KindMethodDeclaration, ast.KindMethodSignature:
@@ -162,7 +159,7 @@ func (e *extractor) callDeclarationMember(origin observationOrigin, declaration 
 	if !ok {
 		return nil, member, true
 	}
-	ownerID, supported := e.addCallDeclarationMetadata(origin, owner)
+	ownerID, supported := e.addCallDeclarationMetadata(owner)
 	if ownerID == "" || !supported {
 		return nil, member, true
 	}

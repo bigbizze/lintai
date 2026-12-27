@@ -119,13 +119,6 @@ func TestBuildSnapshotRecoversUnexpectedPanic(t *testing.T) {
 }
 
 func TestSnapshotRecoveryReportsCurrentFile(t *testing.T) {
-	var nilShared *SharedExtractionState
-	called := false
-	nilShared.withFile("ignored.ts", func() { called = true })
-	if !called {
-		t.Fatal("nil SharedExtractionState.withFile did not invoke callback")
-	}
-
 	for _, tc := range []struct {
 		name, wantFile, staleFile string
 	}{

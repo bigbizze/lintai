@@ -1,21 +1,22 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { generateWorkload } from "../../testdata/perf/generate.mjs";
-import {
-	buildTimeArgs,
-	computeDeltas,
-	detectTimeFormat,
-	parseArgs,
-	parseTimeOutput,
-	runTwoBinaryComparison,
-	summarizeGroup,
-} from "./measure.mjs";
+import { computeDeltas, parseArgs, parseTimeOutput, summarizeGroup } from "./measure.mjs";
+
+const MIB = 1024 * 1024;
 
 const SAMPLE_BSD_STDERR = `
         1.42 real         3.10 user         0.45 sys
@@ -42,32 +43,20 @@ const SAMPLE_GNU_STDERR = `
 	Exit status: 1
 `;
 
-function makeRun(
-	spec,
-	{
-		real = 1,
-		wall = Number((real + 0.02).toFixed(4)),
-		user = 1,
-		sys = 0,
-		rssMiB = 1,
-		stdout = "diag line 1\ndiag line 2\n",
-	} = {},
-) {
-	const buf = Buffer.from(stdout, "utf8");
+function makeMetrics({ real, user, sys, rssMiB }) {
 	return {
-		label: spec.label,
-		binary: spec.binary,
-		exit_code: 1,
-		stdout_bytes: buf.length,
-		stdout_sha256: createHash("sha256").update(buf).digest("hex"),
-		wall_hr_s: wall,
 		real_s: real,
+		wall_hr_s: real + 0.02,
 		user_s: user,
 		sys_s: sys,
 		cpu_s: Number((user + sys).toFixed(4)),
-		max_rss_bytes: rssMiB * 1024 * 1024,
+		max_rss_bytes: rssMiB * MIB,
 		peak_footprint_bytes: null,
 	};
+}
+
+function makePair(baseline, candidate = baseline) {
+	return { baseline: makeMetrics(baseline), candidate: makeMetrics(candidate) };
 }
 
 test("parseTimeOutput parses BSD and GNU fixtures and rejects malformed stderr", () => {
@@ -110,97 +99,80 @@ test("parseTimeOutput parses BSD and GNU fixtures and rejects malformed stderr",
 	assert.throws(() => parseTimeOutput("garbage", "gnu"), /Failed to parse GNU/);
 });
 
-test("detectTimeFormat and buildTimeArgs handle darwin, linux, and unsupported OS", () => {
-	assert.equal(detectTimeFormat("darwin"), "bsd");
-	assert.equal(detectTimeFormat("linux"), "gnu");
-	assert.throws(() => detectTimeFormat("win32"), /Unsupported platform/);
-	assert.deepEqual(buildTimeArgs("bsd", "/bin/lintai", ["check"]), ["-l", "/bin/lintai", "check"]);
-	assert.deepEqual(buildTimeArgs("gnu", "/bin/lintai", ["check"]), ["-v", "/bin/lintai", "check"]);
-});
-
-test("runTwoBinaryComparison executes alternating pairs, verifies byte identity, and computes deltas", () => {
-	const observedOrder = [];
-	const baselineMetrics = [
-		{ real: 2.0, user: 3.0, sys: 1.0, rssMiB: 200 },
-		{ real: 2.2, user: 3.2, sys: 1.0, rssMiB: 210 },
-		{ real: 1.8, user: 2.8, sys: 1.0, rssMiB: 190 },
+test("computeDeltas cancels linear drift across pairs even when group medians drift apart", () => {
+	// Linear machine drift across pairs (1.0 -> 3.0s, 100 -> 180 MiB) with a single-pair
+	// candidate spike in pair 1 that shifts the candidate group median onto the next drifted pair.
+	const pairs = [
+		makePair(
+			{ real: 1.0, user: 1.6, sys: 0.4, rssMiB: 100 },
+			{ real: 3.5, user: 5.6, sys: 1.4, rssMiB: 200 },
+		),
+		makePair({ real: 1.5, user: 2.4, sys: 0.6, rssMiB: 120 }),
+		makePair({ real: 2.0, user: 3.2, sys: 0.8, rssMiB: 140 }),
+		makePair({ real: 2.5, user: 4.0, sys: 1.0, rssMiB: 160 }),
+		makePair({ real: 3.0, user: 4.8, sys: 1.2, rssMiB: 180 }),
 	];
-	const candidateMetrics = [
-		{ real: 1.5, user: 2.2, sys: 0.8, rssMiB: 150 },
-		{ real: 1.6, user: 2.3, sys: 0.8, rssMiB: 160 },
-		{ real: 1.4, user: 2.1, sys: 0.8, rssMiB: 140 },
+
+	const baseSummary = summarizeGroup(pairs.map((p) => p.baseline));
+	const candSummary = summarizeGroup(pairs.map((p) => p.candidate));
+	assert.equal(baseSummary.median_real_s, 2.0);
+	assert.equal(candSummary.median_real_s, 2.5);
+	assert.equal(baseSummary.median_max_rss_mib, 140.0);
+	assert.equal(candSummary.median_max_rss_mib, 160.0);
+
+	const deltas = computeDeltas(pairs);
+	assert.deepEqual(deltas.real_s_pct, { median: 0, min: 0, max: 250 });
+	assert.deepEqual(deltas.cpu_s_pct, { median: 0, min: 0, max: 250 });
+	assert.deepEqual(deltas.max_rss_bytes_pct, { median: 0, min: 0, max: 100 });
+	assert.deepEqual(deltas.max_rss_mib_delta, { median: 0, min: 0, max: 100 });
+});
+
+test("computeDeltas computes even-pair median, min, and max under linear drift", () => {
+	const pairs = [
+		makePair(
+			{ real: 1.0, user: 1.5, sys: 0.5, rssMiB: 100 },
+			{ real: 0.88, user: 1.32, sys: 0.44, rssMiB: 90 },
+		),
+		makePair(
+			{ real: 2.0, user: 3.0, sys: 1.0, rssMiB: 120 },
+			{ real: 1.8, user: 2.7, sys: 0.9, rssMiB: 105 },
+		),
+		makePair(
+			{ real: 3.0, user: 4.5, sys: 1.5, rssMiB: 140 },
+			{ real: 2.76, user: 4.14, sys: 1.38, rssMiB: 120 },
+		),
+		makePair(
+			{ real: 4.0, user: 6.0, sys: 2.0, rssMiB: 160 },
+			{ real: 3.76, user: 5.64, sys: 1.88, rssMiB: 135 },
+		),
 	];
-	let bIdx = 0;
-	let cIdx = 0;
 
-	const mockRunner = (_opts, spec) => {
-		observedOrder.push(spec.label);
-		const isWarmup = spec.label.startsWith("warmup");
-		const metrics = isWarmup
-			? { real: 3.0, user: 4.0, sys: 1.0, rssMiB: 220 }
-			: spec.binary === "/bin/base"
-				? baselineMetrics[bIdx++]
-				: candidateMetrics[cIdx++];
-		return makeRun(spec, metrics);
-	};
-
-	const result = runTwoBinaryComparison(
-		{
-			baselineBin: "/bin/base",
-			candidateBin: "/bin/cand",
-			pairs: 3,
-			warmups: 1,
-			gogc: null,
-			timings: false,
-			workload: "small",
-		},
-		mockRunner,
-		() => {},
-	);
-
-	assert.deepEqual(observedOrder, [
-		"warmup1:baseline",
-		"warmup1:candidate",
-		"measured1:baseline",
-		"measured1:candidate",
-		"measured2:candidate",
-		"measured2:baseline",
-		"measured3:baseline",
-		"measured3:candidate",
-	]);
-	assert.equal(result.stdout_identical, true);
-	assert.equal(result.summary_baseline.median_real_s, 2.0);
-	assert.equal(result.summary_candidate.median_real_s, 1.5);
-	assert.equal(result.deltas.real_s_pct, -25.0);
-	assert.equal(result.deltas.cpu_s_pct, -25.0);
-	assert.equal(result.deltas.max_rss_bytes_pct, -25.0);
-	assert.equal(result.deltas.max_rss_mib_delta, -50.0);
+	const deltas = computeDeltas(pairs);
+	assert.deepEqual(deltas.real_s_pct, { median: -9, min: -12, max: -6 });
+	assert.deepEqual(deltas.cpu_s_pct, { median: -9, min: -12, max: -6 });
+	assert.deepEqual(deltas.max_rss_mib_delta, { median: -17.5, min: -25, max: -10 });
 });
 
-test("runTwoBinaryComparison throws on stdout byte mismatch", () => {
-	const mockRunner = (_opts, spec) =>
-		makeRun(spec, { stdout: spec.binary === "/bin/base" ? "out-a\n" : "out-b\n" });
+test("computeDeltas returns null for percentage fields when any pair has a zero baseline", () => {
+	const pairs = [
+		makePair(
+			{ real: 1.0, user: 1.0, sys: 0, rssMiB: 100 },
+			{ real: 0.9, user: 0.9, sys: 0.1, rssMiB: 90 },
+		),
+		makePair(
+			{ real: 2.0, user: 2.0, sys: 0.5, rssMiB: 120 },
+			{ real: 1.8, user: 1.8, sys: 0.4, rssMiB: 100 },
+		),
+	];
 
-	assert.throws(
-		() =>
-			runTwoBinaryComparison(
-				{
-					baselineBin: "/bin/base",
-					candidateBin: "/bin/cand",
-					pairs: 1,
-					warmups: 0,
-					gogc: null,
-					timings: false,
-					workload: "small",
-				},
-				mockRunner,
-				() => {},
-			),
-		/Output mismatch/,
-	);
+	const deltas = computeDeltas(pairs);
+	assert.equal(deltas.sys_s_pct, null);
+	assert.deepEqual(deltas.real_s_pct, { median: -10, min: -10, max: -10 });
+	assert.deepEqual(deltas.user_s_pct, { median: -10, min: -10, max: -10 });
+	assert.deepEqual(deltas.max_rss_mib_delta, { median: -15, min: -20, max: -10 });
 });
 
-test("parseArgs validates required options, defaults, and error partitions", () => {
+test("parseArgs validates required options, defaults, and strict errors", () => {
 	const opts = parseArgs([
 		"--baseline-bin",
 		"/tmp/base",
@@ -226,7 +198,14 @@ test("parseArgs validates required options, defaults, and error partitions", () 
 
 	assert.equal(parseArgs(["--help"]).help, true);
 
-	const base = ["--baseline-bin", "/tmp/base", "--candidate-bin", "/tmp/cand", "--out-dir", "/tmp/out"];
+	const base = [
+		"--baseline-bin",
+		"/tmp/base",
+		"--candidate-bin",
+		"/tmp/cand",
+		"--out-dir",
+		"/tmp/out",
+	];
 	assert.throws(
 		() => parseArgs(["--baseline-bin", "/tmp/base", "--out-dir", "/tmp/out"]),
 		/Both --baseline-bin and --candidate-bin are required/,
@@ -238,38 +217,16 @@ test("parseArgs validates required options, defaults, and error partitions", () 
 	assert.throws(() => parseArgs([...base, "--pairs", "0"]), /--pairs must be an integer >= 1/);
 	assert.throws(() => parseArgs([...base, "--gogc", "abc"]), /--gogc must be/);
 	assert.throws(() => parseArgs([...base, "--workload", "nope"]), /Unknown workload/);
-	assert.throws(() => parseArgs(["--unknown-flag"]), /Unknown argument/);
-});
-
-test("computeDeltas returns null percentage when baseline is zero", () => {
-	const d = computeDeltas(
-		{
-			median_real_s: 0,
-			median_wall_hr_s: 1,
-			median_user_s: 1,
-			median_sys_s: 0,
-			median_cpu_s: 1,
-			median_max_rss_bytes: 100,
-			median_max_rss_mib: 10.0,
-		},
-		{
-			median_real_s: 0.5,
-			median_wall_hr_s: 1.5,
-			median_user_s: 1.2,
-			median_sys_s: 0.1,
-			median_cpu_s: 1.3,
-			median_max_rss_bytes: 110,
-			median_max_rss_mib: 11.0,
-		},
-	);
-	assert.equal(d.real_s_pct, null);
-	assert.equal(d.sys_s_pct, null);
-	assert.equal(d.wall_hr_s_pct, 50);
-	assert.equal(d.max_rss_bytes_pct, 10);
+	assert.throws(() => parseArgs([...base, "--workload"]), /--workload.*argument missing/);
+	assert.throws(() => parseArgs([...base, "--workload", ""]), /Unknown workload/);
+	assert.throws(() => parseArgs(["--unknown-flag"]), /Unknown option/);
 });
 
 test("generateWorkload creates small and many-small-catalog-helper workloads and guards templateRoot", () => {
-	const templatePerfDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../testdata/perf");
+	const templatePerfDir = path.resolve(
+		path.dirname(fileURLToPath(import.meta.url)),
+		"../../testdata/perf",
+	);
 	assert.throws(
 		() => generateWorkload(templatePerfDir, "many-small-catalog-helper"),
 		/Refusing to generate/,
@@ -302,6 +259,82 @@ test("generateWorkload creates small and many-small-catalog-helper workloads and
 	}
 });
 
+test("generate.mjs rejects an empty output directory without deleting files", () => {
+	const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "lintai-perf-empty-"));
+	try {
+		const sentinels = ["src/sentinel", "rules/sentinel"].map((name) => path.join(tmpRoot, name));
+		for (const sentinel of sentinels) {
+			mkdirSync(path.dirname(sentinel));
+			writeFileSync(sentinel, "");
+		}
+		const script = fileURLToPath(new URL("../../testdata/perf/generate.mjs", import.meta.url));
+		for (const outDir of ["", " "]) {
+			const res = spawnSync(process.execPath, [script, outDir, "--workload", "small"], {
+				cwd: tmpRoot,
+				encoding: "utf8",
+			});
+			assert.notEqual(res.status, 0);
+			assert.match(res.stderr, /non-empty output directory/);
+			for (const sentinel of sentinels) assert.equal(existsSync(sentinel), true);
+		}
+	} finally {
+		rmSync(tmpRoot, { recursive: true, force: true });
+	}
+});
+
+test("measure.mjs alternates binaries, excludes warmups, and rejects different stdout", () => {
+	const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "lintai-perf-compare-"));
+	try {
+		const script = fileURLToPath(new URL("./measure.mjs", import.meta.url));
+		const callLog = path.join(tmpRoot, "calls.log");
+		const fakeBinary = (name, stdout) => {
+			const file = path.join(tmpRoot, name);
+			writeFileSync(file, `#!/bin/sh\necho ${name} >> "$CALL_LOG"\necho ${stdout}\n`, {
+				mode: 0o755,
+			});
+			return file;
+		};
+		const compare = (baseline, candidate, outDir) =>
+			spawnSync(
+				process.execPath,
+				[
+					script,
+					...["--baseline-bin", baseline, "--candidate-bin", candidate, "--out-dir", outDir],
+					...["--work-dir", path.join(tmpRoot, "work"), "--workload", "small"],
+					...["--pairs", "3", "--warmups", "1"],
+				],
+				{ encoding: "utf8", env: { ...process.env, CALL_LOG: callLog } },
+			);
+
+		const baseline = fakeBinary("baseline", "same");
+		const outDir = path.join(tmpRoot, "out");
+		const ok = compare(baseline, fakeBinary("candidate", "same"), outDir);
+		assert.equal(ok.status, 0, ok.stderr);
+		assert.deepEqual(readFileSync(callLog, "utf8").trim().split("\n"), [
+			...["baseline", "candidate"],
+			...["baseline", "candidate"],
+			...["candidate", "baseline"],
+			...["baseline", "candidate"],
+		]);
+		const { comparison } = JSON.parse(readFileSync(path.join(outDir, "raw-results.json"), "utf8"));
+		assert.equal(comparison.warmups.length, 1);
+		assert.equal(comparison.pairs.length, 3);
+		assert.equal(comparison.summary_baseline.n, 3);
+		for (const pair of comparison.pairs) {
+			assert.equal(path.basename(pair.baseline.binary), "baseline");
+			assert.equal(path.basename(pair.candidate.binary), "candidate");
+		}
+
+		const badOutDir = path.join(tmpRoot, "bad-out");
+		const mismatch = compare(baseline, fakeBinary("different", "other"), badOutDir);
+		assert.notEqual(mismatch.status, 0);
+		assert.match(mismatch.stderr, /Output mismatch/);
+		assert.equal(existsSync(path.join(badOutDir, "raw-results.json")), false);
+	} finally {
+		rmSync(tmpRoot, { recursive: true, force: true });
+	}
+});
+
 test("CLI entrypoints run through symlinks and reject --workload without a value", () => {
 	const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
 	const repoDir = path.resolve(scriptsDir, "../..");
@@ -310,9 +343,13 @@ test("CLI entrypoints run through symlinks and reject --workload without a value
 		const repoLink = path.join(tmpRoot, "repo-link");
 		symlinkSync(repoDir, repoLink);
 
-		const helpRes = spawnSync(process.execPath, [path.join(repoLink, "scripts/perf/measure.mjs"), "--help"], {
-			encoding: "utf8",
-		});
+		const helpRes = spawnSync(
+			process.execPath,
+			[path.join(repoLink, "scripts/perf/measure.mjs"), "--help"],
+			{
+				encoding: "utf8",
+			},
+		);
 		assert.equal(helpRes.status, 0);
 		assert.match(helpRes.stdout, /--baseline-bin/);
 
@@ -322,7 +359,7 @@ test("CLI entrypoints run through symlinks and reject --workload without a value
 			{ encoding: "utf8" },
 		);
 		assert.notEqual(missingValRes.status, 0);
-		assert.match(missingValRes.stderr, /--workload requires a value/);
+		assert.match(missingValRes.stderr, /--workload.*argument missing/);
 	} finally {
 		rmSync(tmpRoot, { recursive: true, force: true });
 	}

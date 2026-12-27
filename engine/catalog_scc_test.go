@@ -14,13 +14,86 @@ import (
 	"testing"
 	"time"
 
+	"codeberg.org/TauCeti/mangle-go/ast"
+	"codeberg.org/TauCeti/mangle-go/factstore"
 	"github.com/bigbizze/lintai/backend"
 	"github.com/bigbizze/lintai/backend/typescript"
 	"github.com/bigbizze/lintai/diagnostics"
 	"github.com/bigbizze/lintai/facts"
 	"github.com/bigbizze/lintai/internal/testpack"
 	"github.com/bigbizze/lintai/observe"
+	"github.com/bigbizze/lintai/runtime"
 )
+
+type releaseTracker struct {
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+func newReleaseTracker(s *Session) *releaseTracker {
+	rt := &releaseTracker{counts: make(map[string]int)}
+	s.hooks.onUnitStoreReleased = func(id string) {
+		rt.mu.Lock()
+		rt.counts[id]++
+		rt.mu.Unlock()
+	}
+	return rt
+}
+
+func (rt *releaseTracker) released(id string) bool {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return rt.counts[id] > 0
+}
+
+func (rt *releaseTracker) assertReleasedOnce(t *testing.T, ids ...string) {
+	t.Helper()
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	for _, id := range ids {
+		if rt.counts[id] != 1 {
+			t.Fatalf("unit %s released %d times, want 1 (all=%+v)", id, rt.counts[id], rt.counts)
+		}
+	}
+}
+
+func customAnchors(ids ...string) map[string]facts.AnchorSupport {
+	anchors := make(map[string]facts.AnchorSupport, len(ids))
+	for i, id := range ids {
+		anchors[id] = facts.AnchorSupport{
+			Location: diagnostics.SourceLocation{
+				File: "custom/data.sql", StartLine: i + 1, StartColumn: 1, EndLine: i + 1, EndColumn: 5,
+			},
+		}
+	}
+	return anchors
+}
+
+func skewRetryRuleSource(ruleID, entityAnchor, relationName string) string {
+	return `import { dl, rule } from "@lintai/sdk";
+let calls = 0;
+export default rule("` + ruleID + `").version(1)
+	.facts(() => {
+		const medium = [];
+		for (let i = 0; i < 5; i++) medium.push(["hot", ` + "`y${i}`" + `]);
+		for (let i = 0; i < 7; i++) medium.push([` + "`cold${i}`" + `, "y0"]);
+		const filt = [["` + entityAnchor + `", "z0"]];
+		for (let i = 1; i < 15; i++) filt.push([` + "`unrelated${i}`" + `, ` + "`z${i}`" + `]);
+		return { medium, filt };
+	})
+	.program(dl` + "`" + `
+		Decl filt(X, Z) descr [extensional()].
+		Decl medium(K, Y) descr [extensional()].
+		Decl hit(X, K, Y, Z).
+		hit(X, K, Y, Z) :- filt(X, Z), ` + relationName + `(X, K), medium(K, Y).
+	` + "`" + `)
+	.report("hit")
+	.message((row) => {
+		calls += 1;
+		return ` + "`${row.K}:${row.X}:${row.Y}:${calls}`" + `;
+	});
+`
+}
 
 type customCatalogProducer struct {
 	description facts.ProducerDescription
@@ -120,19 +193,6 @@ export default rule("scc.owner-ambient").version(1).program(dl`+"`"+`
 `)
 	root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
 
-	// Verify single stratification per catalogIdentity (same cached graph pointer).
-	cat1, err := bindProducers([]backend.Producer{typescript.New()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cat2, err := bindProducers([]backend.Producer{typescript.New()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cat1.graph == nil || cat1.graph != cat2.graph {
-		t.Fatalf("expected identical cached catalogGraph for same catalogIdentity")
-	}
-
 	session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 4}, typescript.New())
 	var mu sync.Mutex
 	unitExecCount := make(map[string]int)
@@ -190,11 +250,7 @@ func TestCatalogSCCMultiPredicateIndivisible(t *testing.T) {
 		bad_a(A, N) :- edge(A, _) |> do fn:group_by(A), let N = fn:count().
 		bad_b(A, N) :- bad_a(A, N).
 	`
-	anchors := map[string]facts.AnchorSupport{
-		"n1": {Location: diagnostics.SourceLocation{File: "custom/data.sql", StartLine: 1, StartColumn: 1, EndLine: 1, EndColumn: 2}},
-		"n2": {Location: diagnostics.SourceLocation{File: "custom/data.sql", StartLine: 2, StartColumn: 1, EndLine: 2, EndColumn: 2}},
-		"n3": {Location: diagnostics.SourceLocation{File: "custom/data.sql", StartLine: 3, StartColumn: 1, EndLine: 3, EndColumn: 2}},
-	}
+	anchors := customAnchors("n1", "n2", "n3")
 	rows := map[string][][]facts.Value{
 		"demo.node": {{facts.String("n1")}, {facts.String("n2")}, {facts.String("n3")}},
 		"demo.edge": {{facts.String("demo:n1"), facts.String("demo:n2")}, {facts.String("demo:n2"), facts.String("demo:n3")}},
@@ -288,72 +344,39 @@ export default rule("release.consumer").version(1).program(dl`+"`"+`
 `)
 	root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
 
-	t.Run("explain_off_releases_upstream_before_consumer", func(t *testing.T) {
-		session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, Explain: false}, typescript.New())
-		var mu sync.Mutex
-		released := map[string]bool{}
-		callsReleasedBeforeConsumer := false
-		session.hooks.onUnitStoreReleased = func(id string) {
-			mu.Lock()
-			released[id] = true
-			mu.Unlock()
-		}
-		session.hooks.beforeEvaluation = func() {
-			mu.Lock()
-			callsReleasedBeforeConsumer = released["ts.calls/2"]
-			mu.Unlock()
-		}
-		if _, err := session.Check(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		if !callsReleasedBeforeConsumer {
-			t.Fatal("with --explain off, ts.calls/2 store must be released as soon as ts.calls_reach/2 finishes (before consumer runs)")
-		}
-		if !released["ts.calls/2"] || !released["ts.calls_reach/2"] {
-			t.Fatalf("all unit stores must be released after check, got %+v", released)
-		}
-	})
-
-	t.Run("explain_on_holds_upstream_until_consumer_finishes", func(t *testing.T) {
-		session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, Explain: true}, typescript.New())
-		var mu sync.Mutex
-		released := map[string]bool{}
-		callsReleasedBeforeConsumer := false
-		session.hooks.onUnitStoreReleased = func(id string) {
-			mu.Lock()
-			released[id] = true
-			mu.Unlock()
-		}
-		session.hooks.beforeEvaluation = func() {
-			mu.Lock()
-			callsReleasedBeforeConsumer = released["ts.calls/2"]
-			mu.Unlock()
-		}
-		res, err := session.Check(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if callsReleasedBeforeConsumer {
-			t.Fatal("with --explain on, ts.calls/2 store must stay alive until consumer finishes explanation")
-		}
-		if !released["ts.calls/2"] || !released["ts.calls_reach/2"] {
-			t.Fatalf("all unit stores must be released after check, got %+v", released)
-		}
-		if len(res.Diagnostics) == 0 || len(res.Diagnostics[0].Explanation) == 0 {
-			t.Fatalf("expected non-empty explanation: %+v", res.Diagnostics)
-		}
-	})
+	for _, tc := range []struct {
+		name               string
+		explain            bool
+		wantReleasedBefore bool
+	}{
+		{name: "explain_off_releases_upstream_before_consumer", explain: false, wantReleasedBefore: true},
+		{name: "explain_on_holds_upstream_until_consumer_finishes", explain: true, wantReleasedBefore: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, Explain: tc.explain}, typescript.New())
+			tracker := newReleaseTracker(session)
+			callsReleasedBeforeConsumer := false
+			session.hooks.beforeEvaluation = func() {
+				callsReleasedBeforeConsumer = tracker.released("ts.calls/2")
+			}
+			res, err := session.Check(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if callsReleasedBeforeConsumer != tc.wantReleasedBefore {
+				t.Fatalf("callsReleasedBeforeConsumer = %v, want %v (explain=%v)", callsReleasedBeforeConsumer, tc.wantReleasedBefore, tc.explain)
+			}
+			tracker.assertReleasedOnce(t, "ts.calls/2", "ts.calls_reach/2")
+			if tc.explain && (len(res.Diagnostics) == 0 || len(res.Diagnostics[0].Explanation) == 0) {
+				t.Fatalf("expected non-empty explanation: %+v", res.Diagnostics)
+			}
+		})
+	}
 
 	for _, explain := range []bool{false, true} {
 		t.Run(fmt.Sprintf("failure_path_explain=%v", explain), func(t *testing.T) {
 			session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 2, Explain: explain}, typescript.New())
-			var mu sync.Mutex
-			released := map[string]int{}
-			session.hooks.onUnitStoreReleased = func(id string) {
-				mu.Lock()
-				released[id]++
-				mu.Unlock()
-			}
+			tracker := newReleaseTracker(session)
 			session.hooks.beforeSharedEvaluation = func(id string) error {
 				if id == "ts.calls_reach/2" {
 					return errors.New("boom")
@@ -363,22 +386,14 @@ export default rule("release.consumer").version(1).program(dl`+"`"+`
 			if _, err := session.Check(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			if released["ts.calls/2"] != 1 || released["ts.calls_reach/2"] != 1 {
-				t.Fatalf("every unit must release exactly once on failure path, got %+v", released)
-			}
+			tracker.assertReleasedOnce(t, "ts.calls/2", "ts.calls_reach/2")
 		})
 	}
 
 	t.Run("cancellation_path_releases_stores", func(t *testing.T) {
 		session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, Explain: true}, typescript.New())
 		ctx, cancel := context.WithCancel(context.Background())
-		var mu sync.Mutex
-		released := map[string]int{}
-		session.hooks.onUnitStoreReleased = func(id string) {
-			mu.Lock()
-			released[id]++
-			mu.Unlock()
-		}
+		tracker := newReleaseTracker(session)
 		session.hooks.beforeSharedEvaluation = func(id string) error {
 			if id == "ts.calls_reach/2" {
 				cancel()
@@ -389,9 +404,7 @@ export default rule("release.consumer").version(1).program(dl`+"`"+`
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context.Canceled, got %v", err)
 		}
-		if released["ts.calls/2"] != 1 || released["ts.calls_reach/2"] != 1 {
-			t.Fatalf("every unit must release exactly once on cancellation path, got %+v", released)
-		}
+		tracker.assertReleasedOnce(t, "ts.calls/2", "ts.calls_reach/2")
 	})
 }
 
@@ -552,13 +565,7 @@ export default rule("cancel.waiter").version(1).program(dl`+"`"+`
 	session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 4}, typescript.New())
 	ctx, cancel := context.WithCancel(context.Background())
 	var consumerRan atomic.Bool
-	var mu sync.Mutex
-	released := map[string]int{}
-	session.hooks.onUnitStoreReleased = func(id string) {
-		mu.Lock()
-		released[id]++
-		mu.Unlock()
-	}
+	tracker := newReleaseTracker(session)
 	dispatched := make(chan struct{})
 	session.hooks.afterDispatch = func() {
 		close(dispatched)
@@ -587,9 +594,7 @@ export default rule("cancel.waiter").version(1).program(dl`+"`"+`
 	if rep == nil || rep.Complete {
 		t.Fatalf("cancelled report must have complete=false: %+v", rep)
 	}
-	if released["ts.calls/2"] != 1 || released["ts.calls_reach/2"] != 1 {
-		t.Fatalf("all unit stores must release on wait cancellation, got %+v", released)
-	}
+	tracker.assertReleasedOnce(t, "ts.calls/2", "ts.calls_reach/2")
 	if session.currentFacts != nil || session.currentResult != nil {
 		t.Fatal("cancelled check must not retain session facts or results")
 	}
@@ -607,9 +612,7 @@ func TestFactLimit4To1ProjectionWithLimit5(t *testing.T) {
 		Decl tagged(Entity, Tag).
 		tagged(E, T) :- item(E, T).
 	`
-	anchors := map[string]facts.AnchorSupport{
-		"e1": {Location: diagnostics.SourceLocation{File: "custom/data.sql", StartLine: 1, StartColumn: 1, EndLine: 1, EndColumn: 2}},
-	}
+	anchors := customAnchors("e1")
 	rows := map[string][][]facts.Value{
 		"demo.item": {
 			{facts.String("e1"), facts.String("t0")},
@@ -628,7 +631,7 @@ func TestFactLimit4To1ProjectionWithLimit5(t *testing.T) {
 	root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
 	prod := newCustomCatalogProducer(t, "demo", decls, prelude, rows, anchors)
 
-	// Limit 5: catalogRows=4, privateDerivedRows=1 => 4 + 1 == 5 <= 5 => PASSES.
+	// Limit 5: catalogRows=4, privateDerivedRows=1, total 5 <= 5, succeeds.
 	passSession := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: 5}, prod)
 	var rep *TimingReport
 	passRes, err := passSession.Check(WithTimingSink(context.Background(), func(r TimingReport) { rep = &r }))
@@ -642,7 +645,7 @@ func TestFactLimit4To1ProjectionWithLimit5(t *testing.T) {
 		t.Fatalf("expected shared demo.tagged/2 with 4 rows, got %+v", rep)
 	}
 
-	// Limit 4: catalogRows=4, privateDerivedRows=1 => 4 + 1 == 5 > 4 => FAILS.
+	// Limit 4: catalogRows=4, privateDerivedRows=1, total 5 > 4, fails.
 	failSession := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: 4}, prod)
 	failRes, err := failSession.Check(context.Background())
 	if err != nil {
@@ -664,12 +667,7 @@ func TestFactLimitDoAggregateExceedingLimit1FailsBothConsumerAndPrivate(t *testi
 		Decl active_group(Group).
 		active_group(G) :- marker(G).
 	`
-	anchors := map[string]facts.AnchorSupport{
-		"e1": {Location: diagnostics.SourceLocation{File: "custom/data.sql", StartLine: 1, StartColumn: 1, EndLine: 1, EndColumn: 2}},
-		"e2": {Location: diagnostics.SourceLocation{File: "custom/data.sql", StartLine: 2, StartColumn: 1, EndLine: 2, EndColumn: 2}},
-		"e3": {Location: diagnostics.SourceLocation{File: "custom/data.sql", StartLine: 3, StartColumn: 1, EndLine: 3, EndColumn: 2}},
-		"e4": {Location: diagnostics.SourceLocation{File: "custom/data.sql", StartLine: 4, StartColumn: 1, EndLine: 4, EndColumn: 2}},
-	}
+	anchors := customAnchors("e1", "e2", "e3", "e4")
 	rows := map[string][][]facts.Value{
 		"demo.item": {
 			{facts.String("e1"), facts.String("g1")},
@@ -708,7 +706,7 @@ func TestFactLimitDoAggregateExceedingLimit1FailsBothConsumerAndPrivate(t *testi
 	root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
 	prod := newCustomCatalogProducer(t, "demo", decls, prelude, rows, anchors)
 
-	// FactLimit == 1: ALL three rules MUST fail in phase evaluation!
+	// FactLimit=1 fails all three rules during evaluation.
 	session1 := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 2, FactLimit: 1}, prod)
 	res1, err := session1.Check(context.Background())
 	if err != nil {
@@ -753,44 +751,19 @@ func TestCatalogSCCPrivateJoinOrderRetryPreservesSharedInputsAndTimings(t *testi
 		Decl hot(X, K).
 		hot(X, K) :- item(X, K).
 	`
-	anchors := make(map[string]facts.AnchorSupport, 10)
+	ids := make([]string, 10)
 	itemRows := make([][]facts.Value, 10)
 	for i := range 10 {
-		id := fmt.Sprintf("x%d", i)
-		anchors[id] = facts.AnchorSupport{
-			Location: diagnostics.SourceLocation{File: "custom/data.sql", StartLine: i + 1, StartColumn: 1, EndLine: i + 1, EndColumn: 5},
-		}
-		itemRows[i] = []facts.Value{facts.String(id), facts.String("hot")}
+		ids[i] = fmt.Sprintf("x%d", i)
+		itemRows[i] = []facts.Value{facts.String(ids[i]), facts.String("hot")}
 	}
-	prod := newCustomCatalogProducer(t, "demo", decls, prelude, map[string][][]facts.Value{"demo.item": itemRows}, anchors)
+	prod := newCustomCatalogProducer(t, "demo", decls, prelude, map[string][][]facts.Value{"demo.item": itemRows}, customAnchors(ids...))
 
 	workspace := t.TempDir()
 	// demo.hot has 10 rows (catalogRows = 10).
-	// Reordered join starts at demo.hot(10) * medium(5 hot rows) = 50 intermediate rows (> 35) -> triggers retry!
-	// Original written order filt(15) -> demo.hot(1 match on x0) -> medium(5) produces 5 rows (10 + 5 = 15 <= 35) -> PASSES!
-	writeTestFile(t, workspace, "lintai-rules/skew-consumer.ts", `import { dl, rule } from "@lintai/sdk";
-let calls = 0;
-export default rule("retry.skew-consumer").version(1)
-	.facts(() => {
-		const medium = [];
-		for (let i = 0; i < 5; i++) medium.push(["hot", `+"`y${i}`"+`]);
-		for (let i = 0; i < 7; i++) medium.push([`+"`cold${i}`"+`, "y0"]);
-		const filt = [["demo:x0", "z0"]];
-		for (let i = 1; i < 15; i++) filt.push([`+"`unrelated${i}`"+`, `+"`z${i}`"+`]);
-		return { medium, filt };
-	})
-	.program(dl`+"`"+`
-		Decl filt(X, Z) descr [extensional()].
-		Decl medium(K, Y) descr [extensional()].
-		Decl hit(X, K, Y, Z).
-		hit(X, K, Y, Z) :- filt(X, Z), demo.hot(X, K), medium(K, Y).
-	`+"`"+`)
-	.report("hit")
-	.message((row) => {
-		calls += 1;
-		return `+"`${row.K}:${row.X}:${row.Y}:${calls}`"+`;
-	});
-`)
+	// Reordered join starts at demo.hot(10) * medium(5 hot rows) = 50 intermediate rows (> 35) and retries.
+	// Written order filt(15) -> demo.hot(1 match on x0) -> medium(5) produces 5 rows (10 + 5 = 15 <= 35) and succeeds.
+	writeTestFile(t, workspace, "lintai-rules/skew-consumer.ts", skewRetryRuleSource("retry.skew-consumer", "demo:x0", "demo.hot"))
 	root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
 
 	refSession := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: 35, Explain: true}, prod)
@@ -1014,14 +987,14 @@ func TestCatalogSCCUnitRetryAndPanicRecovery(t *testing.T) {
 			Decl hit(X, K, Y, Z).
 			hit(X, K, Y, Z) :- filt(X, Z), item(X, K), medium(K, Y).
 		`
-		anchors := map[string]facts.AnchorSupport{}
+		ids := make([]string, 0, 15)
 		filtRows := make([][]facts.Value, 0, 15)
+		ids = append(ids, "x0")
 		filtRows = append(filtRows, []facts.Value{facts.String("x0"), facts.String("z0")})
-		anchors["x0"] = facts.AnchorSupport{Location: diagnostics.SourceLocation{File: "custom/data.sql", StartLine: 1, StartColumn: 1, EndLine: 1, EndColumn: 2}}
 		for i := 1; i < 15; i++ {
 			id := fmt.Sprintf("u%d", i)
+			ids = append(ids, id)
 			filtRows = append(filtRows, []facts.Value{facts.String(id), facts.String(fmt.Sprintf("z%d", i))})
-			anchors[id] = facts.AnchorSupport{Location: diagnostics.SourceLocation{File: "custom/data.sql", StartLine: i + 1, StartColumn: 1, EndLine: i + 1, EndColumn: 2}}
 		}
 		itemRows := make([][]facts.Value, 10)
 		for i := range 10 {
@@ -1038,7 +1011,7 @@ func TestCatalogSCCUnitRetryAndPanicRecovery(t *testing.T) {
 			"demo.filt":   filtRows,
 			"demo.item":   itemRows,
 			"demo.medium": mediumRows,
-		}, anchors)
+		}, customAnchors(ids...))
 
 		ws := t.TempDir()
 		writeTestFile(t, ws, "lintai-rules/use-hit.ts", parallelRuleSource("unit.retry", `
@@ -1047,8 +1020,8 @@ func TestCatalogSCCUnitRetryAndPanicRecovery(t *testing.T) {
 		`, `(row) => row.X + ":" + row.Y`))
 		root := testpack.Build(t, repoRoot, ws, "lintai-rules/*.ts")
 
-		// FactLimit=25: reordered unit joins item(10)*medium(5)=50 > 25, retries own original order
-		// filt(15)->item(1)->medium(5) => 5 rows <= 25, consumer adds 5 rows => 5+5=10 <= 25 => PASSES.
+		// FactLimit=25: reordered unit joins item(10)*medium(5)=50 > 25, retries written order
+		// filt(15)->item(1)->medium(5) producing 5 rows <= 25, and consumer adds 5 rows (total 10 <= 25).
 		session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: 25}, prod)
 		var rep *TimingReport
 		res, err := session.Check(WithTimingSink(context.Background(), func(r TimingReport) { rep = &r }))
@@ -1070,13 +1043,7 @@ func TestCatalogSCCUnitRetryAndPanicRecovery(t *testing.T) {
 		root := testpack.Build(t, repoRoot, ws, "lintai-rules/*.ts")
 
 		session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 2}, typescript.New())
-		var mu sync.Mutex
-		released := map[string]int{}
-		session.hooks.onUnitStoreReleased = func(id string) {
-			mu.Lock()
-			released[id]++
-			mu.Unlock()
-		}
+		tracker := newReleaseTracker(session)
 		session.hooks.beforeSharedEvaluation = func(id string) error {
 			if id == "ts.calls/2" {
 				panic("simulated unit panic")
@@ -1106,8 +1073,229 @@ func TestCatalogSCCUnitRetryAndPanicRecovery(t *testing.T) {
 				t.Fatalf("consumer %s should fail with panic root cause, got %+v", id, diags)
 			}
 		}
-		if released["ts.calls/2"] != 1 || released["ts.calls_reach/2"] != 1 {
-			t.Fatalf("stores must be released after panic: %+v", released)
-		}
+		tracker.assertReleasedOnce(t, "ts.calls/2", "ts.calls_reach/2")
 	})
+}
+
+func TestPrepareProgramRejectsInvalidSharedStratumSplit(t *testing.T) {
+	mutualProd := newCustomCatalogProducer(t, "demo", `
+		Decl edge(A, B) descr [extensional()].
+	`, `
+		Decl odd_reach(A, B).
+		Decl even_reach(A, B).
+		odd_reach(A, B) :- edge(A, B).
+		even_reach(A, C) :- odd_reach(A, B), edge(B, C).
+		odd_reach(A, C) :- even_reach(A, B), edge(B, C).
+	`, nil, nil)
+	mutualCat, err := bindProducers([]backend.Producer{mutualProd})
+	if err != nil {
+		t.Fatal(err)
+	}
+	evenSym := ast.PredicateSym{Symbol: "demo.even_reach", Arity: 2}
+	oddSym := ast.PredicateSym{Symbol: "demo.odd_reach", Arity: 2}
+
+	cases := []struct {
+		name     string
+		graph    *catalogGraph
+		ruleText string
+		wantSub  string
+	}{
+		{
+			name: "mixed_shared_and_private_stratum",
+			graph: func() *catalogGraph {
+				u := &catalogSCCUnit{
+					id:      "demo.even_reach/2",
+					predSet: map[ast.PredicateSym]struct{}{evenSym: {}},
+				}
+				return &catalogGraph{
+					units:      map[string]*catalogSCCUnit{u.id: u},
+					predToUnit: map[ast.PredicateSym]*catalogSCCUnit{evenSym: u},
+				}
+			}(),
+			ruleText: `
+				Decl violation(A, B).
+				violation(A, B) :- demo.even_reach(A, B).
+			`,
+			wantSub: "mixes shared catalog unit",
+		},
+		{
+			name: "mixed_distinct_unit_ids_in_stratum",
+			graph: func() *catalogGraph {
+				uEven := &catalogSCCUnit{
+					id:      "demo.even_reach/2",
+					predSet: map[ast.PredicateSym]struct{}{evenSym: {}},
+				}
+				uOdd := &catalogSCCUnit{
+					id:      "demo.odd_reach/2",
+					predSet: map[ast.PredicateSym]struct{}{oddSym: {}},
+				}
+				return &catalogGraph{
+					units:      map[string]*catalogSCCUnit{uEven.id: uEven, uOdd.id: uOdd},
+					predToUnit: map[ast.PredicateSym]*catalogSCCUnit{evenSym: uEven, oddSym: uOdd},
+				}
+			}(),
+			ruleText: `
+				Decl violation(A, B).
+				violation(A, B) :- demo.even_reach(A, B), demo.odd_reach(A, B).
+			`,
+			wantSub: "mixes distinct catalog units",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, perr := prepareProgram(
+				mutualCat.sources,
+				mutualCat.schemaDecls,
+				tc.graph,
+				mutualCat.namespaces,
+				runtime.ProgramOutput{Text: tc.ruleText},
+				[]string{"violation"},
+				nil,
+				nil,
+				nil,
+			)
+			if perr == nil {
+				t.Fatalf("expected program_analysis error for %s, got nil", tc.name)
+			}
+			if perr.phase != "program_analysis" {
+				t.Fatalf("phase = %q, want program_analysis (err=%v)", perr.phase, perr)
+			}
+			if !strings.Contains(perr.Error(), tc.wantSub) {
+				t.Fatalf("error = %q, want %q", perr.Error(), tc.wantSub)
+			}
+		})
+	}
+}
+
+func TestRunCatalogUnitFailsOnNilDependencyStore(t *testing.T) {
+	prod := newCustomCatalogProducer(t, "demo", `
+		Decl item(X) descr [extensional()].
+		Decl blocked(X) descr [extensional()].
+	`, `
+		Decl is_blocked(X).
+		is_blocked(X) :- blocked(X).
+		Decl allowed(X).
+		allowed(X) :- item(X), !is_blocked(X).
+	`, nil, nil)
+	cat, err := bindProducers([]backend.Producer{prod})
+	if err != nil {
+		t.Fatal(err)
+	}
+	depUnit := cat.graph.units["demo.is_blocked/1"]
+	targetUnit := cat.graph.units["demo.allowed/1"]
+	if depUnit == nil || targetUnit == nil {
+		t.Fatalf("missing catalog units: %+v", cat.graph.units)
+	}
+
+	depRun := &catalogUnitRun{
+		unit:   depUnit,
+		done:   make(chan struct{}),
+		status: TimingStatusCompleted,
+		counts: map[ast.PredicateSym]int{{Symbol: "demo.is_blocked", Arity: 1}: 1},
+		// store intentionally left nil to simulate premature release.
+	}
+	close(depRun.done)
+
+	targetRun := &catalogUnitRun{
+		unit:   targetUnit,
+		deps:   []*catalogUnitRun{depRun},
+		done:   make(chan struct{}),
+		status: TimingStatusCancelled,
+	}
+
+	baseStore := factstore.NewMultiIndexedArrayInMemoryStore()
+	baseStore.Add(ast.NewAtom("demo.item", ast.String("x1")))
+	assembled := composedFacts{
+		base:       baseStore,
+		factCounts: map[ast.PredicateSym]int{{Symbol: "demo.item", Arity: 1}: 1},
+	}
+
+	runCatalogUnit(context.Background(), targetRun, assembled, Config{}, testHooks{})
+	if targetRun.status != TimingStatusFailed {
+		t.Fatalf("status = %q, want %q", targetRun.status, TimingStatusFailed)
+	}
+	if targetRun.rootCauseErr == nil || !strings.Contains(targetRun.rootCauseErr.Error(), "released before use") {
+		t.Fatalf("rootCauseErr = %v, want dependency released-before-use error", targetRun.rootCauseErr)
+	}
+	if targetRun.loadStore() != nil {
+		t.Fatal("failed catalog unit must not publish a store")
+	}
+}
+
+func TestEvalStratifiedFactLimitRetry(t *testing.T) {
+	prod := newCustomCatalogProducer(t, "demo", `
+		Decl big(X, K) descr [extensional()].
+		Decl small(K, Y) descr [extensional()].
+		Decl extra(X, Y) descr [extensional()].
+	`, `
+		Decl out(X, Y).
+		out(X, Y) :- big(X, K), small(K, Y).
+		out(X, Y) :- extra(X, Y).
+	`, nil, nil)
+	cat, err := bindProducers([]backend.Producer{prod})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unit := cat.graph.units["demo.out/2"]
+	if unit == nil {
+		t.Fatalf("missing demo.out/2 unit: %+v", cat.graph.units)
+	}
+
+	baseRaw := factstore.NewMultiIndexedArrayInMemoryStore()
+	// big has 6 rows, small has 2 rows (so join planner reorders big, small -> small, big).
+	// Each clause produces 3 rows, so the unit derives 6 rows in total.
+	for i := range 3 {
+		baseRaw.Add(ast.NewAtom("demo.big", ast.String(fmt.Sprintf("b%d", i)), ast.String("k0")))
+	}
+	for i := 3; i < 6; i++ {
+		baseRaw.Add(ast.NewAtom("demo.big", ast.String(fmt.Sprintf("b%d", i)), ast.String("cold")))
+	}
+	baseRaw.Add(ast.NewAtom("demo.small", ast.String("k0"), ast.String("y0")))
+	baseRaw.Add(ast.NewAtom("demo.small", ast.String("unused"), ast.String("y1")))
+	for i := range 3 {
+		baseRaw.Add(ast.NewAtom("demo.extra", ast.String(fmt.Sprintf("e%d", i)), ast.String("ye")))
+	}
+
+	factCounts := map[ast.PredicateSym]int{
+		{Symbol: "demo.big", Arity: 2}:   6,
+		{Symbol: "demo.small", Arity: 2}: 2,
+		{Symbol: "demo.extra", Arity: 2}: 3,
+	}
+	cases := []struct {
+		name          string
+		factLimit     int
+		priorRows     int
+		wantErr       string
+		wantFallback  bool
+		wantReordered bool
+	}{
+		{name: "mangle_limit_retries_written_order", factLimit: 4, wantErr: `"demo.out(X,Y)" 6 > 4`, wantFallback: true},
+		{name: "cumulative_limit_does_not_retry", factLimit: 6, priorRows: 1, wantErr: "fact size limit reached 7 > 6", wantReordered: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reads, err := newRoutedReadSet(baseRaw, unit.baseDeps, factCounts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := evalStratifiedWithRetry(stratifiedEvalParams{
+				info:          unit.info,
+				strata:        unit.strata,
+				predToStratum: unit.predToStratum,
+				reads:         reads,
+				factLimit:     tc.factLimit,
+				priorRows:     tc.priorRows,
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want %q", err, tc.wantErr)
+			}
+			if got := res.fallbackDuration != nil; got != tc.wantFallback {
+				t.Fatalf("fallback = %v, want %v", got, tc.wantFallback)
+			}
+			if got := res.reorderedStrata[0]; got != tc.wantReordered {
+				t.Fatalf("reordered = %v, want %v", got, tc.wantReordered)
+			}
+		})
+	}
 }

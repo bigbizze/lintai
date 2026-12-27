@@ -157,10 +157,8 @@ func (e *extractor) newAmbientFileState(file *ast.SourceFile) *ambientFileState 
 	return state
 }
 
-func (e *extractor) matchAmbient(state *ambientFileState, node *ast.Node, currentFunction *functionState, origin observationOrigin) {
-	if !e.validateOrigin(origin, "matchAmbient", node) {
-		return
-	}
+func (e *extractor) matchAmbient(root *rootWalk, node *ast.Node, currentFunction *functionState) {
+	state := root.ambientFile
 	if state == nil || e.ambient == nil || !ast.IsIdentifier(node) || !isAmbientCandidatePosition(node) {
 		return
 	}
@@ -201,10 +199,8 @@ func (e *extractor) matchAmbient(state *ambientFileState, node *ast.Node, curren
 // destructuring-assignment property by the symbol that the checker resolves
 // for it. This finds uses through aliases, for example const p = process;
 // p.env.X, const D = Date; D.now() and const { now } = Date.
-func (e *extractor) matchAmbientMember(state *ambientFileState, node *ast.Node, currentFunction *functionState, origin observationOrigin) {
-	if !e.validateOrigin(origin, "matchAmbientMember", node) {
-		return
-	}
+func (e *extractor) matchAmbientMember(root *rootWalk, node *ast.Node, currentFunction *functionState) {
+	state := root.ambientFile
 	if state == nil || e.ambient == nil {
 		return
 	}
@@ -374,10 +370,8 @@ var globalObjectNames = map[string]struct{}{"globalThis": {}, "window": {}, "sel
 // matchGlobalRef records a reference to a global value: an identifier that
 // resolves to the global binding with its name, or a member of a global
 // object, as in globalThis.crypto or window.fetch.
-func (e *extractor) matchGlobalRef(state *ambientFileState, node *ast.Node, currentFunction *functionState, origin observationOrigin) {
-	if !e.validateOrigin(origin, "matchGlobalRef", node) {
-		return
-	}
+func (e *extractor) matchGlobalRef(root *rootWalk, node *ast.Node, currentFunction *functionState) {
+	state := root.ambientFile
 	if state == nil || !ast.IsIdentifier(node) || node.Parent == nil {
 		return
 	}

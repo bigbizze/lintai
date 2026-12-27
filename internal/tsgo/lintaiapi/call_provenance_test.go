@@ -11,9 +11,7 @@ import (
 
 	"github.com/bigbizze/lintai/internal/tsgo/internal/ast"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/bundled"
-	"github.com/bigbizze/lintai/internal/tsgo/internal/checker"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/compiler"
-	"github.com/bigbizze/lintai/internal/tsgo/internal/tspath"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/vfs/osvfs"
 )
 
@@ -107,8 +105,8 @@ function exercise(cap: Capabilities, other: Other, inline: Inline, getter: Gette
 	}
 	owner := plan.programs[0]
 	partial, err := buildSnapshotForGroup(context.Background(), host, root, files,
-		owner.group, owner.prepared, nil, nil, nil, nil, timing,
-		demandForRelations(nil), nil, ProgramExtractionState{plan: plan, owner: owner})
+		plan, owner, nil, nil, nil, nil, timing,
+		demandForRelations(nil), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -367,73 +365,5 @@ values.map((value) => value);
 		}
 		seen[fact] = true
 		semanticDeclaration(t, first, fact.Declaration)
-	}
-}
-
-func TestObservationOriginValidation(t *testing.T) {
-	root := t.TempDir()
-	files := writeWorkspace(t, root, map[string]string{
-		"a/tsconfig.json": `{"files":["a.ts"]}`,
-		"a/a.ts":          `export function a(): string { return ""; }`,
-		"b/tsconfig.json": `{"files":["b.ts"]}`,
-		"b/b.ts":          `export function b(): number { return 1; }`,
-		"c/tsconfig.json": `{"files":["included.ts"]}`,
-		"c/included.ts":   `export const included = 1;`,
-		"c/fallback.ts":   `export const fallback = 1;`,
-		"free.ts":         `export const free = 1;`,
-	})
-	host := compiler.NewCompilerHost(bundled.WrapFS(osvfs.FS()), bundled.LibPath(), nil, nil, nil)
-	plan, err := planOrdinary(context.Background(), host, root, files, nil, false, false, newConfigCache(host), &extractTiming{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := func(relative string) string { return filepath.ToSlash(filepath.Join(root, relative)) }
-	a, b := plan.owners[path("a/a.ts")], plan.owners[path("b/b.ts")]
-	initial, fallback := plan.owners[path("free.ts")], plan.owners[path("c/fallback.ts")]
-	if a == nil || b == nil || initial == nil || fallback == nil || initial == fallback || initial.group.ConfigPath != "" || fallback.group.ConfigPath != "" {
-		t.Fatalf("fixture did not create distinct configured and synthetic programs: %+v", plan.files)
-	}
-	file := a.prepared.program.GetSourceFile(tspath.RootedFilePathFromAbsolute(path("a/a.ts")))
-	other := b.prepared.program.GetSourceFile(tspath.RootedFilePathFromAbsolute(path("b/b.ts")))
-	typeChecker, done := a.prepared.program.GetTypeChecker(context.Background())
-	defer done()
-	signature := typeChecker.GetSignatureFromDeclaration(file.Statements.Nodes[0])
-	if signature == nil {
-		t.Fatal("fixture has no signature")
-	}
-	typ := typeChecker.GetReturnTypeOfSignature(signature)
-	ex := &extractor{
-		workspaceRoot: root, host: host, program: a.prepared.program, checker: typeChecker,
-		demand:       DemandTypeStructure,
-		programState: ProgramExtractionState{plan: plan, owner: a},
-		typeFacts:    make(map[string]*TypeFact), typeIDs: make(map[*checker.Type]string),
-		typeKeys: make(map[typeKeyAt]typeKeyResult), typeFactSeen: make(map[*checker.Type]struct{}),
-		typeShapes: make(map[*checker.Type]*typeShape), typeTruncated: make(map[*checker.Type]struct{}),
-	}
-	valid := observationOrigin{rootFile: path("a/a.ts"), context: a}
-	wrong := observationOrigin{rootFile: valid.rootFile, context: b}
-	if got := ex.emitFunctionType(typ, wrong); got != "" || ex.originError == nil || len(ex.typeFacts) != 0 {
-		t.Fatalf("wrong real context mutated type state: id=%q error=%v", got, ex.originError)
-	}
-	ex.originError = nil
-	if got := ex.emitFunctionType(typ, valid); got == "" || ex.originError != nil {
-		t.Fatalf("valid type contribution failed: id=%q error=%v", got, ex.originError)
-	}
-	before := len(ex.typeFacts)
-	if got := ex.emitFunctionType(typ, wrong); got != "" || ex.originError == nil || len(ex.typeFacts) != before {
-		t.Fatalf("wrong context bypassed a populated type cache: id=%q error=%v", got, ex.originError)
-	}
-	ex.originError = nil
-	if ex.validateOrigin(valid, "function", other.AsNode()) || ex.originError == nil {
-		t.Fatal("wrong direct-root node was accepted")
-	}
-	ex.originError = nil
-	ex.collectAccess(other.AsNode(), nil, valid)
-	if ex.originError == nil || len(ex.accesses) != 0 {
-		t.Fatal("direct source-site collector accepted a foreign node")
-	}
-	synthetic := &extractor{programState: ProgramExtractionState{plan: plan, owner: initial}, program: initial.prepared.program}
-	if synthetic.validateOrigin(observationOrigin{rootFile: path("free.ts"), context: fallback}, "type", nil) || synthetic.originError == nil {
-		t.Fatal("distinct synthetic contexts were conflated")
 	}
 }

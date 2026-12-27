@@ -40,17 +40,14 @@ func newFunctionState(node *ast.Node, record *functionDescriptor, currentFunctio
 	return state
 }
 
-func (e *extractor) walkFunctions(node *ast.Node, currentFunction *functionState, origin observationOrigin) {
+func (e *extractor) walkFunctions(node *ast.Node, currentFunction *functionState) {
 	if node == nil {
-		return
-	}
-	if !e.validateOrigin(origin, "function traversal", node) {
 		return
 	}
 	var functionOwner *functionState
 	indexedFunction := false
 	if ast.IsFunctionLike(node) {
-		e.collectFunction(node, currentFunction, origin)
+		e.collectFunction(node, currentFunction)
 		functionOwner = newFunctionState(node, e.functionNodes[node], currentFunction)
 		if e.parameters != nil && node.Body() != nil {
 			e.parameters.enterFunction(node)
@@ -60,7 +57,7 @@ func (e *extractor) walkFunctions(node *ast.Node, currentFunction *functionState
 		e.indexParameterNode(node)
 	}
 	node.ForEachChild(func(child *ast.Node) bool {
-		e.walkFunctions(child, e.childFunctionOwner(node, child, currentFunction, functionOwner), origin)
+		e.walkFunctions(child, e.childFunctionOwner(node, child, currentFunction, functionOwner))
 		return false
 	})
 	if indexedFunction {
@@ -190,10 +187,7 @@ func functionSyntax(node *ast.Node, file *ast.SourceFile) (meta, binding *functi
 	return meta, binding, omitted, containerName, displayName
 }
 
-func (e *extractor) collectFunction(node *ast.Node, currentFunction *functionState, origin observationOrigin) *functionDescriptor {
-	if !e.validateOrigin(origin, "function", node) {
-		return nil
-	}
+func (e *extractor) collectFunction(node *ast.Node, currentFunction *functionState) *functionDescriptor {
 	if node.Body() == nil {
 		return nil
 	}
@@ -211,7 +205,7 @@ func (e *extractor) collectFunction(node *ast.Node, currentFunction *functionSta
 	var parameterTypes []string
 	var observation *FunctionSignatureObservation
 	if !omitted && e.demand.has(DemandSignatures) {
-		returnType, parameterTypes = e.functionTypes(node, origin)
+		returnType, parameterTypes = e.functionTypes(node)
 		value := e.functionSignatureObservation(node, parameterTypes, returnType)
 		observation = &value
 	}
@@ -321,12 +315,12 @@ func (e *extractor) isExportedSymbol(symbol *ast.Symbol) bool {
 
 // functionTypes records the type facts of the return type and the
 // parameter types of a function and returns their type IDs.
-func (e *extractor) functionTypes(node *ast.Node, origin observationOrigin) (string, []string) {
+func (e *extractor) functionTypes(node *ast.Node) (string, []string) {
 	started := time.Now()
 	defer func() { e.timing.types += time.Since(started) }()
 	returnType := ""
 	if signature := e.checker.GetSignatureFromDeclaration(node); signature != nil {
-		returnType = e.emitFunctionType(e.checker.GetReturnTypeOfSignature(signature), origin)
+		returnType = e.emitFunctionType(e.checker.GetReturnTypeOfSignature(signature))
 	}
 	parameters := node.Parameters()
 	parameterTypes := make([]string, 0, len(parameters))
@@ -338,7 +332,7 @@ func (e *extractor) functionTypes(node *ast.Node, origin observationOrigin) (str
 			parameterTypes = append(parameterTypes, "")
 			continue
 		}
-		parameterTypes = append(parameterTypes, e.emitFunctionType(e.checker.GetTypeAtLocation(parameter.AsNode()), origin))
+		parameterTypes = append(parameterTypes, e.emitFunctionType(e.checker.GetTypeAtLocation(parameter.AsNode())))
 	}
 	return returnType, parameterTypes
 }

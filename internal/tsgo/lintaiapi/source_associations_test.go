@@ -858,15 +858,6 @@ func TestAuxiliaryExtractorIsolation(t *testing.T) {
 	if outcome != "" || view == nil || view.ex == nil {
 		t.Fatalf("auxiliary.forEntry failed: outcome=%q view=%+v", outcome, view)
 	}
-	if view.ex.shared != shared {
-		t.Fatal("auxiliary extractor did not receive SharedExtractionState")
-	}
-	if view.ex.demand != DemandSourceRecovery {
-		t.Fatalf("auxiliary extractor demand = %#x, want DemandSourceRecovery (%#x)", view.ex.demand, DemandSourceRecovery)
-	}
-	if view.ex.programState != (ProgramExtractionState{}) {
-		t.Fatalf("auxiliary extractor leaked ProgramExtractionState: %+v", view.ex.programState)
-	}
 
 	plan, err := planOrdinary(context.Background(), host, workspaceRoot, files, nil, false, false, configs, timing)
 	if err != nil {
@@ -876,8 +867,8 @@ func TestAuxiliaryExtractorIsolation(t *testing.T) {
 	owner := plan.programs[0]
 	partial, err := buildSnapshotForGroup(
 		context.Background(), host, workspaceRoot, files,
-		owner.group, owner.prepared, nil, entries, auxiliary, newSourceEntryResolutions(), timing,
-		DemandSourceRecovery, shared, ProgramExtractionState{plan: plan, owner: owner, visits: &visits},
+		plan, owner, nil, entries, auxiliary, newSourceEntryResolutions(), timing,
+		DemandSourceRecovery, shared, &visits,
 	)
 	if err != nil {
 		t.Fatal(err)

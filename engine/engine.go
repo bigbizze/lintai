@@ -686,13 +686,8 @@ func dispatchRuleJobs(ctx context.Context, jobs []*ruleRecord, producers produce
 
 	shared := planSharedEvaluations(jobs, producers, options.Explain, hooks)
 	var jobTimings []RuleTiming
-	var sharedTimings []SharedTiming
 	if recorder != nil {
 		jobTimings = recorder.report.Rules
-		if len(shared.units) > 0 {
-			recorder.initShared(shared.units)
-			sharedTimings = recorder.report.Shared
-		}
 	}
 
 	workers := options.RuleWorkers
@@ -755,11 +750,7 @@ func dispatchRuleJobs(ctx context.Context, jobs []*ruleRecord, producers produce
 			defer group.Done()
 			for item := range workChan {
 				if item.sharedIndex >= 0 {
-					var timing *SharedTiming
-					if sharedTimings != nil {
-						timing = &sharedTimings[item.sharedIndex]
-					}
-					runCatalogUnit(ctx, shared.units[item.sharedIndex], assembled, options, hooks, timing)
+					runCatalogUnit(ctx, shared.units[item.sharedIndex], assembled, options, hooks)
 					continue
 				}
 				index := item.ruleIndex
@@ -779,7 +770,7 @@ func dispatchRuleJobs(ctx context.Context, jobs []*ruleRecord, producers produce
 					}
 					defer rule.release()
 
-					var sharedInputs []consumerSharedInput
+					var sharedInputs map[string]consumerSharedInput
 					if isConsumer {
 						inputs, failedErr, cancelled := awaitConsumerInputs(ctx, cp)
 						if cancelled {
@@ -798,7 +789,7 @@ func dispatchRuleJobs(ctx context.Context, jobs []*ruleRecord, producers produce
 						}
 						sharedInputs = inputs
 					}
-					outcomes[index] = runPreparedRule(rule, assembled, options, hooks, jobTiming, sharedInputs)
+					outcomes[index] = runPreparedRule(ctx, rule, assembled, options, hooks, jobTiming, sharedInputs)
 				}()
 			}
 		}()
@@ -838,6 +829,9 @@ dispatch:
 			}
 		}
 	}
+	if recorder != nil && len(shared.units) > 0 {
+		recorder.setShared(shared.units)
+	}
 	if err := ctx.Err(); err != nil {
 		for _, rule := range jobs {
 			rule.release()
@@ -847,7 +841,7 @@ dispatch:
 	return outcomes, nil
 }
 
-func awaitConsumerInputs(ctx context.Context, cp consumerRulePlan) ([]consumerSharedInput, error, bool) {
+func awaitConsumerInputs(ctx context.Context, cp consumerRulePlan) (map[string]consumerSharedInput, error, bool) {
 	_, minFailErr, cancelled := awaitCatalogDeps(ctx, cp.heldDeps)
 	if cancelled {
 		return nil, nil, true
@@ -855,25 +849,23 @@ func awaitConsumerInputs(ctx context.Context, cp consumerRulePlan) ([]consumerSh
 	if minFailErr != nil {
 		return nil, minFailErr, false
 	}
-	inputs := make([]consumerSharedInput, 0, len(cp.transitiveDeps))
+	inputs := make(map[string]consumerSharedInput, len(cp.transitiveDeps))
 	loadAll := len(cp.heldDeps) == len(cp.transitiveDeps)
 	for _, u := range cp.transitiveDeps {
 		var store factstore.ReadOnlyFactStore
 		if loadAll || slices.Contains(cp.heldDeps, u) {
 			store = u.loadStore()
 		}
-		inputs = append(inputs, consumerSharedInput{
-			id:         u.unit.id,
+		inputs[u.unit.id] = consumerSharedInput{
 			store:      store,
 			predicates: u.unit.predSet,
 			counts:     u.counts,
-			recursive:  u.unit.recursive,
-		})
+		}
 	}
 	return inputs, nil, false
 }
 
-func runPreparedRule(rule *ruleRecord, assembled composedFacts, options Config, hooks testHooks, jobTiming *RuleTiming, sharedInputs []consumerSharedInput) (outcome ruleOutcome) {
+func runPreparedRule(ctx context.Context, rule *ruleRecord, assembled composedFacts, options Config, hooks testHooks, jobTiming *RuleTiming, sharedInputs map[string]consumerSharedInput) (outcome ruleOutcome) {
 	if jobTiming != nil {
 		jobStart := time.Now()
 		defer func() {
@@ -887,7 +879,7 @@ func runPreparedRule(rule *ruleRecord, assembled composedFacts, options Config, 
 	}
 	outcome = ruleOutcome{ruleID: rule.metadata.ID}
 	violations, perr := rule.plan.evaluate(assembled.base, assembled.factCounts, assembled.anchors, assembled.reportable, evalOptions{
-		factLimit: options.FactLimit, explain: options.Explain, beforeEvaluation: hooks.beforeEvaluation,
+		ctx: ctx, factLimit: options.FactLimit, explain: options.Explain, beforeEvaluation: hooks.beforeEvaluation,
 		timing: jobTiming, disableJoinReorder: hooks.disableJoinReorder, shared: sharedInputs,
 	})
 	if perr != nil {

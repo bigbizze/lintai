@@ -2,6 +2,7 @@
 import { copyFileSync, cpSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs as parseUtilArgs } from "node:util";
 
 export function sameFile(a, b) {
 	try {
@@ -15,23 +16,6 @@ export function sameFile(a, b) {
 
 const templateRoot = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(templateRoot, "../..");
-
-export const WORKLOADS = Object.freeze([
-	"default",
-	"small",
-	"many-small-catalog-helper",
-]);
-
-export function normalizeWorkload(name) {
-	if (name === undefined || name === null || name === "") return "default";
-	const canonical = String(name);
-	if (!WORKLOADS.includes(canonical)) {
-		throw new Error(
-			`Unknown workload "${name}". Expected one of: ${WORKLOADS.join(", ")}`,
-		);
-	}
-	return canonical;
-}
 
 const LAYERED_CONFIGS = {
 	default: {
@@ -218,10 +202,10 @@ export interface UnsafeRecord {
 				}
 			}
 
-			const isCoreInfraViolator = layer.dir === "core" && l === 3 && i === 0;
-			const isDomainSinkViolator = layer.dir === "domain" && l === 1 && i === 0;
-			const isDomainTypeModule = layer.dir === "domain" && l === 1 && i < domainTypeModules;
-			const isDomainAnyViolator = layer.dir === "domain" && l === 1 && i === 0;
+			const isCoreInfraViolator = layer.name === "core1" && i === 0;
+			const isDomainSinkViolator = layer.name === "domain1" && i === 0;
+			const isDomainTypeModule = layer.name === "domain1" && i < domainTypeModules;
+			const isDomainAnyViolator = layer.name === "domain1" && i === 0;
 
 			if (isCoreInfraViolator) {
 				lines.push(`import { infraOp00 } from "../infra/i00";`);
@@ -628,41 +612,56 @@ export default rule("perf.${r.name}")
 	copyFileSync(path.join(templateRoot, "tsconfig.json"), path.join(outRoot, "tsconfig.json"));
 }
 
-export function generateWorkload(outDir, workloadName = "default") {
-	const canonical = normalizeWorkload(workloadName);
-	const outRoot = path.resolve(outDir);
-	if (canonical === "default" || canonical === "small") {
-		generateLayeredSources(path.join(outRoot, "src"), LAYERED_CONFIGS[canonical]);
-		copyLayeredStaticInputs(outRoot);
-	} else {
-		generateManySmallCatalogHelperWorkload(outRoot);
+function generateLayeredWorkload(outRoot, cfg) {
+	generateLayeredSources(path.join(outRoot, "src"), cfg);
+	copyLayeredStaticInputs(outRoot);
+}
+
+const WORKLOAD_GENERATORS = new Map([
+	["default", (outRoot) => generateLayeredWorkload(outRoot, LAYERED_CONFIGS.default)],
+	["small", (outRoot) => generateLayeredWorkload(outRoot, LAYERED_CONFIGS.small)],
+	["many-small-catalog-helper", generateManySmallCatalogHelperWorkload],
+]);
+
+export const WORKLOADS = Object.freeze([...WORKLOAD_GENERATORS.keys()]);
+export const DEFAULT_WORKLOAD = WORKLOADS[0];
+
+export function normalizeWorkload(name = DEFAULT_WORKLOAD) {
+	const canonical = String(name);
+	if (!WORKLOAD_GENERATORS.has(canonical)) {
+		throw new Error(`Unknown workload "${name}". Expected one of: ${WORKLOADS.join(", ")}`);
 	}
+	return canonical;
+}
+
+export function generateWorkload(outDir, workloadName = DEFAULT_WORKLOAD) {
+	const canonical = normalizeWorkload(workloadName);
+	if (typeof outDir !== "string" || outDir.trim() === "") {
+		throw new Error("A non-empty output directory is required");
+	}
+	const outRoot = path.resolve(outDir);
+	WORKLOAD_GENERATORS.get(canonical)(outRoot);
 	return { workload: canonical, outRoot };
 }
 
 function parseCliArgs(argv) {
-	let outArg = "";
-	let workload = "default";
-	for (let i = 0; i < argv.length; i++) {
-		const arg = argv[i];
-		if (arg === "--workload") {
-			const val = argv[++i];
-			if (val === undefined || val === "" || val.startsWith("-")) {
-				throw new Error("--workload requires a value");
-			}
-			workload = val;
-		} else if (!arg.startsWith("-") && !outArg) {
-			outArg = arg;
-		} else {
-			throw new Error(`Unknown argument: ${arg}`);
-		}
-	}
-	if (!outArg) {
+	const { values, positionals } = parseUtilArgs({
+		args: argv,
+		strict: true,
+		allowPositionals: true,
+		options: {
+			workload: { type: "string", default: DEFAULT_WORKLOAD },
+		},
+	});
+	if (positionals.length !== 1) {
 		throw new Error(
-			"Usage: node testdata/perf/generate.mjs <output-dir> [--workload default|small|many-small-catalog-helper]",
+			`Usage: node testdata/perf/generate.mjs <output-dir> [--workload ${WORKLOADS.join("|")}]`,
 		);
 	}
-	return { outArg, workload };
+	return {
+		outArg: positionals[0],
+		workload: values.workload,
+	};
 }
 
 const isMain =

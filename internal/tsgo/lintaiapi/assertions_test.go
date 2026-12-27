@@ -187,9 +187,9 @@ const branded = 'usr_a1' as SemanticUserId;
 			t.Errorf("direct unresolved parts did not share entity %q: source=%+v nonNull=%+v", unresolvedID, missingSource, missingNonNull)
 		}
 		for label, id := range map[string]string{
-			"Box<Missing>":           partial.Target,
-			`Box<User["missing"]>`:   indexed.Target,
-			"boxOfMissing as User":   partialSource.Source,
+			"Box<Missing>":         partial.Target,
+			`Box<User["missing"]>`: indexed.Target,
+			"boxOfMissing as User": partialSource.Source,
 		} {
 			if id == "" || id == unresolvedID || !types.reachesUnresolved(id) {
 				t.Errorf("%s: id=%q does not reach /unresolved", label, id)
