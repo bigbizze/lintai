@@ -95,9 +95,18 @@ Anti-patterns:
 
 ## Performance: avoid all-pairs closures
 
-Mangle evaluates rules bottom-up. When a rule defines or uses an unrestricted binary transitive closure -- such as `ts.type_contains(T, Inner)`, `ts.calls_reach(A, B)`, `ts.imports_reach(From, To)`, or a custom `scoped_reach(A, B)` over an unfiltered edge relation -- the engine materializes every reachable pair across the entire graph before later clauses filter the result.
+Mangle evaluates rules bottom-up. When a rule defines its own unrestricted binary transitive closure (such as a custom `scoped_reach(A, B)` or `public_child` closure over an unfiltered edge relation), the engine materializes every reachable pair across the whole graph before later clauses filter the result.
 
-On a workspace with `N` nodes in the type or call graph, an unrestricted closure can store up to `N * N` rows, even if the rule only checks a small set of entrypoints or a small set of forbidden targets. Expanded workspace types make the type graph dense, so all-pairs closures over `ts.type_child` or a custom `public_child` relation are a common source of high CPU time and memory use.
+The four TypeScript catalog closures (`ts.imports_reach`, `ts.calls_reach`, `ts.calls_or_refs_reach`, and `ts.type_contains`) are different for bounded lookups. When every use of one of these closures in a rule has a safe endpoint binding and no downstream order-sensitive reduction blocks it, lintai answers lookups on demand over a shared adjacency graph instead of computing all pairs.
+
+All-pairs materialization still happens in two cases:
+
+- **Private closures.** Any rule-defined unrestricted binary closure materializes every reachable pair.
+- **Unbound or ineligible catalog uses.** A rule that scans a catalog closure with both endpoints unbound, places a barrier (such as `lintai.glob`) before the binder, reports the closure directly, or feeds it into an order-sensitive reduction (such as `fn:collect`) keeps shared materialization and computes all pairs.
+
+On a workspace with `N` nodes in the type or call graph, a materialized closure can store up to `N * N` rows, even if the rule only checks a small set of entrypoints or targets. Expanded workspace types make the type graph dense, so all-pairs closures over `ts.type_child` or a custom `public_child` relation are a common source of high CPU time and memory use.
+
+Even when a bounded lookup of a catalog closure runs virtually, propagating a property or reason needs far fewer rows than keeping all `(source, target)` endpoint pairs. Propagating a property stores at most one row per reachable node (and carried column) rather than every endpoint pair, and it also supports custom filtered edges such as `ts.type_child_public`.
 
 Replace an all-pairs-then-filter pattern with one of two one-sided forms:
 
@@ -160,7 +169,7 @@ Seeding by `shell_root(R)` limits derived rows to `|roots| * reachable` instead 
 
 Use an unrestricted binary closure only when a rule genuinely needs both ends unrestricted, such as cycle detection (`reach(A, B), reach(B, A), A != B`) or reporting arbitrary pairs.
 
-When a rule defines or uses an unrestricted binary closure whose external uses all filter only one side or project out an unrestricted side, lintai emits a warning in `engine.Result.Warnings` naming the rule and predicate. `lintai check` prints warnings to stderr without changing the exit code, `lintai serve` logs them, and `lintai test-rules` reports them separately without failing a passing suite. The warning is the same whether or not lintai shared the closure between rules, because sharing computes the pairs once and propagation does not compute them.
+When a rule defines or uses an unrestricted binary closure whose external uses all filter only one side or project out an unrestricted side, lintai emits a warning in `engine.Result.Warnings` naming the rule and predicate. Lintai suppresses this warning only for a catalog closure that the rule's plan selects for virtual evaluation. The warning still fires for unsupported private closures and for rules that keep shared materialization for a catalog closure. `lintai check` prints warnings to stderr without changing the exit code, `lintai serve` logs them, and `lintai test-rules` reports them separately without failing a passing suite. The decision is per rule and per closure, independent of other rules in the run.
 
 ### How lintai orders joins
 
@@ -168,8 +177,9 @@ When you write a non-recursive clause, you can rely on these ordering rules:
 
 - lintai reorders the positive atoms of a non-recursive clause. It never changes results.
 - It does not move atoms across an external predicate such as `lintai.glob`, an equality that calls a function, an aggregate or a transform.
-- Base relations, `facts()` relations, and every demanded eligible producer prelude relation (such as `ts.calls_reach`, `ts.imports_reach`, `ts.site_in_fn`, `ts.module_imports`, and `ts.type_contains`) are materialized before consumer rules plan their private clauses, so all of them are sized relations. Only rule-local derived relations (and ineligible prelude relations) are unsized.
-- If the first atom is an unsized rule-local derived relation, the clause starts there. There are two exceptions: an empty sized relation or a 0-arity relation still moves to the front, and when the order from that start joins a sized relation and later a sized relation with at most one tenth of its estimated cost (row count, divided by 10 per constant argument), the clause starts from the smaller one.
-- If the first atom is a sized relation (a base relation, a `facts()` relation, or an eligible prelude relation), the clause starts from the smallest sized relation in the clause.
+- Base relations, `facts()` relations, and every demanded materialized eligible catalog relation (such as `ts.calls`, `ts.site_in_fn`, `ts.module_imports`, and any catalog closure that kept shared materialization) are materialized before consumer rules plan their private clauses, so all of them are sized relations. Rule-local derived relations, ineligible prelude relations, and virtual catalog closures (`ts.imports_reach`, `ts.calls_reach`, `ts.calls_or_refs_reach`, and `ts.type_contains` when selected for virtual evaluation) have unknown cardinality.
+- For a virtual catalog closure, the planner prefers a connected ordinary atom that binds an endpoint before an unbound graph scan, even when the closure is written first. When costs tie, it prefers a membership check (both endpoints bound) over a one-bound traversal.
+- Otherwise, if the first atom is an unsized rule-local derived relation, the clause starts there. There are two exceptions: an empty sized relation or a 0-arity relation still moves to the front, and when the order from that start joins a sized relation and later a sized relation with at most one tenth of its estimated cost (row count, divided by 10 per constant argument), the clause starts from the smaller one.
+- If the first atom is a sized relation (a base relation, a `facts()` relation, or a materialized catalog relation), the clause starts from the smallest sized relation in the clause.
 - After the start, lintai follows shared variables and evaluates an atom whose arguments are all bound before one that binds new variables. Among fully bound atoms, lintai prefers the check with more bound arguments even when comparing a sized prelude relation against an unsized rule-local relation.
 - To pin the start yourself, write a rule-local derived relation first. When a base relation with a constant argument is the selective one, write it first, for example `ts.type_kind(Inner, /any), contains(T, Inner)`.

@@ -639,8 +639,13 @@ func TestVirtualRuntimeOwnership(t *testing.T) {
 			if err != nil {
 				t.Fatalf("step %s control RefreshAll: %v", step.name, err)
 			}
-			if !reflect.DeepEqual(vRes, cRes) {
+			vCmp, cCmp := vRes, cRes
+			vCmp.Warnings, cCmp.Warnings = nil, nil
+			if !reflect.DeepEqual(vCmp, cCmp) {
 				t.Fatalf("step %s FilesResult mismatch:\nvirt: %+v\nctrl: %+v", step.name, vRes, cRes)
+			}
+			if len(vRes.Warnings) != 0 {
+				t.Fatalf("step %s virtual RefreshAll expected no closure warnings, got %v", step.name, vRes.Warnings)
 			}
 			if !reflect.DeepEqual(cap.unitsRan, step.wantUnits) {
 				t.Fatalf("step %s units ran = %+v, want %+v", step.name, cap.unitsRan, step.wantUnits)

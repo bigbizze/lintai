@@ -69,8 +69,10 @@ type violation struct {
 
 type virtualAttemptEvent struct {
 	ruleID    string
+	attempt   int
 	predicate ast.PredicateSym
 	counters  virtualGraphCounters
+	status    string
 	discarded bool
 	memoPairs int
 }
@@ -231,7 +233,11 @@ func prepareProgram(catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym
 	if perr != nil {
 		return nil, perr
 	}
-	allPairsClosures := analyzeAllPairsClosures(info, strata, predToStratum, reportDecls, expectSyms)
+	var selectedVirtual map[ast.PredicateSym]struct{}
+	if privatePlan != nil {
+		selectedVirtual = privatePlan.virtualPredicates
+	}
+	allPairsClosures := analyzeAllPairsClosures(info, strata, predToStratum, reportDecls, expectSyms, selectedVirtual)
 	return &rulePlan{
 		info: info, strata: strata, predToStratum: predToStratum,
 		private:        privatePlan,
@@ -326,7 +332,17 @@ type evalAttempt struct {
 	views  map[ast.PredicateSym]*virtualGraphView
 }
 
-func emitVirtualAttemptEvents(ruleID string, attempt evalAttempt, discarded bool, cb func(virtualAttemptEvent)) {
+func virtualAttemptStatus(ctx context.Context, evalErr error) string {
+	if (ctx != nil && ctx.Err() != nil) || errors.Is(evalErr, context.Canceled) || errors.Is(evalErr, context.DeadlineExceeded) {
+		return TimingStatusCancelled
+	}
+	if evalErr != nil {
+		return TimingStatusFailed
+	}
+	return TimingStatusCompleted
+}
+
+func emitVirtualAttemptEvents(ruleID string, attemptIdx int, attempt evalAttempt, status string, discarded bool, cb func(virtualAttemptEvent)) {
 	if cb == nil || len(attempt.views) == 0 {
 		return
 	}
@@ -339,8 +355,10 @@ func emitVirtualAttemptEvents(ruleID string, attempt evalAttempt, discarded bool
 	for _, pred := range preds {
 		cb(virtualAttemptEvent{
 			ruleID:    ruleID,
+			attempt:   attemptIdx,
 			predicate: pred,
 			counters:  attempt.views[pred].Counters(),
+			status:    status,
 			discarded: discarded,
 			memoPairs: memoPairs,
 		})
@@ -423,8 +441,10 @@ func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult,
 		isFactLimitError(evalErr) &&
 		(evalFailedDuringRun || attempt.budget.MemoPairs() > 0)
 
+	attemptIdx := 0
 	if shouldRetry {
-		emitVirtualAttemptEvents(params.ruleID, attempt, true, params.onVirtualAttempt)
+		emitVirtualAttemptEvents(params.ruleID, attemptIdx, attempt, virtualAttemptStatus(params.ctx, evalErr), true, params.onVirtualAttempt)
+		attemptIdx++
 		attempt, err = newAttempt()
 		if err != nil {
 			return stratifiedEvalResult{evalDuration: time.Since(evalStart)}, err
@@ -438,8 +458,8 @@ func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult,
 		fallbackDuration = &d
 		reordered = nil
 	}
-	discarded := evalErr != nil || (params.ctx != nil && params.ctx.Err() != nil)
-	emitVirtualAttemptEvents(params.ruleID, attempt, discarded, params.onVirtualAttempt)
+	status := virtualAttemptStatus(params.ctx, evalErr)
+	emitVirtualAttemptEvents(params.ruleID, attemptIdx, attempt, status, status != TimingStatusCompleted, params.onVirtualAttempt)
 
 	evalDuration := time.Since(evalStart)
 	return stratifiedEvalResult{
@@ -525,6 +545,10 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 		virtualPreds = plan.private.virtualPredicates
 	}
 
+	onVirtualAttempt := options.onVirtualAttempt
+	if options.timing != nil {
+		onVirtualAttempt = chainVirtualAttemptTiming(options.timing, options.onVirtualAttempt)
+	}
 	evalRes, evaluationErr := evalStratifiedWithRetry(stratifiedEvalParams{
 		ctx:                options.ctx,
 		ruleID:             options.ruleID,
@@ -539,7 +563,7 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 		disableJoinReorder: options.disableJoinReorder,
 		countRows:          options.timing != nil,
 		beforeEvaluation:   options.beforeEvaluation,
-		onVirtualAttempt:   options.onVirtualAttempt,
+		onVirtualAttempt:   onVirtualAttempt,
 	})
 	if options.timing != nil {
 		options.timing.EvaluationUS = durationUSPtr(evalRes.evalDuration)

@@ -729,14 +729,20 @@ Caveats:
 
 ## 16. Reachability without a closure
 
-`calls_reach`, `calls_or_refs_reach`, `imports_reach` and `type_contains` store one row for each pair of nodes that are connected, so they can have O(nodes²) rows on a large workspace. Do not join a closure with your own target relation:
+A bounded lookup of the four TypeScript catalog closures (`ts.calls_reach`, `ts.calls_or_refs_reach`, `ts.imports_reach`, and `ts.type_contains`) runs virtually on demand instead of computing all pairs. An unbound use of one of those closures, or any private all-pairs closure you write yourself, still stores up to O(nodes^2) pairs on a large workspace.
+
+Even when a bounded lookup runs virtually, propagating a property or reason needs far fewer rows than keeping all endpoint pairs. Do not write a private all-pairs closure and filter it afterward:
 
 ```
+Decl my_reach(A, B).
+my_reach(A, B) :- ts.calls(A, B).
+my_reach(A, C) :- ts.calls(A, B), my_reach(B, C).
+
 Decl slow(Fn).
-slow(Fn) :- ts.calls_reach(Fn, Callee), my_target(Callee).
+slow(Fn) :- my_reach(Fn, Callee), my_target(Callee).
 ```
 
-Propagate backward from the target, one edge at a time:
+Instead, propagate backward from the target, one edge at a time:
 
 ```
 Decl reaches_target(Fn).
@@ -744,7 +750,7 @@ reaches_target(Fn) :- my_target(Fn).
 reaches_target(Fn) :- ts.calls(Fn, Callee), reaches_target(Callee).
 ```
 
-The backward relation has at most one row for each node and target, because it never stores the pairs that do not lead to a target. The second form also includes `Fn` when `Fn` is a target. To exclude that case, require one edge first, as in section 1: `ts.calls(Fn, Callee), reaches_target(Callee)`. Use a closure only when the rule reports both ends of the pair. The prelude predicates `owner_reaches_ambient`, `owner_reaches_ambient_strict`, `owner_reaches_unresolved`, `module_reaches_ambient` and `type_reaches_incomplete` use the backward form.
+Propagating a property stores at most one row per node (and carried reason), instead of keeping every `(Fn, Callee)` endpoint pair. The second form also includes `Fn` when `Fn` is a target. To exclude that case, require one edge first, as in section 1: `ts.calls(Fn, Callee), reaches_target(Callee)`. Use `reachesFrom` or `reachesTarget` from `@lintai/sdk` to generate forward or backward propagation over any binary edge, and `typeReaches` from `@lintai/sdk/ts` for TypeScript types. Use an all-pairs closure only when the rule genuinely needs both endpoints unrestricted. The prelude predicates `owner_reaches_ambient`, `owner_reaches_ambient_strict`, `owner_reaches_unresolved`, `module_reaches_ambient`, and `type_reaches_incomplete` use the backward form.
 
 ## 17. Public API types do not expose infrastructure types
 
@@ -2352,7 +2358,7 @@ List the rules by elapsed time, slowest first:
 jq -r '.rules | sort_by(-.elapsed_us)[] | "\(.elapsed_us / 1000 | floor) ms \(.id) \(.status)"' timings.json
 ```
 
-Then look at the strata of the slowest rule. This entry is from a rule that reports calls from domain code into a sink:
+Then look at the strata of the slowest rule. This entry is from a rule where `ts.calls_reach` kept shared materialization (for example because an unbound use or a barrier before the binder prevented virtual evaluation):
 
 ```json
 {
@@ -2372,7 +2378,7 @@ Then look at the strata of the slowest rule. This entry is from a rule that repo
 Read it as follows:
 
 - The two `shared` strata were computed once across all planned rules that demand them, with a separate `shared[]` entry per catalog SCC unit. Their times are in `shared[].elapsed_us` for `ts.calls/2` and `ts.calls_reach/2`, not in this rule.
-- `ts.calls_reach` has 394,754 rows. It is the all-pairs call closure, so its size grows with the number of reachable function pairs.
+- `ts.calls_reach` has 394,754 rows because this rule materialized the all-pairs call closure. When a rule's lookups of `ts.calls_reach`, `ts.calls_or_refs_reach`, `ts.imports_reach`, or `ts.type_contains` are bounded and eligible for virtual evaluation, the stratum instead reports `"strategy": "virtual"`, `"shared_id": "virtual:..."`, and `"rows": null`, with per-attempt lookup counters in `graph_attempts` and graph build data (`edges`, `build_us`) in `shared[]`.
 - The rule's own stratum took 689 ms to derive one `violation` row. The join planner changed its clause order (`reordered`).
 
-A stratum with many rows and a small result usually means that the rule filters a large closure on one side. lintai prints a one-sided closure warning on stderr when a rule defines or uses a binary closure, including prelude closures such as `ts.calls_reach`, and every use filters or projects one side. Seed the recursion from the filtered side as shown in [Performance: avoid all-pairs closures](rule-design.md#performance-avoid-all-pairs-closures). For a type closure, use the `typeReaches` helper from `@lintai/sdk/ts`. If a rule fails with a fact-limit error, check `fallback_us`: when it is present, the reordered attempt went over `--fact-limit` and the rule was evaluated again in the written order. See [Timing report](api.md#timing-report) for every field.
+A materialized stratum with many rows and a small result usually means that the rule computes an all-pairs closure and filters it on one side. Lintai prints a one-sided closure warning on stderr for private binary closures and for catalog closures that keep shared materialization (the warning is suppressed for closures selected for virtual evaluation). Even for bounded lookups, propagating a property needs far fewer rows than keeping all endpoint pairs. Seed the recursion from the filtered side with `reachesFrom` or `reachesTarget` as shown in [Performance: avoid all-pairs closures](rule-design.md#performance-avoid-all-pairs-closures). For a type closure, use `typeReaches` from `@lintai/sdk/ts`. If a rule fails with a fact-limit error, check `fallback_us` and `graph_attempts`: when `fallback_us` is present, the reordered attempt exceeded `--fact-limit` and the rule retried in written order. See [Timing report](api.md#timing-report) for every field.

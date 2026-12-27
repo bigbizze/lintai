@@ -62,15 +62,15 @@ func TestTimingTransformDerivedCountsExcludeTmpAndIncludeZeroBase(t *testing.T) 
 	if got == nil {
 		t.Fatal("timing report was not emitted")
 	}
-	if got.Version != 2 || !got.Complete {
+	if got.Version != 3 || !got.Complete {
 		t.Fatalf("unexpected header: version=%d complete=%v", got.Version, got.Complete)
 	}
 	if got.PrepareUS == nil || got.CollectUS == nil || got.DispatchUS == nil {
 		t.Fatalf("expected non-nil phase durations: %+v", got)
 	}
 	wantBase := []PredicateTiming{
-		{Name: "catalog.item", Arity: 2, Rows: 3},
-		{Name: "empty.item", Arity: 2, Rows: 0},
+		{Name: "catalog.item", Arity: 2, Rows: intPtr(3)},
+		{Name: "empty.item", Arity: 2, Rows: intPtr(0)},
 	}
 	if !reflect.DeepEqual(got.Base, wantBase) {
 		t.Fatalf("base = %+v, want %+v", got.Base, wantBase)
@@ -100,7 +100,10 @@ func TestTimingTransformDerivedCountsExcludeTmpAndIncludeZeroBase(t *testing.T) 
 			if strings.HasSuffix(pred.Name, ast.InternalPredicateSuffix) {
 				t.Fatalf("internal predicate leaked into timings: %+v", pred)
 			}
-			gotRows[fmt.Sprintf("%s/%d", pred.Name, pred.Arity)] = pred.Rows
+			if pred.Rows == nil {
+				t.Fatalf("ordinary predicate has nil rows: %+v", pred)
+			}
+			gotRows[fmt.Sprintf("%s/%d", pred.Name, pred.Arity)] = *pred.Rows
 		}
 	}
 	wantRows := map[string]int{
@@ -119,7 +122,7 @@ func TestTimingTransformDerivedCountsExcludeTmpAndIncludeZeroBase(t *testing.T) 
 	if strings.Contains(string(raw), ast.InternalPredicateSuffix) {
 		t.Fatalf("serialized report mentions internal suffix: %s", raw)
 	}
-	if strings.Contains(string(raw), `"fallback_us"`) || strings.Contains(string(raw), `"shared_id"`) {
+	if strings.Contains(string(raw), `"fallback_us"`) || strings.Contains(string(raw), `"shared_id"`) || strings.Contains(string(raw), `"graph_attempts"`) {
 		t.Fatalf("optional fields should be omitted: %s", raw)
 	}
 
@@ -177,8 +180,8 @@ func TestTimingMultiPredicateMutuallyRecursiveStratum(t *testing.T) {
 		t.Fatalf("expected a multi-predicate stratum, got: %+v", got.Rules[0].Strata)
 	}
 	wantPreds := []PredicateTiming{
-		{Name: "even_reach", Arity: 2, Rows: 1},
-		{Name: "odd_reach", Arity: 2, Rows: 2},
+		{Name: "even_reach", Arity: 2, Rows: intPtr(1)},
+		{Name: "odd_reach", Arity: 2, Rows: intPtr(2)},
 	}
 	if !reflect.DeepEqual(mutual.Predicates, wantPreds) {
 		t.Fatalf("stratum predicates = %+v, want %+v", mutual.Predicates, wantPreds)
@@ -395,5 +398,211 @@ func TestTimingParallelJobsSortedAndIsolated(t *testing.T) {
 		if got.Rules[i].ElapsedUS == nil || got.Rules[i].EvaluationUS == nil {
 			t.Fatalf("rule[%d] missing durations: %+v", i, got.Rules[i])
 		}
+	}
+}
+
+func TestTimingV3VirtualAndOrdinaryJSONShape(t *testing.T) {
+	nodes := []string{"a", "b", "c", "d"}
+	edges := [][2]string{{"a", "b"}, {"b", "c"}, {"c", "d"}}
+	prod := makeTSVirtualProducer(t, true, edges, nodes, nil, "")
+	root := buildTSRulePack(t, map[string]string{
+		"ord.ts": makeTSRuleSource("v3.ordinary", ``, `
+			Decl violation(A, B).
+			violation(A, B) :- ts.calls(A, B).
+		`, "violation", "", `(row) => row.A + "->" + row.B`),
+		"virt.ts": makeRootReachRule("v3.virtual", "ts:a", ""),
+	})
+
+	session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1}, prod)
+	session.hooks.enableVirtualReachability = true
+	var got *TimingReport
+	res, err := session.Check(WithTimingSink(context.Background(), func(report TimingReport) {
+		copied := report
+		got = &copied
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Diagnostics) != 6 {
+		t.Fatalf("got %d diagnostics, want 6: %+v", len(res.Diagnostics), res.Diagnostics)
+	}
+	if got == nil {
+		t.Fatal("timing report was not emitted")
+	}
+
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("timing v3 report: %s", raw)
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal timing JSON: %v", err)
+	}
+	if decoded["version"] != float64(3) || decoded["complete"] != true {
+		t.Fatalf("unexpected header: %s", raw)
+	}
+
+	sharedList, ok := decoded["shared"].([]any)
+	if !ok || len(sharedList) != 2 {
+		t.Fatalf("expected 2 shared entries, got %s", raw)
+	}
+	sharedByID := make(map[string]map[string]any, len(sharedList))
+	for _, item := range sharedList {
+		m := item.(map[string]any)
+		sharedByID[m["id"].(string)] = m
+	}
+
+	ordShared := sharedByID["ts.calls/2"]
+	if ordShared == nil {
+		t.Fatalf("missing ordinary shared ts.calls/2: %s", raw)
+	}
+	if ordShared["rows"] != float64(3) {
+		t.Fatalf("ordinary shared rows = %v, want 3", ordShared["rows"])
+	}
+	if _, hasEdges := ordShared["edges"]; hasEdges {
+		t.Fatalf("ordinary shared entry must omit edges: %v", ordShared)
+	}
+	if _, hasBuild := ordShared["build_us"]; hasBuild {
+		t.Fatalf("ordinary shared entry must omit build_us: %v", ordShared)
+	}
+	ordPred := ordShared["predicates"].([]any)[0].(map[string]any)
+	if ordPred["rows"] != float64(3) {
+		t.Fatalf("ordinary shared predicate rows = %v, want 3", ordPred["rows"])
+	}
+
+	virtShared := sharedByID["virtual:ts.calls_reach/2"]
+	if virtShared == nil {
+		t.Fatalf("missing virtual shared entry: %s", raw)
+	}
+	if v, exists := virtShared["rows"]; !exists || v != nil {
+		t.Fatalf("virtual shared rows = %v (exists=%v), want null", v, exists)
+	}
+	if virtShared["edges"] != float64(3) {
+		t.Fatalf("virtual shared edges = %v, want 3", virtShared["edges"])
+	}
+	if buildUS, ok := virtShared["build_us"].(float64); !ok || buildUS < 0 {
+		t.Fatalf("virtual shared build_us = %v, want non-negative number", virtShared["build_us"])
+	}
+	virtPred := virtShared["predicates"].([]any)[0].(map[string]any)
+	if v, exists := virtPred["rows"]; !exists || v != nil {
+		t.Fatalf("virtual shared predicate rows = %v (exists=%v), want null", v, exists)
+	}
+
+	rulesList := decoded["rules"].([]any)
+	rulesByID := make(map[string]map[string]any, len(rulesList))
+	for _, item := range rulesList {
+		m := item.(map[string]any)
+		rulesByID[m["id"].(string)] = m
+	}
+
+	ordRule := rulesByID["v3.ordinary"]
+	if _, hasGA := ordRule["graph_attempts"]; hasGA {
+		t.Fatalf("ordinary rule must omit graph_attempts: %v", ordRule)
+	}
+
+	virtRule := rulesByID["v3.virtual"]
+	var foundVirtStratum bool
+	for _, item := range virtRule["strata"].([]any) {
+		st := item.(map[string]any)
+		if st["strategy"] != TimingStrategyVirtual {
+			continue
+		}
+		foundVirtStratum = true
+		if st["shared_id"] != "virtual:ts.calls_reach/2" || st["elapsed_us"] != nil || st["recursive"] != true {
+			t.Fatalf("unexpected virtual stratum: %v", st)
+		}
+		sp := st["predicates"].([]any)[0].(map[string]any)
+		if sp["name"] != "ts.calls_reach" || sp["arity"] != float64(2) || sp["rows"] != nil {
+			t.Fatalf("unexpected virtual stratum predicate: %v", sp)
+		}
+	}
+	if !foundVirtStratum {
+		t.Fatalf("virtual rule missing virtual stratum: %v", virtRule["strata"])
+	}
+
+	attempts, ok := virtRule["graph_attempts"].([]any)
+	if !ok || len(attempts) != 1 {
+		t.Fatalf("expected 1 graph_attempt on virtual rule, got %v", virtRule["graph_attempts"])
+	}
+	att := attempts[0].(map[string]any)
+	if att["status"] != TimingStatusCompleted || att["discarded"] != false {
+		t.Fatalf("unexpected graph_attempt header: %v", att)
+	}
+	graphs := att["graphs"].([]any)
+	if len(graphs) != 1 {
+		t.Fatalf("expected 1 graph entry, got %v", graphs)
+	}
+	g := graphs[0].(map[string]any)
+	if g["name"] != "ts.calls_reach" ||
+		g["membership"] != float64(0) ||
+		g["forward"] != float64(1) ||
+		g["reverse"] != float64(0) ||
+		g["unbound"] != float64(0) ||
+		g["memo_pairs"] != float64(3) ||
+		g["traversals"] != float64(1) ||
+		g["edges_inspected"] != float64(3) ||
+		g["cache_hits"] != float64(0) {
+		t.Fatalf("unexpected graph counters: %v", g)
+	}
+}
+
+func TestTimingV3VirtualRetryRetainsFailedAttemptCounters(t *testing.T) {
+	nodes, edges := makeRetryGraphData()
+	prod := makeTSVirtualProducer(t, false, edges, nodes, nil, "")
+	root := buildTSRulePack(t, map[string]string{
+		"retry.ts": makeTargetRetryRule("v3.retry", ""),
+	})
+
+	session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: 10}, prod)
+	session.hooks.enableVirtualReachability = true
+	var got *TimingReport
+	res, err := session.Check(WithTimingSink(context.Background(), func(report TimingReport) {
+		copied := report
+		got = &copied
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Diagnostics) != 2 {
+		t.Fatalf("got %d diagnostics, want 2: %+v", len(res.Diagnostics), res.Diagnostics)
+	}
+	if got == nil || len(got.Rules) != 1 {
+		t.Fatalf("unexpected timing report: %+v", got)
+	}
+	rule := got.Rules[0]
+	if rule.Status != TimingStatusCompleted || rule.FallbackUS == nil {
+		t.Fatalf("expected completed rule with fallback_us, got %+v", rule)
+	}
+	if len(rule.GraphAttempts) != 2 {
+		t.Fatalf("expected 2 graph_attempts in execution order, got %+v", rule.GraphAttempts)
+	}
+	first := rule.GraphAttempts[0]
+	if first.Status != TimingStatusFailed || !first.Discarded || len(first.Graphs) != 1 {
+		t.Fatalf("first attempt = %+v, want failed discarded with 1 graph", first)
+	}
+	g0 := first.Graphs[0]
+	if g0.Name != "ts.calls_reach" || g0.Forward == 0 || g0.MemoPairs == 0 || g0.Traversals == 0 || g0.EdgesInspected == 0 {
+		t.Fatalf("failed first attempt must retain counters: %+v", g0)
+	}
+	second := rule.GraphAttempts[1]
+	if second.Status != TimingStatusCompleted || second.Discarded || len(second.Graphs) != 1 {
+		t.Fatalf("second attempt = %+v, want completed kept with 1 graph", second)
+	}
+	g1 := second.Graphs[0]
+	if g1.Name != "ts.calls_reach" || g1.Reverse == 0 || g1.Forward != 0 || g1.MemoPairs == 0 {
+		t.Fatalf("unexpected retry counters: %+v", g1)
+	}
+	var foundVirt, foundOrig bool
+	for _, s := range rule.Strata {
+		if s.Strategy == TimingStrategyVirtual && s.SharedID == "virtual:ts.calls_reach/2" && len(s.Predicates) == 1 && s.Predicates[0].Rows == nil {
+			foundVirt = true
+		}
+		if s.Strategy == TimingStrategyOriginal && len(s.Predicates) == 1 && s.Predicates[0].Name == "violation" {
+			foundOrig = true
+		}
+	}
+	if !foundVirt || !foundOrig {
+		t.Fatalf("retried rule must preserve virtual stratum and mark retried private stratum original: %+v", rule.Strata)
 	}
 }
