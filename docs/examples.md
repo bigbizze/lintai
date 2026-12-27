@@ -2358,27 +2358,36 @@ List the rules by elapsed time, slowest first:
 jq -r '.rules | sort_by(-.elapsed_us)[] | "\(.elapsed_us / 1000 | floor) ms \(.id) \(.status)"' timings.json
 ```
 
-Then look at the strata of the slowest rule. This entry is from a rule where `ts.calls_reach` kept shared materialization (for example because an unbound use or a barrier before the binder prevented virtual evaluation):
+Then look at the strata and graph counters of the slowest rule. This entry is from `perf.calls-domain-no-sink` on the default generated workload (`testdata/perf/generate.mjs`):
 
 ```json
 {
   "id": "perf.calls-domain-no-sink",
   "path": "rules/calls-domain-no-sink.ts",
   "status": "completed",
-  "elapsed_us": 749114,
-  "evaluation_us": 689071,
+  "elapsed_us": 733388,
+  "evaluation_us": 676851,
   "strata": [
     {"predicates": [{"name": "ts.calls", "arity": 2, "rows": 15003}], "elapsed_us": null, "strategy": "shared", "shared_id": "ts.calls/2", "recursive": false},
-    {"predicates": [{"name": "ts.calls_reach", "arity": 2, "rows": 394754}], "elapsed_us": null, "strategy": "shared", "shared_id": "ts.calls_reach/2", "recursive": true},
-    {"predicates": [{"name": "violation", "arity": 5, "rows": 1}], "elapsed_us": 689052, "strategy": "reordered", "recursive": false}
+    {"predicates": [{"name": "ts.calls_reach", "arity": 2, "rows": null}], "elapsed_us": null, "strategy": "virtual", "shared_id": "virtual:ts.calls_reach/2", "recursive": true},
+    {"predicates": [{"name": "violation", "arity": 5, "rows": 1}], "elapsed_us": 676828, "strategy": "reordered", "recursive": false}
+  ],
+  "graph_attempts": [
+    {
+      "status": "completed",
+      "discarded": false,
+      "graphs": [
+        {"name": "ts.calls_reach", "membership": 0, "forward": 680, "reverse": 0, "unbound": 0, "memo_pairs": 168697, "traversals": 672, "edges_inspected": 826697, "cache_hits": 0}
+      ]
+    }
   ]
 }
 ```
 
 Read it as follows:
 
-- The two `shared` strata were computed once across all planned rules that demand them, with a separate `shared[]` entry per catalog SCC unit. Their times are in `shared[].elapsed_us` for `ts.calls/2` and `ts.calls_reach/2`, not in this rule.
-- `ts.calls_reach` has 394,754 rows because this rule materialized the all-pairs call closure. When a rule's lookups of `ts.calls_reach`, `ts.calls_or_refs_reach`, `ts.imports_reach`, or `ts.type_contains` are bounded and eligible for virtual evaluation, the stratum instead reports `"strategy": "virtual"`, `"shared_id": "virtual:..."`, and `"rows": null`, with per-attempt lookup counters in `graph_attempts` and graph build data (`edges`, `build_us`) in `shared[]`.
-- The rule's own stratum took 689 ms to derive one `violation` row. The join planner changed its clause order (`reordered`).
+- `ts.calls` used `"strategy": "shared"` with 15,003 rows, computed once across all planned rules that demand it. Its duration is in `shared[]` under `"ts.calls/2"`.
+- `ts.calls_reach` used `"strategy": "virtual"` with `"rows": null` and `"shared_id": "virtual:ts.calls_reach/2"`. Its shared graph build (`"edges": 15003` and `"build_us"`) is in `shared[]`.
+- In `graph_attempts`, the rule ran 680 forward lookups and 672 traversals, memoizing 168,697 pairs and inspecting 826,697 edges to derive 1 `violation` row. The rule's own stratum took 677 ms with join reordering (`reordered`).
 
-A materialized stratum with many rows and a small result usually means that the rule computes an all-pairs closure and filters it on one side. Lintai prints a one-sided closure warning on stderr for private binary closures and for catalog closures that keep shared materialization (the warning is suppressed for closures selected for virtual evaluation). Even for bounded lookups, propagating a property needs far fewer rows than keeping all endpoint pairs. Seed the recursion from the filtered side with `reachesFrom` or `reachesTarget` as shown in [Performance: avoid all-pairs closures](rule-design.md#performance-avoid-all-pairs-closures). For a type closure, use `typeReaches` from `@lintai/sdk/ts`. If a rule fails with a fact-limit error, check `fallback_us` and `graph_attempts`: when `fallback_us` is present, the reordered attempt exceeded `--fact-limit` and the rule retried in written order. See [Timing report](api.md#timing-report) for every field.
+Many `memo_pairs` or a large materialized stratum for a small result usually means the rule searches from a broad side or computes an all-pairs closure. Lintai prints a one-sided closure warning on stderr for private binary closures and for catalog closures that keep shared materialization (the warning is suppressed for closures selected for virtual evaluation). Even when a bounded lookup runs virtually, propagating a property backward from a small target set needs far fewer rows than searching all `(caller, callee)` pairs from hundreds of roots. Seed the recursion from the small side with `reachesFrom` or `reachesTarget` as shown in [Performance: avoid all-pairs closures](rule-design.md#performance-avoid-all-pairs-closures). For a type closure, use `typeReaches` from `@lintai/sdk/ts`. If a rule fails with a fact-limit error, check `fallback_us` and `graph_attempts`: when `fallback_us` is present, the reordered attempt exceeded `--fact-limit` and the rule retried in written order. With `--explain`, `explain_us`, `proof_graphs`, and `partial_graph_proofs` report proof work separately. See [Timing report](api.md#timing-report) for every field.

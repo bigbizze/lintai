@@ -682,15 +682,22 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 		} else {
 			proofStore = store
 		}
-		if options.proofStats != nil {
+		if options.proofStats != nil || options.timing != nil {
 			defer func() {
-				options.proofStats.partialProofs = partialProofs
-				options.proofStats.explainDuration = explainDuration
+				stats := options.proofStats
+				if stats == nil {
+					stats = &virtualProofStats{}
+				}
+				stats.partialProofs = partialProofs
+				stats.explainDuration = explainDuration
 				if len(proofViews) > 0 {
-					options.proofStats.graphs = make(map[ast.PredicateSym]virtualGraphCounters, len(proofViews))
+					stats.graphs = make(map[ast.PredicateSym]virtualGraphCounters, len(proofViews))
 					for pred, view := range proofViews {
-						options.proofStats.graphs[pred] = view.Counters()
+						stats.graphs[pred] = view.Counters()
 					}
+				}
+				if options.timing != nil {
+					options.timing.setProofStats(*stats)
 				}
 			}()
 		}

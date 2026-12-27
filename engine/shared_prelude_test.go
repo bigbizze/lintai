@@ -859,8 +859,13 @@ func TestSharedPreludeOutputParityWithReferencePath(t *testing.T) {
 	for _, workers := range []int{1, 4} {
 		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
 			gotRes, gotInfo, gotEvidence := run(workers, false)
-			if !reflect.DeepEqual(gotRes, refRes) {
+			gotCmp, refCmp := gotRes, refRes
+			gotCmp.Warnings, refCmp.Warnings = nil, nil
+			if !reflect.DeepEqual(gotCmp, refCmp) {
 				t.Fatalf("Result differs from reference (workers=%d):\ngot:  %+v\nwant: %+v", workers, gotRes, refRes)
+			}
+			if len(gotRes.Warnings) != 0 {
+				t.Fatalf("expected virtual closure warnings to be suppressed (workers=%d), got %v", workers, gotRes.Warnings)
 			}
 			if !reflect.DeepEqual(gotInfo.coverage, refInfo.coverage) {
 				t.Fatalf("coverage differs: got=%+v want=%+v", gotInfo.coverage, refInfo.coverage)

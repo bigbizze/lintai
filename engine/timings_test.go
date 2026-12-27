@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -122,7 +123,12 @@ func TestTimingTransformDerivedCountsExcludeTmpAndIncludeZeroBase(t *testing.T) 
 	if strings.Contains(string(raw), ast.InternalPredicateSuffix) {
 		t.Fatalf("serialized report mentions internal suffix: %s", raw)
 	}
-	if strings.Contains(string(raw), `"fallback_us"`) || strings.Contains(string(raw), `"shared_id"`) || strings.Contains(string(raw), `"graph_attempts"`) {
+	if strings.Contains(string(raw), `"fallback_us"`) ||
+		strings.Contains(string(raw), `"shared_id"`) ||
+		strings.Contains(string(raw), `"graph_attempts"`) ||
+		strings.Contains(string(raw), `"explain_us"`) ||
+		strings.Contains(string(raw), `"proof_graphs"`) ||
+		strings.Contains(string(raw), `"partial_graph_proofs"`) {
 		t.Fatalf("optional fields should be omitted: %s", raw)
 	}
 
@@ -414,7 +420,6 @@ func TestTimingV3VirtualAndOrdinaryJSONShape(t *testing.T) {
 	})
 
 	session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1}, prod)
-	session.hooks.enableVirtualReachability = true
 	var got *TimingReport
 	res, err := session.Check(WithTimingSink(context.Background(), func(report TimingReport) {
 		copied := report
@@ -555,7 +560,6 @@ func TestTimingV3VirtualRetryRetainsFailedAttemptCounters(t *testing.T) {
 	})
 
 	session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: 10}, prod)
-	session.hooks.enableVirtualReachability = true
 	var got *TimingReport
 	res, err := session.Check(WithTimingSink(context.Background(), func(report TimingReport) {
 		copied := report
@@ -604,5 +608,134 @@ func TestTimingV3VirtualRetryRetainsFailedAttemptCounters(t *testing.T) {
 	}
 	if !foundVirt || !foundOrig {
 		t.Fatalf("retried rule must preserve virtual stratum and mark retried private stratum original: %+v", rule.Strata)
+	}
+}
+
+func TestTimingV3ProofFieldsCompleteAndPartial(t *testing.T) {
+	// Base edge store (C=0):
+	// Complete proof path: a -> b (direct edge, 1 memo pair <= L=10).
+	// Partial proof path:  big_src -> m1 -> m2 -> dst, with 20 extra predecessors
+	// p00..p19 -> dst so reverse proof search from dst exceeds L=10 while forward
+	// evaluation from {a, big_src} charges only M=4 pairs.
+	nodes := []string{"a", "b", "big_src", "m1", "m2", "dst"}
+	edges := [][2]string{{"a", "b"}, {"big_src", "m1"}, {"m1", "m2"}, {"m2", "dst"}}
+	for i := range 20 {
+		p := fmt.Sprintf("p%02d", i)
+		nodes = append(nodes, p)
+		edges = append(edges, [2]string{p, "dst"})
+	}
+	prod := makeTSVirtualProducer(t, false, edges, nodes, nil, "")
+	root := buildTSRulePack(t, map[string]string{
+		"proof.ts": makeTSRuleSource("v3.proof",
+			`{ pair: [["ts:a", "0_complete", "ts:b"], ["ts:big_src", "1_partial", "ts:dst"]] }`,
+			`
+				Decl pair(A, Label, B) descr [extensional()].
+				Decl violation(A, Label, B).
+				violation(A, Label, B) :- pair(A, Label, B), ts.calls_reach(A, B).
+			`,
+			"violation", "", `(row) => row.Label + ":" + row.A + "->" + row.B`,
+		),
+	})
+
+	run := func(explain bool) (Result, TimingReport) {
+		session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: 10, Explain: explain}, prod)
+		var report *TimingReport
+		res, err := session.Check(WithTimingSink(context.Background(), func(r TimingReport) {
+			copied := r
+			report = &copied
+		}))
+		if err != nil {
+			t.Fatalf("explain=%v Check: %v", explain, err)
+		}
+		if report == nil {
+			t.Fatalf("explain=%v timing report missing", explain)
+		}
+		return res, *report
+	}
+
+	noExplainRes, noExplainRep := run(false)
+	explainRes, explainRep := run(true)
+
+	if len(noExplainRes.Diagnostics) != 2 || len(explainRes.Diagnostics) != 2 {
+		t.Fatalf("unexpected diagnostics counts: noExplain=%d explain=%d", len(noExplainRes.Diagnostics), len(explainRes.Diagnostics))
+	}
+	var completeFound, partialFound bool
+	for _, d := range explainRes.Diagnostics {
+		switch {
+		case strings.HasPrefix(d.Message, "0_complete:"):
+			completeFound = true
+			if len(d.Explanation) <= 2 || !strings.Contains(strings.Join(d.Explanation, "\n"), "ts.calls_reach(") {
+				t.Fatalf("expected complete proof for 0_complete, got %q", d.Explanation)
+			}
+		case strings.HasPrefix(d.Message, "1_partial:"):
+			partialFound = true
+			if len(d.Explanation) != 2 || d.Explanation[1] != partialGraphProofBudgetMarker {
+				t.Fatalf("expected partial proof marker for 1_partial, got %q", d.Explanation)
+			}
+		}
+	}
+	if !completeFound || !partialFound {
+		t.Fatalf("expected one complete and one partial proof, got %+v", explainRes.Diagnostics)
+	}
+
+	noExplainRaw, err := json.Marshal(noExplainRep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{`"explain_us"`, `"proof_graphs"`, `"partial_graph_proofs"`} {
+		if strings.Contains(string(noExplainRaw), field) {
+			t.Fatalf("non-explain report must omit %s: %s", field, noExplainRaw)
+		}
+	}
+
+	explainRaw, err := json.Marshal(explainRep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("timing v3 explain report: %s", explainRaw)
+
+	var decoded map[string]any
+	if err := json.Unmarshal(explainRaw, &decoded); err != nil {
+		t.Fatalf("unmarshal explain timing JSON: %v", err)
+	}
+	ruleObj := decoded["rules"].([]any)[0].(map[string]any)
+	if explainUS, ok := ruleObj["explain_us"].(float64); !ok || explainUS < 0 {
+		t.Fatalf("explain_us = %v, want non-negative number", ruleObj["explain_us"])
+	}
+	if ruleObj["partial_graph_proofs"] != float64(1) {
+		t.Fatalf("partial_graph_proofs = %v, want 1", ruleObj["partial_graph_proofs"])
+	}
+	proofGraphs, ok := ruleObj["proof_graphs"].([]any)
+	if !ok || len(proofGraphs) != 1 {
+		t.Fatalf("proof_graphs = %v, want 1 entry", ruleObj["proof_graphs"])
+	}
+	pg := proofGraphs[0].(map[string]any)
+	for _, key := range []string{"name", "membership", "forward", "reverse", "unbound", "memo_pairs", "traversals", "edges_inspected", "cache_hits"} {
+		if _, exists := pg[key]; !exists {
+			t.Fatalf("proof_graphs[0] missing key %q: %v", key, pg)
+		}
+	}
+	if pg["name"] != "ts.calls_reach" || pg["memo_pairs"] != float64(10) {
+		t.Fatalf("unexpected proof_graphs[0]: %v", pg)
+	}
+
+	if !reflect.DeepEqual(explainRep.Rules[0].GraphAttempts, noExplainRep.Rules[0].GraphAttempts) {
+		t.Fatalf("graph_attempts differed with --explain:\nexplain:    %+v\nno-explain: %+v", explainRep.Rules[0].GraphAttempts, noExplainRep.Rules[0].GraphAttempts)
+	}
+	if len(explainRep.Shared) != 1 || explainRep.Shared[0].Rows != nil {
+		t.Fatalf("virtual shared rows must remain null with --explain: %+v", explainRep.Shared)
+	}
+	zeroStrataDurations := func(strata []StratumTiming) []StratumTiming {
+		out := slices.Clone(strata)
+		z := int64(0)
+		for i := range out {
+			if out[i].ElapsedUS != nil {
+				out[i].ElapsedUS = &z
+			}
+		}
+		return out
+	}
+	if !reflect.DeepEqual(zeroStrataDurations(explainRep.Rules[0].Strata), zeroStrataDurations(noExplainRep.Rules[0].Strata)) {
+		t.Fatalf("strata differed with --explain:\nexplain:    %+v\nno-explain: %+v", explainRep.Rules[0].Strata, noExplainRep.Rules[0].Strata)
 	}
 }

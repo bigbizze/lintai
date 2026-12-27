@@ -50,14 +50,17 @@ type PredicateTiming struct {
 // RuleTiming records elapsed durations and stratum statistics for one planned
 // rule job.
 type RuleTiming struct {
-	ID            string               `json:"id"`
-	Path          string               `json:"path"`
-	Status        string               `json:"status"`
-	ElapsedUS     *int64               `json:"elapsed_us"`
-	EvaluationUS  *int64               `json:"evaluation_us"`
-	FallbackUS    *int64               `json:"fallback_us,omitempty"`
-	Strata        []StratumTiming      `json:"strata"`
-	GraphAttempts []GraphAttemptTiming `json:"graph_attempts,omitempty"`
+	ID                 string                `json:"id"`
+	Path               string                `json:"path"`
+	Status             string                `json:"status"`
+	ElapsedUS          *int64                `json:"elapsed_us"`
+	EvaluationUS       *int64                `json:"evaluation_us"`
+	ExplainUS          *int64                `json:"explain_us,omitempty"`
+	FallbackUS         *int64                `json:"fallback_us,omitempty"`
+	Strata             []StratumTiming       `json:"strata"`
+	GraphAttempts      []GraphAttemptTiming  `json:"graph_attempts,omitempty"`
+	ProofGraphs        []GraphCountersTiming `json:"proof_graphs,omitempty"`
+	PartialGraphProofs *int                  `json:"partial_graph_proofs,omitempty"`
 }
 
 // GraphAttemptTiming records virtual graph lookup counters for one evaluation
@@ -230,6 +233,38 @@ func durationUSPtr(d time.Duration) *int64 {
 	return &us
 }
 
+func newGraphCountersTiming(pred ast.PredicateSym, c virtualGraphCounters) GraphCountersTiming {
+	return GraphCountersTiming{
+		Name:           pred.Symbol,
+		Membership:     c.Membership,
+		Forward:        c.Forward,
+		Reverse:        c.Reverse,
+		Unbound:        c.Unbound,
+		MemoPairs:      c.MemoPairs,
+		Traversals:     c.Traversals,
+		EdgesInspected: c.EdgesInspected,
+		CacheHits:      c.CacheHits,
+	}
+}
+
+func (rt *RuleTiming) setProofStats(stats virtualProofStats) {
+	rt.ExplainUS = durationUSPtr(stats.explainDuration)
+	if len(stats.graphs) == 0 {
+		return
+	}
+	preds := make([]ast.PredicateSym, 0, len(stats.graphs))
+	for pred := range stats.graphs {
+		preds = append(preds, pred)
+	}
+	slices.SortFunc(preds, comparePredicateSym)
+	graphs := make([]GraphCountersTiming, len(preds))
+	for i, pred := range preds {
+		graphs[i] = newGraphCountersTiming(pred, stats.graphs[pred])
+	}
+	rt.ProofGraphs = graphs
+	rt.PartialGraphProofs = intPtr(stats.partialProofs)
+}
+
 func chainVirtualAttemptTiming(timing *RuleTiming, next func(virtualAttemptEvent)) func(virtualAttemptEvent) {
 	lastAttempt := -1
 	return func(ev virtualAttemptEvent) {
@@ -242,17 +277,7 @@ func chainVirtualAttemptTiming(timing *RuleTiming, next func(virtualAttemptEvent
 			lastAttempt = ev.attempt
 		}
 		curr := &timing.GraphAttempts[len(timing.GraphAttempts)-1]
-		curr.Graphs = append(curr.Graphs, GraphCountersTiming{
-			Name:           ev.predicate.Symbol,
-			Membership:     ev.counters.Membership,
-			Forward:        ev.counters.Forward,
-			Reverse:        ev.counters.Reverse,
-			Unbound:        ev.counters.Unbound,
-			MemoPairs:      ev.counters.MemoPairs,
-			Traversals:     ev.counters.Traversals,
-			EdgesInspected: ev.counters.EdgesInspected,
-			CacheHits:      ev.counters.CacheHits,
-		})
+		curr.Graphs = append(curr.Graphs, newGraphCountersTiming(ev.predicate, ev.counters))
 		if next != nil {
 			next(ev)
 		}

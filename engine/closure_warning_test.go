@@ -527,7 +527,7 @@ export default rule("test.single-fn-warning").version(1).program(dl`+"`"+`
 	target(Fn) :- ts.fn(Fn, _, "only").
 
 	Decl violation(Fn).
-	violation(Fn) :- ts.calls_reach(Fn, Target), target(Target).
+	violation(Fn) :- ts.calls_reach(Fn, Target), lintai.glob(Fn, "*"), target(Target).
 `+"`"+`).report("violation").message(() => "reaches only");
 `)
 	if len(result.Diagnostics) != 0 {
@@ -709,35 +709,40 @@ export default rule("warn.mixed-private").version(1).program(dl`+"`"+`
 `),
 	}
 
-	session := openTestSession(t, Config{
-		WorkspaceRoot: testpack.Build(t, repoRoot, root, rulePaths...),
-	}, typescript.New(typescript.Options{Files: typescript.FileScopeWalk}))
-	session.hooks.enableVirtualReachability = true
-
-	var report *TimingReport
-	result, err := session.Check(WithTimingSink(t.Context(), func(r TimingReport) {
-		copied := r
-		report = &copied
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if report == nil {
-		t.Fatal("expected timing report")
-	}
+	builtRoot := testpack.Build(t, repoRoot, root, rulePaths...)
 	wantWarnings := []string{
 		formatAllPairsClosureWarning("warn.materialized", "ts.calls_reach"),
 		formatAllPairsClosureWarning("warn.mixed-private", "local_reach"),
 	}
-	if !slices.Equal(result.Warnings, wantWarnings) {
-		t.Fatalf("warnings =\n%v\nwant:\n%v", result.Warnings, wantWarnings)
-	}
+	for _, explain := range []bool{false, true} {
+		t.Run(fmt.Sprintf("explain=%v", explain), func(t *testing.T) {
+			session := openTestSession(t, Config{
+				WorkspaceRoot: builtRoot,
+				Explain:       explain,
+			}, typescript.New(typescript.Options{Files: typescript.FileScopeWalk}))
 
-	sharedIDs := make([]string, len(report.Shared))
-	for i, s := range report.Shared {
-		sharedIDs[i] = s.ID
-	}
-	if !slices.Contains(sharedIDs, "virtual:ts.calls_reach/2") || !slices.Contains(sharedIDs, "ts.calls_reach/2") {
-		t.Fatalf("expected both virtual and materialized ts.calls_reach units, got %v", sharedIDs)
+			var report *TimingReport
+			result, err := session.Check(WithTimingSink(t.Context(), func(r TimingReport) {
+				copied := r
+				report = &copied
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if report == nil {
+				t.Fatal("expected timing report")
+			}
+			if !slices.Equal(result.Warnings, wantWarnings) {
+				t.Fatalf("warnings =\n%v\nwant:\n%v", result.Warnings, wantWarnings)
+			}
+
+			sharedIDs := make([]string, len(report.Shared))
+			for i, s := range report.Shared {
+				sharedIDs[i] = s.ID
+			}
+			if !slices.Contains(sharedIDs, "virtual:ts.calls_reach/2") || !slices.Contains(sharedIDs, "ts.calls_reach/2") {
+				t.Fatalf("expected both virtual and materialized ts.calls_reach units, got %v", sharedIDs)
+			}
+		})
 	}
 }
