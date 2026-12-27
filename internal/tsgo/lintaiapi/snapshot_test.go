@@ -199,64 +199,18 @@ func TestMergeSnapshotTrackingRules(t *testing.T) {
 		{Tracking: map[string]TrackingSupport{"fn:1": a}, SourceTracking: map[string]TrackingSupport{"decl:1": a}},
 		{Tracking: map[string]TrackingSupport{"fn:1": aCopy}, SourceTracking: map[string]TrackingSupport{"decl:1": b}},
 	} {
-		if err := mergeSnapshot(merged, &validatedContribution{Snapshot: snap}); err != nil {
-			t.Fatal(err)
-		}
+		mergeSnapshot(merged, snap)
 	}
 	if merged.trackingConflict != "" || !reflect.DeepEqual(merged.Tracking["fn:1"], a) || !reflect.DeepEqual(merged.SourceTracking["decl:1"], a) {
 		t.Fatalf("unexpected conflict or overwrite: conflict=%q tracking=%+v source=%+v", merged.trackingConflict, merged.Tracking["fn:1"], merged.SourceTracking["decl:1"])
 	}
-	if err := mergeSnapshot(merged, &validatedContribution{Snapshot: &Snapshot{Tracking: map[string]TrackingSupport{"fn:1": b}}}); err != nil {
-		t.Fatal(err)
-	}
+	mergeSnapshot(merged, &Snapshot{Tracking: map[string]TrackingSupport{"fn:1": b}})
 	if err := finalizeSnapshot(merged, "", nil, nil, 0, nil, nil, nil, nil, nil); merged.trackingConflict != "fn:1" || err == nil || !strings.Contains(err.Error(), "inconsistent TypeScript tracking support for fn:1") {
 		t.Fatalf("conflict=%q err=%v, want tracking conflict for fn:1", merged.trackingConflict, err)
 	}
 }
 
 func TestMergeSnapshotOwnedFamilyRules(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		first *Snapshot
-		other *Snapshot
-	}{
-		{
-			name:  "modules",
-			first: &Snapshot{Modules: []Module{{EntityID: "mod:a", Path: "a.ts"}}},
-			other: &Snapshot{Modules: []Module{{EntityID: "mod:a", Path: "b.ts"}}},
-		},
-		{
-			name:  "functions",
-			first: &Snapshot{Functions: []Function{{EntityID: "fn:a", Name: "a"}}},
-			other: &Snapshot{Functions: []Function{{EntityID: "fn:a", Name: "b"}}},
-		},
-		{
-			name:  "import edges",
-			first: &Snapshot{ImportEdges: []ImportEdge{{EntityID: "site:1", Specifier: "./a"}}},
-			other: &Snapshot{ImportEdges: []ImportEdge{{EntityID: "site:1", Specifier: "./b"}}},
-		},
-		{
-			name:  "opaque imports",
-			first: &Snapshot{ImportsOpaque: []ImportOpaque{{EntityID: "site:2", FromPath: "a.ts"}}},
-			other: &Snapshot{ImportsOpaque: []ImportOpaque{{EntityID: "site:2", FromPath: "b.ts"}}},
-		},
-		{
-			name:  "call edges",
-			first: &Snapshot{CallEdges: []CallEdge{{EntityID: "site:3", ToSemanticKey: "fn:1"}}},
-			other: &Snapshot{CallEdges: []CallEdge{{EntityID: "site:3", ToSemanticKey: "fn:2"}}},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			merged := &Snapshot{}
-			if err := mergeSnapshot(merged, &validatedContribution{Snapshot: tc.first}); err != nil {
-				t.Fatal(err)
-			}
-			if err := mergeSnapshot(merged, &validatedContribution{Snapshot: tc.other}); err == nil {
-				t.Fatalf("expected inconsistent owner error for %s", tc.name)
-			}
-		})
-	}
-
 	root := t.TempDir()
 	files := writeWorkspace(t, root, map[string]string{
 		"a/tsconfig.json": `{"compilerOptions":{"module":"preserve","moduleResolution":"bundler"},"include":["*.ts"]}`,

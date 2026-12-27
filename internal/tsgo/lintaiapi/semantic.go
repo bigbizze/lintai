@@ -699,11 +699,11 @@ func (e *extractor) addDeclaration(node *ast.Node, symbol *ast.Symbol, publicNam
 	if fact == nil {
 		return id, false
 	}
-	if e.demand.has(DemandDeclarationTypes) {
+	if e.demand.has(DemandTypeStructure) {
 		fact.TypeSubjects = sortedUnique(append(fact.TypeSubjects, space))
 	}
 	if !supported {
-		if e.demand.has(DemandDeclarationTypes) {
+		if e.demand.has(DemandTypeStructure) {
 			fact.TypeIncomplete = append(fact.TypeIncomplete, DeclarationTypeUncertainty{space, AssociationUnsupported})
 		}
 		return id, false
@@ -718,7 +718,7 @@ func (e *extractor) addDeclaration(node *ast.Node, symbol *ast.Symbol, publicNam
 	if e.demand.has(DemandDeclarationInitializers) {
 		e.classifyDeclarationInitializer(fact, node)
 	}
-	if !e.demand.has(DemandDeclarationTypes) {
+	if !e.demand.has(DemandTypeStructure) {
 		return id, true
 	}
 	fact.TypesComplete = true
@@ -796,7 +796,7 @@ func (e *extractor) addExport(moduleIdentity string, file string, name string, s
 	}
 	targetIDs = sortedUnique(targetIDs)
 	fact.Targets = sortedUnique(append(fact.Targets, targetIDs...))
-	if e.demand.has(DemandDeclarationTypes) {
+	if e.demand.has(DemandTypeStructure) {
 		for _, target := range targetIDs {
 			fact.typeSubjects = append(fact.typeSubjects, declarationTypeSubject{target, declarationSpace})
 		}

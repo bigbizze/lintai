@@ -313,9 +313,7 @@ func buildSnapshotAttempt(ctx context.Context, req BuildSnapshotRequest, shared 
 		if err != nil {
 			return nil, err
 		}
-		if err := mergeSnapshot(merged, partial); err != nil {
-			return nil, err
-		}
+		mergeSnapshot(merged, partial)
 	}
 	if err := finalizeSnapshot(merged, workspaceRoot, host, plan, demand, sourceEntries, configs, auxiliary, entryResolutions, trackedFS); err != nil {
 		return nil, err
@@ -327,7 +325,7 @@ func buildSnapshotAttempt(ctx context.Context, req BuildSnapshotRequest, shared 
 	return merged, nil
 }
 
-func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, workspaceRoot string, requestedFiles []string, plan *ordinaryPlan, owner *ordinaryProgram, ambientMatchers []AmbientMatcher, sourceEntries []configuredSourceEntry, auxiliary *auxiliarySourcePrograms, resolutions *sourceEntryResolutions, timing *extractTiming, demand DemandMask, shared *SharedExtractionState, visits *semanticOperationVisits) (*validatedContribution, error) {
+func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, workspaceRoot string, requestedFiles []string, plan *ordinaryPlan, owner *ordinaryProgram, ambientMatchers []AmbientMatcher, sourceEntries []configuredSourceEntry, auxiliary *auxiliarySourcePrograms, resolutions *sourceEntryResolutions, timing *extractTiming, demand DemandMask, shared *SharedExtractionState, visits *semanticOperationVisits) (*Snapshot, error) {
 	group := owner.group
 	program, resolver := owner.prepared.program, owner.prepared.resolver
 	checkerStarted := time.Now()
@@ -471,5 +469,5 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 
 	partial := ex.partialSnapshot(modules, directives, parseErrors)
 	sortSnapshot(partial)
-	return &validatedContribution{Snapshot: partial}, nil
+	return partial, nil
 }

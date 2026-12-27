@@ -31,7 +31,7 @@ func TestDemandForRelations(t *testing.T) {
 		{"module_owner_config", 0},
 		{"call_declaration", DemandFunctions | DemandCalls | DemandCallDeclarations},
 		{"call_arg_fn", DemandFunctions | DemandCalls | DemandFunctionRefs | DemandArgumentFunctions},
-		{"type_kind", DemandFunctions | DemandExports | DemandSignatures | DemandDeclarationTypes | DemandTypeStructure | DemandAssertions},
+		{"type_kind", DemandFunctions | DemandExports | DemandSignatures | DemandTypeStructure | DemandAssertions},
 		{"param_assigned", DemandFunctions | DemandParameterBindings},
 		{"param_ref", DemandFunctions | DemandCalls | DemandArguments | DemandParameterBindings},
 	} {

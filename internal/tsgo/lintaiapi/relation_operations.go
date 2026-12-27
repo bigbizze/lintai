@@ -16,7 +16,6 @@ const (
 	DemandSuspensions
 	DemandExports
 	DemandSignatures
-	DemandDeclarationTypes
 	DemandTypeStructure
 	DemandSourceRecovery
 
@@ -65,8 +64,7 @@ var demandRequires = map[DemandMask]DemandMask{
 	DemandAmbient:                 DemandFunctions,
 	DemandSuspensions:             DemandFunctions,
 	DemandSignatures:              DemandFunctions,
-	DemandDeclarationTypes:        DemandExports | DemandTypeStructure,
-	DemandTypeStructure:           DemandSignatures | DemandDeclarationTypes | DemandAssertions,
+	DemandTypeStructure:           DemandExports | DemandSignatures | DemandAssertions,
 	DemandArguments:               DemandCalls,
 	DemandParameterBindings:       DemandFunctions,
 	DemandDeclarationInitializers: DemandFunctions | DemandExports,
@@ -93,7 +91,7 @@ func closeDemand(mask DemandMask) DemandMask {
 
 const (
 	declarationDemand        = DemandCallDeclarations | DemandExports
-	declarationTypeDemand    = DemandCallDeclarations | DemandDeclarationTypes
+	declarationTypeDemand    = DemandCallDeclarations | DemandTypeStructure
 	siteDemand               = DemandImports | DemandCalls | DemandArguments | DemandFunctionRefs | DemandTypeRefs | DemandAccesses | DemandAmbient | DemandSuspensions | DemandExports | DemandAssertions
 	locationDemand           = siteDemand | DemandCallDeclarations | DemandTypeStructure
 	parameterReferenceDemand = DemandArguments | DemandParameterBindings
