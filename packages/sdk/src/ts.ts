@@ -1,7 +1,14 @@
 import { type Fragment, type Name, dl } from "./index.js";
-
-const predicateNamePattern = /^[a-z][a-z0-9_]*$/;
-const columnNamePattern = /^[A-Z][A-Za-z0-9_]*$/;
+import {
+	buildReachesTarget,
+	carryColumns,
+	fragment,
+	inputPredicateName,
+	outputPredicateName,
+	readOptions,
+	rejectOutputAlias,
+	show,
+} from "./reach.js";
 
 /**
  * Options of `resolveExportedDecl`. Every option that names a predicate must match
@@ -40,16 +47,17 @@ export type CallDeclarationIssuesOptions = {
 };
 
 /**
- * Options of `typeReaches`. The naming rules of `ResolveExportedDeclOptions` apply to `seed` and
- * `out`. `properties` defaults to `"public"`, which skips `/private` and `/protected` class
+ * Options of `typeReaches`. `out` must match `^[a-z][a-z0-9_]*$` without `__`; `seed` may also be
+ * qualified (`^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)?$`) without `__`, and `out` must not equal
+ * `seed`. `properties` defaults to `"public"`, which skips `/private` and `/protected` class
  * properties recorded in `ts.type_prop_visibility`. `carry` defaults to `[]`, defining unary
  * `out(Type)`; pass column names such as `["Reason"]` to propagate extra columns from `seed` to
  * `out`.
  */
 export type TypeReachesOptions = {
 	/**
-	 * A predicate that you declare. Its first argument is a type; any additional columns must
-	 * match `carry` in order.
+	 * A predicate whose first argument is a type; any additional columns must match `carry` in
+	 * order.
 	 */
 	readonly seed: string;
 	/** The helper defines `out(Type, ...carry)`. */
@@ -62,35 +70,10 @@ export type TypeReachesOptions = {
 	/**
 	 * Optional extra column names carried from `seed` to `out`, for example `["Reason"]` or
 	 * `["Capability", "App"]`. Each name must match `^[A-Z][A-Za-z0-9_]*$` and must not be
-	 * `"Type"` or repeated.
+	 * `"Root"`, `"Node"`, `"Type"` or repeated.
 	 */
 	readonly carry?: readonly string[];
 };
-
-function show(value: unknown): string {
-	if (typeof value === "string") return JSON.stringify(value);
-	if (value === null) return "null";
-	if (Array.isArray(value)) return "an array";
-	return typeof value;
-}
-
-function readOptions(helper: string, value: unknown): Record<string, unknown> {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) {
-		throw new TypeError(`${helper}: options must be an object, got ${show(value)}`);
-	}
-	return value as Record<string, unknown>;
-}
-
-// The caller's predicate names go into the text as they are. An interpolated string in `dl`
-// would become a quoted constant.
-function predicateName(helper: string, option: string, value: unknown): string {
-	if (typeof value !== "string" || !predicateNamePattern.test(value) || value.includes("__")) {
-		throw new TypeError(
-			`${helper}: option ${option} must be a predicate name that matches ${predicateNamePattern} and has no "__", got ${show(value)}`,
-		);
-	}
-	return value;
-}
 
 // A `Name` is a plain tagged object, so its value is checked again before it goes into the text.
 function nameValue(helper: string, option: string, value: unknown): string {
@@ -136,38 +119,6 @@ function typePropertiesMode(helper: string, value: unknown): "public" | "all" {
 	throw new TypeError(`${helper}: option properties must be "public" or "all", got ${show(value)}`);
 }
 
-function carryColumns(helper: string, value: unknown): string[] {
-	if (value === undefined) return [];
-	if (!Array.isArray(value)) {
-		throw new TypeError(`${helper}: option carry must be an array of column names, got ${show(value)}`);
-	}
-	const seen = new Set<string>();
-	const columns: string[] = [];
-	for (let index = 0; index < value.length; index++) {
-		const item: unknown = value[index];
-		if (typeof item !== "string" || !columnNamePattern.test(item)) {
-			throw new TypeError(
-				`${helper}: option carry[${index}] must be a column name that matches ${columnNamePattern}, got ${show(item)}`,
-			);
-		}
-		if (item === "Type") {
-			throw new TypeError(`${helper}: option carry[${index}] must not be "Type"`);
-		}
-		if (seen.has(item)) {
-			throw new TypeError(
-				`${helper}: option carry[${index}] duplicates column name ${JSON.stringify(item)}`,
-			);
-		}
-		seen.add(item);
-		columns.push(item);
-	}
-	return columns;
-}
-
-function fragment(lines: readonly string[]): Fragment {
-	return Object.freeze({ __lintaiKind: "fragment", text: `${lines.join("\n")}\n` });
-}
-
 /**
  * Resolves exported names to declarations and reports each way in which the evidence can be
  * missing. Every `entries` row (entry, file, exported name) is checked on its own, and each
@@ -181,12 +132,12 @@ function fragment(lines: readonly string[]): Fragment {
 export function resolveExportedDecl(options: ResolveExportedDeclOptions): Fragment {
 	const helper = "resolveExportedDecl";
 	const given = readOptions(helper, options);
-	const entries = predicateName(helper, "entries", given.entries);
+	const entries = outputPredicateName(helper, "entries", given.entries);
 	const space = exportSpace(helper, given.space);
 	const kinds = declarationKinds(helper, given.kinds);
-	const target = predicateName(helper, "target", given.target);
-	const issue = predicateName(helper, "issue", given.issue);
-	const uncertain = predicateName(helper, "uncertain", given.uncertain);
+	const target = outputPredicateName(helper, "target", given.target);
+	const issue = outputPredicateName(helper, "issue", given.issue);
+	const uncertain = outputPredicateName(helper, "uncertain", given.uncertain);
 	return fragment([
 		`Decl ${target}__binding(Entry, Export).`,
 		`${target}__binding(E, X) :- ${entries}(E, F, N), ts.module_path(M, F), ts.module_export(X, M, N, /${space}).`,
@@ -218,8 +169,8 @@ export function resolveExportedDecl(options: ResolveExportedDeclOptions): Fragme
 export function scopedCallSites(options: ScopedCallSitesOptions): Fragment {
 	const helper = "scopedCallSites";
 	const given = readOptions(helper, options);
-	const scope = predicateName(helper, "scope", given.scope);
-	const out = predicateName(helper, "out", given.out);
+	const scope = outputPredicateName(helper, "scope", given.scope);
+	const out = outputPredicateName(helper, "out", given.out);
 	return fragment([
 		`Decl ${out}(Site, File).`,
 		`${out}(S, F) :- ${scope}(F), ts.site(S, F), ts.call_site(S).`,
@@ -235,8 +186,8 @@ export function scopedCallSites(options: ScopedCallSitesOptions): Fragment {
 export function callDeclarationIssues(options: CallDeclarationIssuesOptions): Fragment {
 	const helper = "callDeclarationIssues";
 	const given = readOptions(helper, options);
-	const sites = predicateName(helper, "sites", given.sites);
-	const issue = predicateName(helper, "issue", given.issue);
+	const sites = outputPredicateName(helper, "sites", given.sites);
+	const issue = outputPredicateName(helper, "issue", given.issue);
 	return fragment([
 		`Decl ${issue}__declared(Site).`,
 		`${issue}__declared(S) :- ${sites}(S, _), ts.call_declaration(S, _).`,
@@ -258,20 +209,15 @@ export function callDeclarationIssues(options: CallDeclarationIssuesOptions): Fr
 export function typeReaches(options: TypeReachesOptions): Fragment {
 	const helper = "typeReaches";
 	const given = readOptions(helper, options);
-	const seed = predicateName(helper, "seed", given.seed);
-	const out = predicateName(helper, "out", given.out);
+	const seed = inputPredicateName(helper, "seed", given.seed);
+	const out = outputPredicateName(helper, "out", given.out);
 	const properties = typePropertiesMode(helper, given.properties);
+	rejectOutputAlias(helper, out, "seed", seed);
 	const carry = carryColumns(helper, given.carry);
-	const declArgs = ["Type", ...carry].join(", ");
-	const clauseVars = carry.map((_, index) => `V${index + 1}`);
-	const headArgs = ["T", ...clauseVars].join(", ");
-	const childArgs = ["C", ...clauseVars].join(", ");
+	const edge = properties === "all" ? "ts.type_child" : `${out}__child`;
+	const target = buildReachesTarget(seed, edge, out, true, carry, "Type", "T");
 	if (properties === "all") {
-		return fragment([
-			`Decl ${out}(${declArgs}).`,
-			`${out}(${headArgs}) :- ${seed}(${headArgs}).`,
-			`${out}(${headArgs}) :- ${out}(${childArgs}), ts.type_child(T, C).`,
-		]);
+		return target;
 	}
 	return fragment([
 		`Decl ${out}__hidden_prop(Type, Name).`,
@@ -282,8 +228,6 @@ export function typeReaches(options: TypeReachesOptions): Fragment {
 		`${out}__child(T, C) :- ts.type_prop(T, N, C), !${out}__hidden_prop(T, N).`,
 		`${out}__child(T, C) :- ts.type_sig_param(T, _, C).`,
 		`${out}__child(T, C) :- ts.type_sig_returns(T, C).`,
-		`Decl ${out}(${declArgs}).`,
-		`${out}(${headArgs}) :- ${seed}(${headArgs}).`,
-		`${out}(${headArgs}) :- ${out}(${childArgs}), ${out}__child(T, C).`,
+		target.text.trimEnd(),
 	]);
 }

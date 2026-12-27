@@ -1,6 +1,6 @@
 # Historical lintai freshness and fact path simplification implementation specification
 
-This document records the earlier implementation specification and is not current API authority. See the [current API](../docs/api.md) and [Go and RPC API](../docs/go-api.md) for current behavior.
+This document records the earlier implementation specification and is not current API authority. See the [current API](../../docs/api.md) and [Go and RPC API](../../docs/go-api.md) for current behavior.
 
 Date: November 23, 2026
 Revision: 2
@@ -536,7 +536,7 @@ Keep explicit one-shot mode and one-shot fallback. Their one-shot result cache i
 
 For problems(), keep the exact problem-list identity and whether that episode has been reported; attach the episode to the file response that produced it. JSON.stringify of the ordered string list is sufficient. An unchanged response must not reset reportProblemsOnce. A changed list resets it; an empty list ends the prior problem episode. Do not use SnapshotVersion to decide whether problems changed.
 
-Keep process lifecycle/framed transport and the plugin's unsaved-buffer check. Share one response among enabled rules in a host file analysis. ESLint and Oxlint invalidate the prior response while their enabled lintai rules are created, before `Program` listeners run, so every analysis that runs an enabled lintai rule requests a new response even when the host reuses its `SourceCode` object. In serve mode, an ordinary file request validates freshness. The owner-approved multi-file boundary is an explicit exception: a caller supplies the complete file list and receives all projections from one validation or analysis; a later operation validates again. See [the ESLint host API](../docs/api.md#explicit-eslint-multi-file-operations) and [the Go and RPC APIs](../docs/go-api.md#serve-protocol).
+Keep process lifecycle/framed transport and the plugin's unsaved-buffer check. Share one response among enabled rules in a host file analysis. ESLint and Oxlint invalidate the prior response while their enabled lintai rules are created, before `Program` listeners run, so every analysis that runs an enabled lintai rule requests a new response even when the host reuses its `SourceCode` object. In serve mode, an ordinary file request validates freshness. The owner-approved multi-file boundary is an explicit exception: a caller supplies the complete file list and receives all projections from one validation or analysis; a later operation validates again. See [the ESLint host API](../../docs/api.md#explicit-eslint-multi-file-operations) and [the Go and RPC APIs](../../docs/go-api.md#serve-protocol).
 
 Delete rule/input watchers, watch dependency injection, idle timers, analysis epochs, saved-version maps, invalidated state, background refresh methods, rule/input invalidation scheduling, serve-mode diagnosticsByFile/unlocated caches and WatchHints throughout.
 

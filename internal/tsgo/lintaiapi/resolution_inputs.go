@@ -19,6 +19,7 @@ import (
 	"github.com/bigbizze/lintai/internal/tsgo/internal/nativepath"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/tspath"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/vfs"
+	"github.com/bigbizze/lintai/observe"
 )
 
 type capturedFile struct {
@@ -26,7 +27,7 @@ type capturedFile struct {
 	exists   bool
 	failure  string
 	digest   string
-	stamp    *CompilerStamp
+	stamp    *observe.Stamp
 }
 
 type capturedDirectory struct {
@@ -114,7 +115,7 @@ func (fsys *resolutionInputFS) ReadFile(path tspath.RootedFilePath) (string, boo
 		captured.exists = true
 		if statErr == nil && before.Mode().IsRegular() && int64(len(raw)) == before.Size() && observed.UnixNano() >= 0 {
 			if after, err := os.Stat(file); err == nil && after.Mode().IsRegular() && before.Size() == after.Size() && before.ModTime().Equal(after.ModTime()) {
-				captured.stamp = &CompilerStamp{Size: before.Size(), MtimeNs: before.ModTime().UnixNano(), ObservedAtNs: observed.UnixNano()}
+				captured.stamp = &observe.Stamp{Size: before.Size(), MtimeNs: before.ModTime().UnixNano(), ObservedAtNs: observed.UnixNano()}
 			}
 		}
 	}
@@ -315,40 +316,42 @@ func (directory capturedDirectory) entries() vfs.Entries {
 	return vfs.Entries{Files: slices.Clone(directory.files), Directories: slices.Clone(directory.directories), Symlinks: symlinks}
 }
 
-func fileKind(info vfs.FileInfo) string {
+func fileKind(info vfs.FileInfo) observe.Value {
 	if info == nil {
-		return "missing"
+		return observe.Missing
 	}
 	if info.IsDir() {
-		return "directory"
+		return observe.DirectoryValue
 	}
-	return "file"
+	return observe.File
 }
 
 // observations detaches compiler-owned records without retaining source text.
-func (fsys *resolutionInputFS) observations() []CompilerObservation {
+func (fsys *resolutionInputFS) observations() []observe.Record {
 	fsys.mu.Lock()
 	defer fsys.mu.Unlock()
-	var records []CompilerObservation
+	var records []observe.Record
 	for path, input := range fsys.reads {
+		cleanPath := filepath.Clean(filepath.FromSlash(path))
 		if input.exists {
-			records = append(records, CompilerObservation{Kind: "content", Path: filepath.FromSlash(path), Value: input.digest, Stamp: input.stamp})
+			records = append(records, observe.Record{Kind: observe.Content, Path: cleanPath, Value: observe.Value(input.digest), Stamp: input.stamp})
 		} else if input.failure != "" {
-			records = append(records, CompilerObservation{Kind: "state", Path: filepath.FromSlash(path), Op: "read-file", Value: input.failure})
+			records = append(records, observe.Record{Kind: observe.State, Path: cleanPath, Op: observe.ReadFile, Value: observe.Value(input.failure)})
 		}
 	}
 	for path, exists := range fsys.fileProbes {
-		records = append(records, CompilerObservation{Kind: "state", Path: filepath.FromSlash(path), Op: "compiler-file", Value: fmt.Sprint(exists)})
+		records = append(records, observe.Record{Kind: observe.State, Path: filepath.Clean(filepath.FromSlash(path)), Op: observe.CompilerFile, Value: observe.Value(fmt.Sprint(exists))})
 	}
 	for path, exists := range fsys.dirProbes {
-		records = append(records, CompilerObservation{Kind: "state", Path: filepath.FromSlash(path), Op: "directory", Value: fmt.Sprint(exists)})
+		records = append(records, observe.Record{Kind: observe.State, Path: filepath.Clean(filepath.FromSlash(path)), Op: observe.Directory, Value: observe.Value(fmt.Sprint(exists))})
 	}
 	for path, info := range fsys.stats {
-		records = append(records, CompilerObservation{Kind: "state", Path: filepath.FromSlash(path), Op: "stat", Value: fileKind(info)})
+		records = append(records, observe.Record{Kind: observe.State, Path: filepath.Clean(filepath.FromSlash(path)), Op: observe.Stat, Value: fileKind(info)})
 	}
 	for path, dir := range fsys.directories {
+		cleanPath := filepath.Clean(filepath.FromSlash(path))
 		if dir.missing {
-			records = append(records, CompilerObservation{Kind: "state", Path: filepath.FromSlash(path), Op: "read-directory", Value: "missing"})
+			records = append(records, observe.Record{Kind: observe.State, Path: cleanPath, Op: observe.ReadDirectory, Value: observe.Missing})
 			continue
 		}
 		entries := make([][2]string, 0, len(dir.files)+len(dir.directories)+len(dir.symlinks))
@@ -361,13 +364,14 @@ func (fsys *resolutionInputFS) observations() []CompilerObservation {
 		for _, name := range dir.symlinks {
 			entries = append(entries, [2]string{name, "symlink"})
 		}
-		records = append(records, CompilerObservation{Kind: "listing", Path: filepath.FromSlash(path), Op: "compiler-accessible", Entries: entries})
+		records = append(records, observe.Record{Kind: observe.Listing, Path: cleanPath, Op: observe.CompilerAccessible, Entries: entries})
 	}
 	for path, value := range fsys.realpaths {
-		if value == "" {
-			value = "missing"
+		resolved := observe.Value(value)
+		if resolved == "" {
+			resolved = observe.Missing
 		}
-		records = append(records, CompilerObservation{Kind: "resolved", Path: filepath.FromSlash(path), Value: value})
+		records = append(records, observe.Record{Kind: observe.Resolved, Path: filepath.Clean(filepath.FromSlash(path)), Value: resolved})
 	}
 	return records
 }

@@ -2362,17 +2362,17 @@ Then look at the strata of the slowest rule. This entry is from a rule that repo
   "elapsed_us": 749114,
   "evaluation_us": 689071,
   "strata": [
-    {"predicates": [{"name": "ts.calls", "arity": 2, "rows": 15003}], "elapsed_us": null, "strategy": "shared", "shared_id": "ts.calls_reach/2"},
-    {"predicates": [{"name": "ts.calls_reach", "arity": 2, "rows": 394754}], "elapsed_us": null, "strategy": "shared", "shared_id": "ts.calls_reach/2"},
-    {"predicates": [{"name": "violation", "arity": 5, "rows": 1}], "elapsed_us": 689052, "strategy": "reordered"}
+    {"predicates": [{"name": "ts.calls", "arity": 2, "rows": 15003}], "elapsed_us": null, "strategy": "shared", "shared_id": "ts.calls/2", "recursive": false},
+    {"predicates": [{"name": "ts.calls_reach", "arity": 2, "rows": 394754}], "elapsed_us": null, "strategy": "shared", "shared_id": "ts.calls_reach/2", "recursive": true},
+    {"predicates": [{"name": "violation", "arity": 5, "rows": 1}], "elapsed_us": 689052, "strategy": "reordered", "recursive": false}
   ]
 }
 ```
 
 Read it as follows:
 
-- The two `shared` strata were computed once for every rule that uses `ts.calls_reach`. Their time is in `shared[].elapsed_us` for `ts.calls_reach/2`, not in this rule.
+- The two `shared` strata were computed once across all planned rules that demand them, with a separate `shared[]` entry per catalog SCC unit. Their times are in `shared[].elapsed_us` for `ts.calls/2` and `ts.calls_reach/2`, not in this rule.
 - `ts.calls_reach` has 394,754 rows. It is the all-pairs call closure, so its size grows with the number of reachable function pairs.
 - The rule's own stratum took 689 ms to derive one `violation` row. The join planner changed its clause order (`reordered`).
 
-A stratum with many rows and a small result usually means that the rule filters a large closure on one side. lintai prints a one-sided closure warning on stderr when a rule defines or uses a binary closure, including prelude closures such as `ts.calls_reach`, and every use filters or projects one side. Seed the recursion from the filtered side as shown in [Performance: avoid all-pairs closures](rule-design.md#performance-avoid-all-pairs-closures). For a type closure, use the `typeReaches` helper from `@lintai/sdk/ts`. If a rule fails with a fact-limit error, check `fallback_us`: when it is present, the reordered or shared attempt went over `--fact-limit` and the rule was evaluated again in the written order. See [Timing report](api.md#timing-report) for every field.
+A stratum with many rows and a small result usually means that the rule filters a large closure on one side. lintai prints a one-sided closure warning on stderr when a rule defines or uses a binary closure, including prelude closures such as `ts.calls_reach`, and every use filters or projects one side. Seed the recursion from the filtered side as shown in [Performance: avoid all-pairs closures](rule-design.md#performance-avoid-all-pairs-closures). For a type closure, use the `typeReaches` helper from `@lintai/sdk/ts`. If a rule fails with a fact-limit error, check `fallback_us`: when it is present, the reordered attempt went over `--fact-limit` and the rule was evaluated again in the written order. See [Timing report](api.md#timing-report) for every field.

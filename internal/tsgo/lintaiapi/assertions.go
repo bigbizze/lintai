@@ -76,7 +76,7 @@ func (e *extractor) collectTypeAssertion(node *ast.Node, owner *functionState, o
 			break
 		}
 	}
-	if e.operations.typeStructure && !item.Const {
+	if e.demand.has(DemandTypeStructure) && !item.Const {
 		e.resolveAssertionTypes(node, &item, origin)
 	}
 	e.typeAssertions = append(e.typeAssertions, item)
@@ -85,8 +85,8 @@ func (e *extractor) collectTypeAssertion(node *ast.Node, owner *functionState, o
 func (e *extractor) resolveAssertionTypes(node *ast.Node, item *TypeAssertion, origin observationOrigin) {
 	started := time.Now()
 	defer func() { e.timing.types += time.Since(started) }()
-	if e.operations.visits != nil {
-		e.operations.visits.assertionTypes++
+	if e.programState.visits != nil {
+		e.programState.visits.assertionTypes++
 	}
 	var target *checker.Type
 	if node.Kind == ast.KindNonNullExpression {

@@ -13,6 +13,7 @@ import (
 
 	"github.com/bigbizze/lintai/internal/tsgo/internal/tspath"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/vfs/osvfs"
+	"github.com/bigbizze/lintai/observe"
 )
 
 func TestExternalNodeModulesDirectoryIsTracked(t *testing.T) {
@@ -36,7 +37,7 @@ func TestExternalNodeModulesDirectoryIsTracked(t *testing.T) {
 		t.Fatalf("expected unresolved import: %+v", before.ImportEdges)
 	}
 	nodeModules := filepath.ToSlash(filepath.Join(parent, "node_modules"))
-	if !slices.ContainsFunc(before.CompilerInputs, func(input CompilerObservation) bool { return input.Path == nodeModules && observationMissing(input) }) {
+	if !slices.ContainsFunc(before.CompilerInputs, func(input observe.Record) bool { return input.Path == nodeModules && observationMissing(input) }) {
 		t.Fatalf("missing external node_modules directory was not tracked: %+v", before.CompilerInputs)
 	}
 	packageDir := filepath.Join(parent, "node_modules", "fixture-pkg")
@@ -112,9 +113,9 @@ func TestCompilerDecodesAndHashesTheCapturedBytes(t *testing.T) {
 			sum := sha256.Sum256(test.raw)
 			found := false
 			for _, record := range fsys.observations() {
-				if record.Kind == "content" && record.Path == file {
+				if record.Kind == observe.Content && record.Path == file {
 					found = true
-					if record.Value != hex.EncodeToString(sum[:]) {
+					if record.Value != observe.Value(hex.EncodeToString(sum[:])) {
 						t.Fatalf("digest %s does not describe original bytes", record.Value)
 					}
 				}
@@ -157,8 +158,8 @@ func TestCompilerRealpathMemoizesTheCapturedAnswer(t *testing.T) {
 	if again := fsys.Realpath(path); again != got {
 		t.Fatalf("resolution changed from %q to %q within a collection", got.AsString(), again.AsString())
 	}
-	if !slices.ContainsFunc(fsys.observations(), func(record CompilerObservation) bool {
-		return record.Kind == "resolved" && record.Path == link && record.Value == first
+	if !slices.ContainsFunc(fsys.observations(), func(record observe.Record) bool {
+		return record.Kind == observe.Resolved && record.Path == link && record.Value == observe.Value(first)
 	}) {
 		t.Fatal("resolution observation does not match the compiler's answer")
 	}
@@ -168,8 +169,8 @@ func TestCompilerRealpathMemoizesTheCapturedAnswer(t *testing.T) {
 	if got := fsys.Realpath(missingPath); got != missingPath {
 		t.Fatalf("missing resolution returned %q", got.AsString())
 	}
-	if !slices.ContainsFunc(fsys.observations(), func(record CompilerObservation) bool {
-		return record.Kind == "resolved" && record.Path == missing && record.Value == "missing"
+	if !slices.ContainsFunc(fsys.observations(), func(record observe.Record) bool {
+		return record.Kind == observe.Resolved && record.Path == missing && record.Value == observe.Missing
 	}) {
 		t.Fatal("failed realpath did not record its failure")
 	}
