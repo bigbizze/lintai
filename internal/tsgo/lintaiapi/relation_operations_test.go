@@ -23,14 +23,20 @@ func TestDemandForRelations(t *testing.T) {
 			t.Fatalf("demandForRelations(%v) = %#x, want %#x", unknown, got, allDemand)
 		}
 	}
-	for _, pair := range [][2]string{
-		{"import_edge", "fn"},          // disjoint
-		{"fn_signature", "call_edge"},  // overlapping
-		{"module", "import_edge"},      // zero + non-zero
+	for _, tc := range []struct {
+		relation string
+		want     DemandMask
+	}{
+		{"module_config", DemandMembership},
+		{"module_owner_config", 0},
+		{"call_declaration", DemandFunctions | DemandCalls | DemandCallDeclarations},
+		{"call_arg_fn", DemandFunctions | DemandCalls | DemandFunctionRefs | DemandArgumentFunctions},
+		{"type_kind", DemandFunctions | DemandExports | DemandSignatures | DemandDeclarationTypes | DemandTypeStructure | DemandAssertions},
+		{"param_assigned", DemandFunctions | DemandParameterBindings},
+		{"param_ref", DemandFunctions | DemandCalls | DemandArguments | DemandParameterBindings},
 	} {
-		want := demandForRelations([]string{pair[0]}) | demandForRelations([]string{pair[1]})
-		if got := demandForRelations([]string{pair[0], pair[1]}); got != want {
-			t.Fatalf("demandForRelations(%v) = %#x, want %#x", pair, got, want)
+		if got := demandForRelations([]string{tc.relation}); got != tc.want {
+			t.Fatalf("demandForRelations(%q) = %#x, want %#x", tc.relation, got, tc.want)
 		}
 	}
 	if got := demandForRelations(MappedRelationsForTest()); got != allDemand {

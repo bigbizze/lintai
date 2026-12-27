@@ -206,6 +206,115 @@ func keepRetainedSemantics(snap *Snapshot) {
 
 func mergeSnapshot(into *Snapshot, contribution *validatedContribution) error {
 	partial := contribution.Snapshot
+	if err := mergeOwnedFamilies(into, partial); err != nil {
+		return err
+	}
+	mergeCrossProgramFamilies(into, partial)
+	return nil
+}
+
+func mergeOwnedFamilies(into, partial *Snapshot) error {
+	var err error
+	if into.Modules, err = mergeOwned("module", into.Modules, partial.Modules, func(item Module) string { return item.EntityID }); err != nil {
+		return err
+	}
+	if into.Functions, err = mergeOwned("function", into.Functions, partial.Functions, func(item Function) string { return item.EntityID }); err != nil {
+		return err
+	}
+	if into.ImportEdges, err = mergeOwned("import", into.ImportEdges, partial.ImportEdges, func(item ImportEdge) string { return item.EntityID }); err != nil {
+		return err
+	}
+	if into.ImportsOpaque, err = mergeOwned("opaque import", into.ImportsOpaque, partial.ImportsOpaque, func(item ImportOpaque) string { return item.EntityID }); err != nil {
+		return err
+	}
+	if into.CallEdges, err = mergeOwned("call edge", into.CallEdges, partial.CallEdges, func(item CallEdge) string { return item.EntityID }); err != nil {
+		return err
+	}
+	if into.ExternalCalls, err = mergeOwned("external call", into.ExternalCalls, partial.ExternalCalls, func(item ExternalCall) string { return item.EntityID }); err != nil {
+		return err
+	}
+	if into.CallsUnresolved, err = mergeOwned("unresolved call", into.CallsUnresolved, partial.CallsUnresolved, func(item CallUnresolved) string { return item.EntityID }); err != nil {
+		return err
+	}
+	if into.FnRefs, err = mergeOwned("function reference", into.FnRefs, partial.FnRefs, func(item FnRef) string { return item.EntityID }); err != nil {
+		return err
+	}
+	if into.FunctionEscapes, err = mergeOwned("function escape", into.FunctionEscapes, partial.FunctionEscapes, func(item FunctionEscape) string { return item.Site }); err != nil {
+		return err
+	}
+	if into.CallArguments, err = mergeOwned("call argument", into.CallArguments, partial.CallArguments, func(item CallArgument) string {
+		return item.Call + "\x00" + strconv.Itoa(item.Position)
+	}); err != nil {
+		return err
+	}
+	if into.CallArgumentsIncomplete, err = mergeOwned("incomplete call arguments", into.CallArgumentsIncomplete, partial.CallArgumentsIncomplete, func(item CallArgumentsIncomplete) string {
+		return item.Call + "\x00" + item.Reason
+	}); err != nil {
+		return err
+	}
+	if into.ParameterReferences, err = mergeOwned("parameter reference", into.ParameterReferences, partial.ParameterReferences, func(item ParameterReference) string { return item.Site }); err != nil {
+		return err
+	}
+	if into.ParameterReferencesUnsupported, err = mergeOwned("unsupported parameter reference", into.ParameterReferencesUnsupported, partial.ParameterReferencesUnsupported, func(item ParameterReferenceUnsupported) string { return item.Site }); err != nil {
+		return err
+	}
+	if into.ParameterAssignments, err = mergeOwned("parameter assignment", into.ParameterAssignments, partial.ParameterAssignments, func(item ParameterAssignment) string {
+		return item.Function + "\x00" + strconv.Itoa(item.Position)
+	}); err != nil {
+		return err
+	}
+	if into.ParameterCalls, err = mergeOwned("parameter call", into.ParameterCalls, partial.ParameterCalls, func(item ParameterUse) string { return item.Site }); err != nil {
+		return err
+	}
+	if into.ParameterEscapes, err = mergeOwned("parameter escape", into.ParameterEscapes, partial.ParameterEscapes, func(item ParameterUse) string { return item.Site }); err != nil {
+		return err
+	}
+	if into.ArgumentFunctions, err = mergeOwned("argument function", into.ArgumentFunctions, partial.ArgumentFunctions, func(item ArgumentFunction) string {
+		return item.Site + "\x00" + strconv.Itoa(item.Index)
+	}); err != nil {
+		return err
+	}
+	if into.ArgumentParameters, err = mergeOwned("argument parameter", into.ArgumentParameters, partial.ArgumentParameters, func(item ArgumentParameter) string {
+		return item.Site + "\x00" + strconv.Itoa(item.Index)
+	}); err != nil {
+		return err
+	}
+	if into.ArgumentNone, err = mergeOwned("absent argument", into.ArgumentNone, partial.ArgumentNone, func(item ArgumentNone) string {
+		return item.Site + "\x00" + strconv.Itoa(item.Index)
+	}); err != nil {
+		return err
+	}
+	if into.SuspensionSites, err = mergeOwned("suspension site", into.SuspensionSites, partial.SuspensionSites, func(item SuspensionSite) string { return item.EntityID }); err != nil {
+		return err
+	}
+	if into.Accesses, err = mergeOwned("access", into.Accesses, partial.Accesses, func(item Access) string { return item.EntityID }); err != nil {
+		return err
+	}
+	if into.TypeRefs, err = mergeOwned("type reference", into.TypeRefs, partial.TypeRefs, func(item TypeRef) string { return item.EntityID }); err != nil {
+		return err
+	}
+	if into.TypeAssertions, err = mergeOwned("type assertion", into.TypeAssertions, partial.TypeAssertions, func(item TypeAssertion) string { return item.Site }); err != nil {
+		return err
+	}
+	if into.AmbientUses, err = mergeOwned("ambient use", into.AmbientUses, partial.AmbientUses, func(item AmbientUse) string {
+		return item.EntityID + "\x00" + item.Source + "\x00" + item.Capability + "\x00" + item.Key
+	}); err != nil {
+		return err
+	}
+	if into.GlobalRefs, err = mergeOwned("global reference", into.GlobalRefs, partial.GlobalRefs, func(item GlobalRef) string { return item.EntityID }); err != nil {
+		return err
+	}
+	if into.Directives, err = mergeOwned("directive", into.Directives, partial.Directives, func(item ModuleDirective) string { return item.EntityID }); err != nil {
+		return err
+	}
+	if into.ParseErrors, err = mergeOwned("parse error", into.ParseErrors, partial.ParseErrors, func(item ParseError) string { return item.EntityID }); err != nil {
+		return err
+	}
+	into.callDeclarationObservations = append(into.callDeclarationObservations, partial.callDeclarationObservations...)
+	return nil
+}
+
+func mergeCrossProgramFamilies(into, partial *Snapshot) {
 	if partial.siteConflict != "" {
 		into.siteConflict = partial.siteConflict
 	}
@@ -233,55 +342,11 @@ func mergeSnapshot(into *Snapshot, contribution *validatedContribution) error {
 			into.Tracking[id] = support
 		}
 	}
-	into.callDeclarationObservations = append(into.callDeclarationObservations, partial.callDeclarationObservations...)
-	into.Modules = mergeByEntityID(into.Modules, partial.Modules, func(item Module) string { return item.EntityID })
-	var err error
-	into.Functions, err = mergeFunctionSlices(into.Functions, partial.Functions)
-	if err != nil {
-		return err
-	}
-	into.ImportEdges = append(into.ImportEdges, partial.ImportEdges...)
-	into.CallEdges = mergeByEntityID(into.CallEdges, partial.CallEdges, func(item CallEdge) string { return item.EntityID + "\x00" + item.ToSemanticKey })
-	into.ExternalCalls = mergeByEntityID(into.ExternalCalls, partial.ExternalCalls, func(item ExternalCall) string {
-		return item.EntityID + "\x00" + item.OriginKind + "\x00" + item.Module + "\x00" + item.Name
-	})
-	into.CallsUnresolved = mergeByEntityID(into.CallsUnresolved, partial.CallsUnresolved, func(item CallUnresolved) string { return item.EntityID })
-	into.ImportsOpaque = mergeByEntityID(into.ImportsOpaque, partial.ImportsOpaque, func(item ImportOpaque) string { return item.EntityID })
-	into.FnRefs = mergeByEntityID(into.FnRefs, partial.FnRefs, func(item FnRef) string { return item.EntityID + "\x00" + item.ToSemanticKey })
-	into.FunctionEscapes = mergeByEntityID(into.FunctionEscapes, partial.FunctionEscapes, func(item FunctionEscape) string {
-		return fmt.Sprintf("%s\x00%s\x00%t", item.Site, item.Target, item.Unknown)
-	})
-	into.CallArguments = mergeByEntityID(into.CallArguments, partial.CallArguments, func(item CallArgument) string {
-		return item.Call + "\x00" + strconv.Itoa(item.Position)
-	})
-	into.CallArgumentsIncomplete = mergeByEntityID(into.CallArgumentsIncomplete, partial.CallArgumentsIncomplete, func(item CallArgumentsIncomplete) string {
-		return item.Call + "\x00" + item.Reason
-	})
-	into.ParameterReferences = mergeByEntityID(into.ParameterReferences, partial.ParameterReferences, func(item ParameterReference) string {
-		return item.Site
-	})
-	into.ParameterReferencesUnsupported = mergeByEntityID(into.ParameterReferencesUnsupported, partial.ParameterReferencesUnsupported, func(item ParameterReferenceUnsupported) string {
-		return item.Site
-	})
-	into.ParameterAssignments = mergeByEntityID(into.ParameterAssignments, partial.ParameterAssignments, func(item ParameterAssignment) string {
-		return item.Function + "\x00" + strconv.Itoa(item.Position)
-	})
-	mergeCallbackBindings(into, partial)
-	into.SuspensionSites = mergeByEntityID(into.SuspensionSites, partial.SuspensionSites, func(item SuspensionSite) string { return item.EntityID })
-	into.Accesses = mergeByEntityID(into.Accesses, partial.Accesses, func(item Access) string { return item.EntityID })
-	into.TypeRefs = mergeByEntityID(into.TypeRefs, partial.TypeRefs, func(item TypeRef) string { return item.EntityID })
-	into.TypeAssertions = mergeByEntityID(into.TypeAssertions, partial.TypeAssertions, func(item TypeAssertion) string { return item.Site })
-	into.AmbientUses = mergeByEntityID(into.AmbientUses, partial.AmbientUses, func(item AmbientUse) string {
-		return item.EntityID + "\x00" + item.Source + "\x00" + item.Capability + "\x00" + item.Key
-	})
-	into.GlobalRefs = mergeByEntityID(into.GlobalRefs, partial.GlobalRefs, func(item GlobalRef) string { return item.EntityID })
-	into.Directives = mergeByEntityID(into.Directives, partial.Directives, func(item ModuleDirective) string { return item.EntityID })
-	into.ParseErrors = mergeByEntityID(into.ParseErrors, partial.ParseErrors, func(item ParseError) string { return item.EntityID })
 	into.Types = mergeTypes(into.Types, partial.Types)
 	into.Declarations = append(into.Declarations, partial.Declarations...)
 	into.Exports = append(into.Exports, partial.Exports...)
 	into.ModuleExportObservations = append(into.ModuleExportObservations, partial.ModuleExportObservations...)
-	into.ExportSites = mergeByEntityID(into.ExportSites, partial.ExportSites, func(item ExportSiteFact) string { return item.ID })
+	into.ExportSites = mergeExportSites(into.ExportSites, partial.ExportSites)
 	into.DeclarationSourceCandidates = append(into.DeclarationSourceCandidates, partial.DeclarationSourceCandidates...)
 	into.DeclarationSources = append(into.DeclarationSources, partial.DeclarationSources...)
 	into.DeclarationSourceOutcomes = append(into.DeclarationSourceOutcomes, partial.DeclarationSourceOutcomes...)
@@ -296,7 +361,6 @@ func mergeSnapshot(into *Snapshot, contribution *validatedContribution) error {
 			into.SourceTracking[id] = support
 		}
 	}
-	return nil
 }
 
 func sortSnapshot(snapshot *Snapshot) {
@@ -337,36 +401,42 @@ func sortSnapshot(snapshot *Snapshot) {
 	sortCallbackBindings(snapshot)
 }
 
-func mergeFunctionSlices(existing []Function, incoming []Function) ([]Function, error) {
-	index := make(map[string]int, len(existing))
+func mergeOwned[T any](family string, existing []T, incoming []T, key func(T) string) ([]T, error) {
+	if len(incoming) == 0 {
+		return existing, nil
+	}
+	index := make(map[string]int, len(existing)+len(incoming))
 	for i, item := range existing {
-		index[item.EntityID] = i
+		index[key(item)] = i
 	}
 	for _, item := range incoming {
-		if i, ok := index[item.EntityID]; ok {
+		id := key(item)
+		if i, ok := index[id]; ok {
 			if !reflect.DeepEqual(existing[i], item) {
-				return nil, fmt.Errorf("inconsistent owner function contribution for %s", item.EntityID)
+				return nil, fmt.Errorf("inconsistent owner %s contribution for %s", family, id)
 			}
 			continue
 		}
-		index[item.EntityID] = len(existing)
+		index[id] = len(existing)
 		existing = append(existing, item)
 	}
 	return existing, nil
 }
 
-func mergeByEntityID[T any](existing []T, incoming []T, entityID func(T) string) []T {
+func mergeExportSites(existing, incoming []ExportSiteFact) []ExportSiteFact {
+	if len(incoming) == 0 {
+		return existing
+	}
 	seen := make(map[string]struct{}, len(existing))
 	for _, item := range existing {
-		seen[entityID(item)] = struct{}{}
+		seen[item.ID] = struct{}{}
 	}
 	for _, item := range incoming {
-		id := entityID(item)
-		if _, ok := seen[id]; ok {
+		if _, ok := seen[item.ID]; ok {
 			continue
 		}
 		existing = append(existing, item)
-		seen[id] = struct{}{}
+		seen[item.ID] = struct{}{}
 	}
 	return existing
 }

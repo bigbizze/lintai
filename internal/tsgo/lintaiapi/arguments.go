@@ -161,8 +161,8 @@ func (e *extractor) classifyDeclarationInitializer(fact *DeclarationFact, node *
 	}
 	var err error
 	fact.Initializer, fact.InitializerIncomplete, err = mergeDeclarationInitializer(fact.ID, fact.Initializer, fact.InitializerIncomplete, initializer, reason)
-	if err != nil && e.originError == nil {
-		e.originError = err
+	if err != nil && e.extractErr == nil {
+		e.extractErr = err
 	}
 }
 

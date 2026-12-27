@@ -10,6 +10,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bigbizze/lintai/internal/tsgo/internal/bundled"
+	"github.com/bigbizze/lintai/internal/tsgo/internal/compiler"
+	"github.com/bigbizze/lintai/internal/tsgo/internal/vfs/osvfs"
 	"github.com/bigbizze/lintai/observe"
 )
 
@@ -208,6 +211,109 @@ func TestMergeSnapshotTrackingRules(t *testing.T) {
 	}
 	if err := finalizeSnapshot(merged, "", nil, nil, 0, nil, nil, nil, nil, nil); merged.trackingConflict != "fn:1" || err == nil || !strings.Contains(err.Error(), "inconsistent TypeScript tracking support for fn:1") {
 		t.Fatalf("conflict=%q err=%v, want tracking conflict for fn:1", merged.trackingConflict, err)
+	}
+}
+
+func TestMergeSnapshotOwnedFamilyRules(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		first *Snapshot
+		other *Snapshot
+	}{
+		{
+			name:  "modules",
+			first: &Snapshot{Modules: []Module{{EntityID: "mod:a", Path: "a.ts"}}},
+			other: &Snapshot{Modules: []Module{{EntityID: "mod:a", Path: "b.ts"}}},
+		},
+		{
+			name:  "functions",
+			first: &Snapshot{Functions: []Function{{EntityID: "fn:a", Name: "a"}}},
+			other: &Snapshot{Functions: []Function{{EntityID: "fn:a", Name: "b"}}},
+		},
+		{
+			name:  "import edges",
+			first: &Snapshot{ImportEdges: []ImportEdge{{EntityID: "site:1", Specifier: "./a"}}},
+			other: &Snapshot{ImportEdges: []ImportEdge{{EntityID: "site:1", Specifier: "./b"}}},
+		},
+		{
+			name:  "opaque imports",
+			first: &Snapshot{ImportsOpaque: []ImportOpaque{{EntityID: "site:2", FromPath: "a.ts"}}},
+			other: &Snapshot{ImportsOpaque: []ImportOpaque{{EntityID: "site:2", FromPath: "b.ts"}}},
+		},
+		{
+			name:  "call edges",
+			first: &Snapshot{CallEdges: []CallEdge{{EntityID: "site:3", ToSemanticKey: "fn:1"}}},
+			other: &Snapshot{CallEdges: []CallEdge{{EntityID: "site:3", ToSemanticKey: "fn:2"}}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			merged := &Snapshot{}
+			if err := mergeSnapshot(merged, &validatedContribution{Snapshot: tc.first}); err != nil {
+				t.Fatal(err)
+			}
+			if err := mergeSnapshot(merged, &validatedContribution{Snapshot: tc.other}); err == nil {
+				t.Fatalf("expected inconsistent owner error for %s", tc.name)
+			}
+		})
+	}
+
+	root := t.TempDir()
+	files := writeWorkspace(t, root, map[string]string{
+		"a/tsconfig.json": `{"compilerOptions":{"module":"preserve","moduleResolution":"bundler"},"include":["*.ts"]}`,
+		"b/tsconfig.json": `{"compilerOptions":{"module":"preserve","moduleResolution":"bundler"},"include":["*.ts"]}`,
+		"a/app.ts": `import { shared } from "../b/lib";
+export function run(path: string) {
+  shared();
+  return import(path);
+}
+`,
+		"b/lib.ts": `export function shared() { return 1; }`,
+	})
+	host := compiler.NewCompilerHost(bundled.WrapFS(osvfs.FS()), bundled.LibPath(), nil, nil, nil)
+	timing := &extractTiming{}
+	plan, err := planOrdinary(context.Background(), host, root, files, nil, false, false, newConfigCache(host), timing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.programs) != 2 {
+		t.Fatalf("expected 2 ordinary programs, got %d", len(plan.programs))
+	}
+	seen := map[string]map[string]bool{
+		"module":        {},
+		"function":      {},
+		"import":        {},
+		"opaque import": {},
+		"call edge":     {},
+	}
+	checkUnique := func(family, id string) {
+		if seen[family][id] {
+			t.Fatalf("duplicate %s entity %s across programs", family, id)
+		}
+		seen[family][id] = true
+	}
+	for _, owner := range plan.programs {
+		partial, err := buildSnapshotForGroup(context.Background(), host, root, files, plan, owner, nil, nil, nil, nil, timing, demandForRelations(nil), nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range partial.Modules {
+			checkUnique("module", item.EntityID)
+		}
+		for _, item := range partial.Functions {
+			checkUnique("function", item.EntityID)
+		}
+		for _, item := range partial.ImportEdges {
+			checkUnique("import", item.EntityID)
+		}
+		for _, item := range partial.ImportsOpaque {
+			checkUnique("opaque import", item.EntityID)
+		}
+		for _, item := range partial.CallEdges {
+			checkUnique("call edge", item.EntityID)
+		}
+	}
+	if len(seen["module"]) != 2 || len(seen["function"]) != 2 || len(seen["import"]) != 1 || len(seen["opaque import"]) != 1 || len(seen["call edge"]) != 1 {
+		t.Fatalf("unexpected multi-program counts: %+v", seen)
 	}
 }
 

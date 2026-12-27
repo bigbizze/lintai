@@ -169,10 +169,7 @@ type shapeProp struct {
 
 // emitFunctionType records the facts of a parameter or return type and of
 // every type that those facts refer to, and returns the type ID.
-func (e *extractor) emitFunctionType(root *checker.Type, origin observationOrigin) string {
-	if !e.validateOrigin(origin, "type", nil) {
-		return ""
-	}
+func (e *extractor) emitFunctionType(root *checker.Type) string {
 	if root == nil {
 		return ""
 	}

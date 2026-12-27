@@ -11,7 +11,6 @@ import (
 
 	"github.com/bigbizze/lintai/internal/tsgo/internal/ast"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/bundled"
-	"github.com/bigbizze/lintai/internal/tsgo/internal/checker"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/compiler"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/tspath"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/vfs/osvfs"
@@ -107,8 +106,8 @@ function exercise(cap: Capabilities, other: Other, inline: Inline, getter: Gette
 	}
 	owner := plan.programs[0]
 	partial, err := buildSnapshotForGroup(context.Background(), host, root, files,
-		owner.group, owner.prepared, nil, nil, nil, nil, timing,
-		demandForRelations(nil), nil, ProgramExtractionState{plan: plan, owner: owner})
+		plan, owner, nil, nil, nil, nil, timing,
+		demandForRelations(nil), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -395,45 +394,46 @@ func TestObservationOriginValidation(t *testing.T) {
 	}
 	file := a.prepared.program.GetSourceFile(tspath.RootedFilePathFromAbsolute(path("a/a.ts")))
 	other := b.prepared.program.GetSourceFile(tspath.RootedFilePathFromAbsolute(path("b/b.ts")))
-	typeChecker, done := a.prepared.program.GetTypeChecker(context.Background())
-	defer done()
-	signature := typeChecker.GetSignatureFromDeclaration(file.Statements.Nodes[0])
-	if signature == nil {
-		t.Fatal("fixture has no signature")
-	}
-	typ := typeChecker.GetReturnTypeOfSignature(signature)
 	ex := &extractor{
-		workspaceRoot: root, host: host, program: a.prepared.program, checker: typeChecker,
-		demand:       DemandTypeStructure,
+		workspaceRoot: root, host: host, program: a.prepared.program,
+		filesByPath:  map[string]*ast.SourceFile{path("a/a.ts"): file},
 		programState: ProgramExtractionState{plan: plan, owner: a},
-		typeFacts:    make(map[string]*TypeFact), typeIDs: make(map[*checker.Type]string),
-		typeKeys: make(map[typeKeyAt]typeKeyResult), typeFactSeen: make(map[*checker.Type]struct{}),
-		typeShapes: make(map[*checker.Type]*typeShape), typeTruncated: make(map[*checker.Type]struct{}),
 	}
-	valid := observationOrigin{rootFile: path("a/a.ts"), context: a}
-	wrong := observationOrigin{rootFile: valid.rootFile, context: b}
-	if got := ex.emitFunctionType(typ, wrong); got != "" || ex.originError == nil || len(ex.typeFacts) != 0 {
-		t.Fatalf("wrong real context mutated type state: id=%q error=%v", got, ex.originError)
+	walk, err := ex.beginRoot(path("a/a.ts"))
+	if err != nil || walk == nil || walk.file != file || walk.path != path("a/a.ts") {
+		t.Fatalf("valid root failed: walk=%+v err=%v", walk, err)
 	}
-	ex.originError = nil
-	if got := ex.emitFunctionType(typ, valid); got == "" || ex.originError != nil {
-		t.Fatalf("valid type contribution failed: id=%q error=%v", got, ex.originError)
+	if walk, err := ex.beginRoot(path("b/b.ts")); err == nil || walk != nil {
+		t.Fatalf("wrong configured owner accepted: walk=%+v err=%v", walk, err)
 	}
-	before := len(ex.typeFacts)
-	if got := ex.emitFunctionType(typ, wrong); got != "" || ex.originError == nil || len(ex.typeFacts) != before {
-		t.Fatalf("wrong context bypassed a populated type cache: id=%q error=%v", got, ex.originError)
+	wrongProgram := &extractor{
+		workspaceRoot: root, host: host, program: b.prepared.program,
+		filesByPath:  map[string]*ast.SourceFile{path("a/a.ts"): file},
+		programState: ProgramExtractionState{plan: plan, owner: a},
 	}
-	ex.originError = nil
-	if ex.validateOrigin(valid, "function", other.AsNode()) || ex.originError == nil {
-		t.Fatal("wrong direct-root node was accepted")
+	if walk, err := wrongProgram.beginRoot(path("a/a.ts")); err == nil || walk != nil {
+		t.Fatalf("mismatched program accepted: walk=%+v err=%v", walk, err)
 	}
-	ex.originError = nil
-	ex.collectAccess(other.AsNode(), nil, valid)
-	if ex.originError == nil || len(ex.accesses) != 0 {
-		t.Fatal("direct source-site collector accepted a foreign node")
+	foreignFile := &extractor{
+		workspaceRoot: root, host: host, program: a.prepared.program,
+		filesByPath:  map[string]*ast.SourceFile{path("a/a.ts"): other},
+		programState: ProgramExtractionState{plan: plan, owner: a},
 	}
-	synthetic := &extractor{programState: ProgramExtractionState{plan: plan, owner: initial}, program: initial.prepared.program}
-	if synthetic.validateOrigin(observationOrigin{rootFile: path("free.ts"), context: fallback}, "type", nil) || synthetic.originError == nil {
-		t.Fatal("distinct synthetic contexts were conflated")
+	if walk, err := foreignFile.beginRoot(path("a/a.ts")); err == nil || walk != nil {
+		t.Fatalf("foreign source file accepted under root path: walk=%+v err=%v", walk, err)
+	}
+	synthetic := &extractor{
+		program:      initial.prepared.program,
+		programState: ProgramExtractionState{plan: plan, owner: initial},
+	}
+	if walk, err := synthetic.beginRoot(path("free.ts")); err != nil || walk == nil {
+		t.Fatalf("valid synthetic root failed: walk=%+v err=%v", walk, err)
+	}
+	if walk, err := synthetic.beginRoot(path("c/fallback.ts")); err == nil || walk != nil {
+		t.Fatalf("distinct synthetic contexts were conflated: walk=%+v err=%v", walk, err)
+	}
+	auxiliary := &extractor{program: a.prepared.program}
+	if walk, err := auxiliary.beginRoot(path("a/a.ts")); err == nil || walk != nil {
+		t.Fatalf("unplanned extractor accepted root: walk=%+v err=%v", walk, err)
 	}
 }

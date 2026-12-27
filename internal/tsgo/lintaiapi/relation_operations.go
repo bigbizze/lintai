@@ -32,6 +32,7 @@ const (
 	DemandParameterUses
 	DemandArgumentBindings
 	DemandArgumentFunctions
+	DemandMembership
 	demandBitLimit
 )
 
@@ -51,37 +52,53 @@ func (m DemandMask) needsWalkFacts() bool {
 		DemandArguments) != 0
 }
 
-// The groups keep the table below explicit while documenting shared roots.
-// Type rows need signature, exported-declaration and assertion roots so that
-// their structure and locations do not depend on which root first exposed a
-// type. Every entry with DemandTypeStructure therefore also has DemandAssertions.
+// demandRequires records direct prerequisite families so relation rows name
+// only their own family and demandForRelations closes masks once. Type rows
+// need signature, exported-declaration and assertion roots so their structure
+// and locations do not depend on which root first exposed a type.
+var demandRequires = map[DemandMask]DemandMask{
+	DemandCalls:                   DemandFunctions,
+	DemandCallDeclarations:        DemandCalls,
+	DemandFunctionRefs:            DemandFunctions,
+	DemandTypeRefs:                DemandFunctions,
+	DemandAccesses:                DemandFunctions,
+	DemandAmbient:                 DemandFunctions,
+	DemandSuspensions:             DemandFunctions,
+	DemandSignatures:              DemandFunctions,
+	DemandDeclarationTypes:        DemandExports | DemandTypeStructure,
+	DemandTypeStructure:           DemandSignatures | DemandDeclarationTypes | DemandAssertions,
+	DemandArguments:               DemandCalls,
+	DemandParameterBindings:       DemandFunctions,
+	DemandDeclarationInitializers: DemandFunctions | DemandExports,
+	DemandAssertions:              DemandFunctions,
+	DemandParameterUses:           DemandCalls,
+	DemandArgumentBindings:        DemandCalls,
+	DemandArgumentFunctions:       DemandCalls | DemandFunctionRefs,
+}
+
+func closeDemand(mask DemandMask) DemandMask {
+	for {
+		expanded := mask
+		for bit, required := range demandRequires {
+			if expanded&bit != 0 {
+				expanded |= required
+			}
+		}
+		if expanded == mask {
+			return mask
+		}
+		mask = expanded
+	}
+}
+
 const (
-	functionDemand        = DemandFunctions
-	signatureDemand       = DemandFunctions | DemandSignatures
-	importDemand          = DemandImports
-	callDemand            = DemandFunctions | DemandCalls
-	callDeclarationDemand = DemandFunctions | DemandCalls | DemandCallDeclarations
-	declarationDemand     = DemandFunctions | DemandCalls | DemandCallDeclarations | DemandExports
-	exportDemand          = DemandExports
-	typeDemand            = DemandFunctions | DemandExports | DemandSignatures | DemandDeclarationTypes | DemandTypeStructure | DemandAssertions
-	declarationTypeDemand = DemandFunctions | DemandCalls | DemandCallDeclarations | DemandExports |
-		DemandSignatures | DemandDeclarationTypes | DemandTypeStructure | DemandAssertions
-	siteDemand = DemandFunctions | DemandImports | DemandCalls | DemandFunctionRefs | DemandTypeRefs |
-		DemandAccesses | DemandAmbient | DemandSuspensions | DemandExports | DemandArguments | DemandAssertions
-	locationDemand = DemandFunctions | DemandImports | DemandCalls | DemandCallDeclarations | DemandFunctionRefs |
-		DemandTypeRefs | DemandAccesses | DemandAmbient | DemandSuspensions | DemandExports |
-		DemandSignatures | DemandDeclarationTypes | DemandTypeStructure | DemandArguments | DemandAssertions
-	argumentDemand               = DemandFunctions | DemandCalls | DemandArguments
-	parameterReferenceDemand     = DemandFunctions | DemandCalls | DemandArguments | DemandParameterBindings
-	declarationInitializerDemand = DemandFunctions | DemandExports | DemandDeclarationInitializers
-	assertionDemand              = DemandFunctions | DemandAssertions
-	// Each callback binding family has its own bit, so existing relations
-	// never start it. Function arguments are bound when their fn_ref is recorded.
-	parameterUseDemand     = DemandFunctions | DemandCalls | DemandParameterUses
-	argumentBindingDemand  = DemandFunctions | DemandCalls | DemandArgumentBindings
-	argumentFunctionDemand = DemandFunctions | DemandCalls | DemandFunctionRefs | DemandArgumentFunctions
+	declarationDemand        = DemandCallDeclarations | DemandExports
+	declarationTypeDemand    = DemandCallDeclarations | DemandDeclarationTypes
+	siteDemand               = DemandImports | DemandCalls | DemandArguments | DemandFunctionRefs | DemandTypeRefs | DemandAccesses | DemandAmbient | DemandSuspensions | DemandExports | DemandAssertions
+	locationDemand           = siteDemand | DemandCallDeclarations | DemandTypeStructure
+	parameterReferenceDemand = DemandArguments | DemandParameterBindings
 	// Maps may start at ordinary call declarations as well as export targets.
-	correspondenceDemand = DemandFunctions | DemandCalls | DemandCallDeclarations | DemandExports | DemandSourceRecovery
+	correspondenceDemand = declarationDemand | DemandSourceRecovery
 )
 
 // Every key is a local base relation in backend/typescript/schema.mg. Unknown
@@ -89,98 +106,98 @@ const (
 var relationDemand = map[string]DemandMask{
 	"module":                          0,
 	"module_path":                     0,
-	"module_config":                   0,
+	"module_config":                   DemandMembership,
 	"module_owner_config":             0,
-	"fn":                              functionDemand,
-	"fn_kind":                         functionDemand,
-	"fn_container":                    functionDemand,
-	"fn_exported":                     functionDemand,
-	"fn_async":                        functionDemand,
-	"fn_owner":                        functionDemand,
-	"fn_attribution_unsupported":      functionDemand,
+	"fn":                              DemandFunctions,
+	"fn_kind":                         DemandFunctions,
+	"fn_container":                    DemandFunctions,
+	"fn_exported":                     DemandFunctions,
+	"fn_async":                        DemandFunctions,
+	"fn_owner":                        DemandFunctions,
+	"fn_attribution_unsupported":      DemandFunctions,
 	"site":                            siteDemand,
 	"site_owner":                      siteDemand,
 	"site_attribution_unsupported":    siteDemand,
-	"suspension_site":                 DemandFunctions | DemandSuspensions,
-	"meta_access":                     DemandFunctions | DemandAccesses,
+	"suspension_site":                 DemandSuspensions,
+	"meta_access":                     DemandAccesses,
 	"ambient_source":                  0,
-	"ambient_use":                     DemandFunctions | DemandAmbient,
-	"ambient_key":                     DemandFunctions | DemandAmbient,
-	"ambient_dynamic":                 DemandFunctions | DemandAmbient,
-	"ambient_write":                   DemandFunctions | DemandAmbient,
-	"global_ref":                      DemandFunctions | DemandAmbient,
+	"ambient_use":                     DemandAmbient,
+	"ambient_key":                     DemandAmbient,
+	"ambient_dynamic":                 DemandAmbient,
+	"ambient_write":                   DemandAmbient,
+	"global_ref":                      DemandAmbient,
 	"module_directive":                0,
 	"module_parse_error":              0,
 	"config_adjusted":                 0,
-	"import_edge":                     importDemand,
-	"import_form":                     importDemand,
-	"import_internal":                 importDemand,
-	"import_unresolved":               importDemand,
-	"import_package":                  importDemand,
-	"import_ambient":                  importDemand,
-	"import_ambient_origin":           importDemand,
-	"import_type_only":                importDemand,
-	"import_retained":                 importDemand,
-	"import_symbol":                   importDemand,
-	"import_symbol_type_only":         importDemand,
-	"import_opaque":                   importDemand,
-	"type_ref":                        DemandFunctions | DemandTypeRefs,
-	"type_ref_target":                 DemandFunctions | DemandTypeRefs,
-	"type_assertion":                  assertionDemand,
-	"type_assertion_const":            assertionDemand,
-	"type_assertion_operand":          assertionDemand,
-	"type_assertion_target":           typeDemand,
-	"type_assertion_source":           typeDemand,
-	"call_site":                       callDemand,
-	"call_edge":                       callDemand,
-	"external_call":                   callDemand,
-	"call_unresolved":                 callDemand,
-	"call_declaration":                callDeclarationDemand,
-	"call_declaration_incomplete":     callDeclarationDemand,
-	"call_arg":                        argumentDemand,
-	"call_args_incomplete":            argumentDemand,
+	"import_edge":                     DemandImports,
+	"import_form":                     DemandImports,
+	"import_internal":                 DemandImports,
+	"import_unresolved":               DemandImports,
+	"import_package":                  DemandImports,
+	"import_ambient":                  DemandImports,
+	"import_ambient_origin":           DemandImports,
+	"import_type_only":                DemandImports,
+	"import_retained":                 DemandImports,
+	"import_symbol":                   DemandImports,
+	"import_symbol_type_only":         DemandImports,
+	"import_opaque":                   DemandImports,
+	"type_ref":                        DemandTypeRefs,
+	"type_ref_target":                 DemandTypeRefs,
+	"type_assertion":                  DemandAssertions,
+	"type_assertion_const":            DemandAssertions,
+	"type_assertion_operand":          DemandAssertions,
+	"type_assertion_target":           DemandTypeStructure,
+	"type_assertion_source":           DemandTypeStructure,
+	"call_site":                       DemandCalls,
+	"call_edge":                       DemandCalls,
+	"external_call":                   DemandCalls,
+	"call_unresolved":                 DemandCalls,
+	"call_declaration":                DemandCallDeclarations,
+	"call_declaration_incomplete":     DemandCallDeclarations,
+	"call_arg":                        DemandArguments,
+	"call_args_incomplete":            DemandArguments,
 	"param_ref":                       parameterReferenceDemand,
 	"param_ref_unsupported":           parameterReferenceDemand,
-	"param_assigned":                  DemandFunctions | DemandParameterBindings,
+	"param_assigned":                  DemandParameterBindings,
 	"declaration_member":              declarationDemand,
-	"fn_ref":                          DemandFunctions | DemandFunctionRefs,
-	"fn_value_escape":                 callDemand,
-	"fn_value_escape_target":          callDemand,
-	"fn_value_escape_unknown":         callDemand,
-	"param_call":                      parameterUseDemand,
-	"param_escape":                    parameterUseDemand,
-	"call_arg_fn":                     argumentFunctionDemand,
-	"call_arg_param":                  argumentBindingDemand,
-	"call_arg_none":                   argumentBindingDemand,
-	"fn_signature":                    signatureDemand,
-	"signature_arity":                 signatureDemand,
-	"signature_param":                 typeDemand,
-	"signature_param_optional":        signatureDemand,
-	"signature_param_rest":            signatureDemand,
-	"signature_returns":               typeDemand,
-	"signature_complete":              signatureDemand,
-	"signature_incomplete":            signatureDemand,
-	"fn_signature_omitted":            functionDemand,
-	"type_kind":                       typeDemand,
-	"type_named":                      typeDemand,
-	"type_origin_kind":                typeDemand,
-	"type_arg":                        typeDemand,
-	"type_arg_optional":               typeDemand,
-	"type_arg_rest":                   typeDemand,
-	"type_readonly":                   typeDemand,
-	"type_member":                     typeDemand,
-	"type_literal":                    typeDemand,
-	"type_param_name":                 typeDemand,
-	"type_prop":                       typeDemand,
-	"type_prop_optional":              typeDemand,
-	"type_prop_readonly":              typeDemand,
-	"type_prop_visibility":            typeDemand,
-	"type_sig_param":                  typeDemand,
-	"type_sig_param_optional":         typeDemand,
-	"type_sig_param_rest":             typeDemand,
-	"type_sig_returns":                typeDemand,
-	"type_incomplete":                 typeDemand,
-	"type_display":                    typeDemand,
+	"fn_ref":                          DemandFunctionRefs,
+	"fn_value_escape":                 DemandCalls,
+	"fn_value_escape_target":          DemandCalls,
+	"fn_value_escape_unknown":         DemandCalls,
+	"param_call":                      DemandParameterUses,
+	"param_escape":                    DemandParameterUses,
+	"call_arg_fn":                     DemandArgumentFunctions,
+	"call_arg_param":                  DemandArgumentBindings,
+	"call_arg_none":                   DemandArgumentBindings,
+	"fn_signature":                    DemandSignatures,
+	"signature_arity":                 DemandSignatures,
+	"signature_param":                 DemandTypeStructure,
+	"signature_param_optional":        DemandSignatures,
+	"signature_param_rest":            DemandSignatures,
+	"signature_returns":               DemandTypeStructure,
+	"signature_complete":              DemandSignatures,
+	"signature_incomplete":            DemandSignatures,
+	"fn_signature_omitted":            DemandFunctions,
+	"type_kind":                       DemandTypeStructure,
+	"type_named":                      DemandTypeStructure,
+	"type_origin_kind":                DemandTypeStructure,
+	"type_arg":                        DemandTypeStructure,
+	"type_arg_optional":               DemandTypeStructure,
+	"type_arg_rest":                   DemandTypeStructure,
+	"type_readonly":                   DemandTypeStructure,
+	"type_member":                     DemandTypeStructure,
+	"type_literal":                    DemandTypeStructure,
+	"type_param_name":                 DemandTypeStructure,
+	"type_prop":                       DemandTypeStructure,
+	"type_prop_optional":              DemandTypeStructure,
+	"type_prop_readonly":              DemandTypeStructure,
+	"type_prop_visibility":            DemandTypeStructure,
+	"type_sig_param":                  DemandTypeStructure,
+	"type_sig_param_optional":         DemandTypeStructure,
+	"type_sig_param_rest":             DemandTypeStructure,
+	"type_sig_returns":                DemandTypeStructure,
+	"type_incomplete":                 DemandTypeStructure,
+	"type_display":                    DemandTypeStructure,
 	"declaration":                     declarationDemand,
 	"declaration_origin":              declarationDemand,
 	"declaration_metadata_incomplete": declarationDemand,
@@ -188,13 +205,13 @@ var relationDemand = map[string]DemandMask{
 	"declaration_type":                declarationTypeDemand,
 	"declaration_type_incomplete":     declarationTypeDemand,
 	"declaration_fn":                  declarationDemand,
-	"module_export":                   exportDemand,
-	"export_target":                   exportDemand,
+	"module_export":                   DemandExports,
+	"export_target":                   DemandExports,
 	// Re-export syntax shares the import site and its module-reference tracking key.
 	"export_via":                   DemandExports | DemandImports,
 	"export_reexport":              DemandExports | DemandImports,
-	"export_incomplete":            exportDemand,
-	"module_exports_incomplete":    exportDemand,
+	"export_incomplete":            DemandExports,
+	"module_exports_incomplete":    DemandExports,
 	"declaration_source_candidate": correspondenceDemand,
 	"declaration_source":           correspondenceDemand,
 	"declaration_source_outcome":   correspondenceDemand,
@@ -214,8 +231,8 @@ var relationDemand = map[string]DemandMask{
 	"location":                     locationDemand,
 
 	// Initializers classify export-target variables without walkFacts.
-	"declaration_initializer_fn":            declarationInitializerDemand,
-	"declaration_initializer_fn_incomplete": declarationInitializerDemand,
+	"declaration_initializer_fn":            DemandDeclarationInitializers,
+	"declaration_initializer_fn_incomplete": DemandDeclarationInitializers,
 }
 
 func demandForRelations(relations []string) DemandMask {
@@ -230,5 +247,5 @@ func demandForRelations(relations []string) DemandMask {
 		}
 		mask |= demand
 	}
-	return mask
+	return closeDemand(mask)
 }

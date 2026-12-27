@@ -284,7 +284,7 @@ func (e *extractor) recordParameterEscape(source callSource, value *ast.Node, si
 // recordArgumentBindings classifies each fixed runtime parameter slot of the
 // call edge target. Function arguments are registered as pending and bound
 // when walkFacts records their fn_ref.
-func (e *extractor) recordArgumentBindings(source callSource, node *ast.Node, site string, target *functionDescriptor, fileState *fileWalkState) {
+func (e *extractor) recordArgumentBindings(source callSource, node *ast.Node, site string, target *functionDescriptor, root *rootWalk) {
 	if target.node == nil || !(ast.IsCallExpression(node) || ast.IsNewExpression(node)) {
 		return
 	}
@@ -329,10 +329,10 @@ func (e *extractor) recordArgumentBindings(source callSource, node *ast.Node, si
 			continue
 		}
 		if ast.IsFunctionExpressionOrArrowFunction(value) || ast.IsIdentifier(value) || ast.IsPropertyAccessExpression(value) {
-			if fileState.pendingArguments == nil {
-				fileState.pendingArguments = make(map[*ast.Node]argumentSlot)
+			if root.pendingArguments == nil {
+				root.pendingArguments = make(map[*ast.Node]argumentSlot)
 			}
-			fileState.pendingArguments[value] = argumentSlot{site: site, index: position}
+			root.pendingArguments[value] = argumentSlot{site: site, index: position}
 		}
 	}
 }
@@ -346,14 +346,6 @@ func (e *extractor) absentValue(value *ast.Node) bool {
 		return e.checker.IsUndefinedSymbol(e.checker.GetSymbolAtLocation(value))
 	}
 	return false
-}
-
-func mergeCallbackBindings(into, partial *Snapshot) {
-	into.ParameterCalls = append(into.ParameterCalls, partial.ParameterCalls...)
-	into.ParameterEscapes = append(into.ParameterEscapes, partial.ParameterEscapes...)
-	into.ArgumentFunctions = append(into.ArgumentFunctions, partial.ArgumentFunctions...)
-	into.ArgumentParameters = append(into.ArgumentParameters, partial.ArgumentParameters...)
-	into.ArgumentNone = append(into.ArgumentNone, partial.ArgumentNone...)
 }
 
 func sortCallbackBindings(snap *Snapshot) {

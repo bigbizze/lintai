@@ -12,98 +12,92 @@ import (
 	"github.com/bigbizze/lintai/internal/tsgo/internal/tspath"
 )
 
-func (e *extractor) walkFacts(node *ast.Node, currentFunction *functionState, origin observationOrigin, fileState *fileWalkState) {
+func (e *extractor) walkFacts(node *ast.Node, currentFunction *functionState, root *rootWalk) {
 	if e.programState.visits != nil {
 		e.programState.visits.walkFacts++
 	}
 	if node == nil {
 		return
 	}
-	if !e.validateOrigin(origin, "source-site traversal", node) {
-		return
-	}
 	if e.demand.has(DemandSuspensions) {
 		if node.Kind == ast.KindAwaitExpression {
-			e.collectSuspension(node, "await", currentFunction, origin)
+			e.collectSuspension(node, "await", currentFunction)
 		} else if node.Kind == ast.KindForOfStatement && node.AsForInOrOfStatement().AwaitModifier != nil {
-			e.collectSuspension(node, "for_await", currentFunction, origin)
+			e.collectSuspension(node, "for_await", currentFunction)
 		} else if node.Kind == ast.KindVariableDeclarationList && ast.IsVarAwaitUsing(node) {
-			e.collectSuspension(node, "await_using", currentFunction, origin)
+			e.collectSuspension(node, "await_using", currentFunction)
 		}
 	}
 	if e.demand.has(DemandAccesses) && ast.IsPropertyAccessExpression(node) {
-		e.collectAccess(node, currentFunction, origin)
+		e.collectAccess(node, currentFunction)
 	}
 	if e.demand.has(DemandImports) {
 		switch {
 		case ast.IsImportDeclaration(node):
-			e.collectImport(node, node.ModuleSpecifier(), ImportFormStatic, node.ImportClause() != nil && node.ImportClause().IsTypeOnly(), currentFunction, origin)
+			e.collectImport(node, node.ModuleSpecifier(), ImportFormStatic, node.ImportClause() != nil && node.ImportClause().IsTypeOnly(), currentFunction)
 		case ast.IsExportDeclaration(node) && node.ModuleSpecifier() != nil:
-			e.collectImport(node, node.ModuleSpecifier(), ImportFormReexport, node.IsTypeOnly(), currentFunction, origin)
+			e.collectImport(node, node.ModuleSpecifier(), ImportFormReexport, node.IsTypeOnly(), currentFunction)
 		case ast.IsExternalModuleImportEqualsDeclaration(node):
-			e.collectImport(node, node.AsImportEqualsDeclaration().ModuleReference.Expression(), ImportFormImportEquals, node.IsTypeOnly(), currentFunction, origin)
+			e.collectImport(node, node.AsImportEqualsDeclaration().ModuleReference.Expression(), ImportFormImportEquals, node.IsTypeOnly(), currentFunction)
 		case ast.IsLiteralImportTypeNode(node):
-			e.collectImport(node, node.AsImportTypeNode().Argument.AsLiteralTypeNode().Literal, ImportFormImportType, true, currentFunction, origin)
+			e.collectImport(node, node.AsImportTypeNode().Argument.AsLiteralTypeNode().Literal, ImportFormImportType, true, currentFunction)
 		case ast.IsImportCall(node):
 			if arguments := node.Arguments(); len(arguments) > 0 {
 				if ast.IsStringLiteralLike(arguments[0]) {
-					e.collectImport(node, arguments[0], ImportFormDynamic, false, currentFunction, origin)
+					e.collectImport(node, arguments[0], ImportFormDynamic, false, currentFunction)
 				} else {
-					e.collectOpaqueImport(node, currentFunction, origin)
+					e.collectOpaqueImport(node, currentFunction)
 				}
 			}
 		case ast.IsRequireCall(node, true):
-			e.collectImport(node, node.Arguments()[0], ImportFormRequire, false, currentFunction, origin)
+			e.collectImport(node, node.Arguments()[0], ImportFormRequire, false, currentFunction)
 		case ast.IsRequireCall(node, false):
-			e.collectOpaqueImport(node, currentFunction, origin)
+			e.collectOpaqueImport(node, currentFunction)
 		}
 	}
 	switch {
 	case e.demand.has(DemandTypeRefs) && ast.IsTypeReferenceNode(node):
-		e.collectTypeRef(node.AsTypeReferenceNode().TypeName, node.AsTypeReferenceNode().TypeName.AsNode(), currentFunction, origin)
+		e.collectTypeRef(node.AsTypeReferenceNode().TypeName, node.AsTypeReferenceNode().TypeName.AsNode(), currentFunction)
 	case e.demand.has(DemandTypeRefs) && ast.IsExpressionWithTypeArguments(node):
 		expression := node.AsExpressionWithTypeArguments().Expression
-		e.collectTypeRef(expression.AsNode(), expression.AsNode(), currentFunction, origin)
+		e.collectTypeRef(expression.AsNode(), expression.AsNode(), currentFunction)
 	case e.demand.has(DemandCalls) && (ast.IsCallExpression(node) || ast.IsNewExpression(node) || ast.IsTaggedTemplateExpression(node)) && !ast.IsImportCall(node) && !ast.IsRequireCall(node, false):
-		e.collectCall(e.callSourceFor(node, currentFunction), node, origin, fileState)
+		e.collectCall(e.callSourceFor(node, currentFunction), node, root)
 	}
 	if e.demand.has(DemandAssertions) && isTypeAssertionNode(node) {
-		e.collectTypeAssertion(node, currentFunction, origin)
+		e.collectTypeAssertion(node, currentFunction)
 	}
-	if fileState.ambientFile != nil {
+	if root.ambientFile != nil {
 		switch node.Kind {
 		case ast.KindIdentifier:
-			e.matchAmbient(fileState.ambientFile, node, currentFunction, origin)
-			e.matchGlobalRef(fileState.ambientFile, node, currentFunction, origin)
+			e.matchAmbient(root, node, currentFunction)
+			e.matchGlobalRef(root, node, currentFunction)
 		case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression, ast.KindBindingElement, ast.KindShorthandPropertyAssignment, ast.KindPropertyAssignment:
-			e.matchAmbientMember(fileState.ambientFile, node, currentFunction, origin)
+			e.matchAmbientMember(root, node, currentFunction)
 		}
 	}
-	if fileState.functionRefs && ast.IsIdentifier(node) {
-		e.matchFnRef(node, currentFunction, origin, fileState)
+	if root.functionRefs && ast.IsIdentifier(node) {
+		e.matchFnRef(node, currentFunction, root)
 	}
 
 	var functionOwner *functionState
 	if ast.IsFunctionLike(node) {
 		record := e.functionNodes[node]
 		functionOwner = newFunctionState(node, record, currentFunction)
-		if record != nil && node.Body() != nil && fileState.functionRefs && createsFunctionValue(node) {
+		if record != nil && node.Body() != nil && root.functionRefs && createsFunctionValue(node) {
 			ref := e.recordFnRef(e.callSourceFor(node, currentFunction), record, node)
-			if slot, ok := fileState.pendingArguments[node]; ok {
+			if slot, ok := root.pendingArguments[node]; ok {
 				e.argumentFunctions = append(e.argumentFunctions, ArgumentFunction{Site: slot.site, Index: slot.index, Ref: ref})
 			}
 		}
 	}
 	node.ForEachChild(func(child *ast.Node) bool {
-		e.walkFacts(child, e.childFunctionOwner(node, child, currentFunction, functionOwner), origin, fileState)
+		e.walkFacts(child, e.childFunctionOwner(node, child, currentFunction, functionOwner), root)
 		return false
 	})
 }
 
-func (e *extractor) collectSuspension(node *ast.Node, kind string, owner *functionState, origin observationOrigin) {
-	if !e.validateOrigin(origin, "collectSuspension", node) {
-		return
-	}
+func (e *extractor) collectSuspension(node *ast.Node, kind string, owner *functionState) {
 	file := ast.GetSourceFileOfNode(node)
 	if file == nil {
 		return
@@ -118,10 +112,7 @@ func (e *extractor) collectSuspension(node *ast.Node, kind string, owner *functi
 	e.suspensionSites = append(e.suspensionSites, site)
 }
 
-func (e *extractor) collectAccess(node *ast.Node, owner *functionState, origin observationOrigin) {
-	if !e.validateOrigin(origin, "collectAccess", node) {
-		return
-	}
+func (e *extractor) collectAccess(node *ast.Node, owner *functionState) {
 	access := node.AsPropertyAccessExpression()
 	meta := access.Expression
 	if meta == nil || !ast.IsMetaProperty(meta) || meta.AsMetaProperty().KeywordToken != ast.KindImportKeyword || !ast.NodeIsPresent(meta.Name()) || meta.Name().Text() != "meta" ||
@@ -212,10 +203,7 @@ func (e *extractor) moduleParseError(file *ast.SourceFile, relative string) (Par
 	}, true
 }
 
-func (e *extractor) collectTypeRef(nameNode *ast.Node, rangeNode *ast.Node, owner *functionState, origin observationOrigin) {
-	if !e.validateOrigin(origin, "collectTypeRef", rangeNode) {
-		return
-	}
+func (e *extractor) collectTypeRef(nameNode *ast.Node, rangeNode *ast.Node, owner *functionState) {
 	if nameNode == nil || rangeNode == nil {
 		return
 	}
