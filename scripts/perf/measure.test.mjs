@@ -182,6 +182,8 @@ test("parseArgs validates required options, defaults, and strict errors", () => 
 		"/tmp/out",
 		"--workload",
 		"many-small-catalog-helper",
+		"--fact-limit",
+		"250000",
 		"--gogc",
 		"200",
 		"--timings",
@@ -192,6 +194,7 @@ test("parseArgs validates required options, defaults, and strict errors", () => 
 	assert.equal(opts.warmups, 1);
 	assert.equal(opts.gomaxprocs, 4);
 	assert.equal(opts.ruleWorkers, 4);
+	assert.equal(opts.factLimit, 250000);
 	assert.equal(opts.gogc, 200);
 	assert.equal(opts.workload, "many-small-catalog-helper");
 	assert.equal(opts.timings, true);
@@ -215,6 +218,10 @@ test("parseArgs validates required options, defaults, and strict errors", () => 
 		/--out-dir is required/,
 	);
 	assert.throws(() => parseArgs([...base, "--pairs", "0"]), /--pairs must be an integer >= 1/);
+	assert.throws(
+		() => parseArgs([...base, "--fact-limit", ""]),
+		/--fact-limit must be an integer >= 1/,
+	);
 	assert.throws(() => parseArgs([...base, "--gogc", "abc"]), /--gogc must be/);
 	assert.throws(() => parseArgs([...base, "--workload", "nope"]), /Unknown workload/);
 	assert.throws(() => parseArgs([...base, "--workload"]), /--workload.*argument missing/);
@@ -229,6 +236,10 @@ test("generateWorkload creates small and many-small-catalog-helper workloads and
 	);
 	assert.throws(
 		() => generateWorkload(templatePerfDir, "many-small-catalog-helper"),
+		/Refusing to generate/,
+	);
+	assert.throws(
+		() => generateWorkload(templatePerfDir, "vr-selective-root"),
 		/Refusing to generate/,
 	);
 

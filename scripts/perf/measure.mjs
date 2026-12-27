@@ -38,6 +38,7 @@ function formatUsage() {
 		"  --warmups <n>             Number of warm-up pairs before measurement (default: 1)",
 		"  --gomaxprocs <n>          Fixed GOMAXPROCS value (default: 4)",
 		"  --rule-workers <n>        Fixed --rule-workers value (default: 4)",
+		"  --fact-limit <n>          Fixed --fact-limit value (default: lintai default)",
 		"  --gogc <val>              Fixed GOGC: default, off, or positive integer (default: default)",
 		"  --timings                 Pass --timings to lintai",
 		"  -h, --help                Show this help message",
@@ -76,6 +77,7 @@ export function parseArgs(argv) {
 			workload: { type: "string", default: DEFAULT_WORKLOAD },
 			gomaxprocs: { type: "string", default: "4" },
 			"rule-workers": { type: "string", default: "4" },
+			"fact-limit": { type: "string" },
 			gogc: { type: "string", default: "default" },
 			pairs: { type: "string", default: "5" },
 			warmups: { type: "string", default: "1" },
@@ -92,6 +94,10 @@ export function parseArgs(argv) {
 		workload: normalizeWorkload(values.workload),
 		gomaxprocs: parseIntArg("--gomaxprocs", values.gomaxprocs, 1),
 		ruleWorkers: parseIntArg("--rule-workers", values["rule-workers"], 1),
+		factLimit:
+			values["fact-limit"] === undefined
+				? null
+				: parseIntArg("--fact-limit", values["fact-limit"], 1),
 		gogc: parseGogc(values.gogc),
 		pairs: parseIntArg("--pairs", values.pairs, 1),
 		warmups: parseIntArg("--warmups", values.warmups, 0),
@@ -307,6 +313,7 @@ function runCheck(opts, binary, label) {
 		"--rule-workers",
 		String(opts.ruleWorkers),
 	];
+	if (opts.factLimit !== null) lintaiArgs.push("--fact-limit", String(opts.factLimit));
 	if (opts.timings) lintaiArgs.push("--timings");
 
 	const env = { ...process.env, GOMAXPROCS: String(opts.gomaxprocs) };
@@ -532,6 +539,7 @@ function main() {
 		ncpu: cpus.length,
 		gomaxprocs: runOpts.gomaxprocs,
 		rule_workers: runOpts.ruleWorkers,
+		fact_limit: runOpts.factLimit === null ? "default" : runOpts.factLimit,
 		gogc: runOpts.gogc === null ? "default" : String(runOpts.gogc),
 		workload_name: runOpts.workload,
 		workspace: runOpts.workspace,
