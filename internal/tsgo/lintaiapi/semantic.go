@@ -307,16 +307,14 @@ func commonJSInventoryUnsupported(file *ast.SourceFile) bool {
 	return visit(file.AsNode())
 }
 
-func (e *extractor) collectSemanticExports(file *ast.SourceFile, origin observationOrigin) {
+func (e *extractor) collectSemanticExports(root *rootWalk) {
 	if e.programState.visits != nil {
 		e.programState.visits.semanticExports++
 	}
-	if file == nil {
+	if root == nil || root.file == nil {
 		return
 	}
-	if !e.validateOrigin(origin, "exports", file.AsNode()) {
-		return
-	}
+	file := root.file
 	if !ast.IsExternalOrCommonJSModule(file) || file.Symbol == nil {
 		if commonJSInventoryUnsupported(file) {
 			e.moduleExportObservations = append(e.moduleExportObservations, ModuleExportObservation{
@@ -358,7 +356,7 @@ func (e *extractor) collectSemanticExports(file *ast.SourceFile, origin observat
 			items = e.exportContributionsForBinding(file, binding.name, binding.space, nil, inventory.contributions, inventory.stars)
 		} else {
 			for _, declaration := range binding.declarations {
-				id, supported := e.addDeclaration(origin, declaration, binding.symbol, binding.name, binding.declarationSpace)
+				id, supported := e.addDeclaration(declaration, binding.symbol, binding.name, binding.declarationSpace)
 				if id != "" {
 					targets = append(targets, id)
 				}
@@ -622,10 +620,7 @@ func (e *extractor) starExportInventory(file *ast.SourceFile) ([]string, []strin
 	return sortedUnique(sources), sortedUnique(reasons)
 }
 
-func (e *extractor) addDeclarationMetadata(origin observationOrigin, node *ast.Node, symbol *ast.Symbol, publicName string) (string, *DeclarationFact, bool) {
-	if !e.validateOrigin(origin, "declaration metadata", nil) {
-		return "", nil, false
-	}
+func (e *extractor) addDeclarationMetadata(node *ast.Node, symbol *ast.Symbol, publicName string) (string, *DeclarationFact, bool) {
 	return e.collectDeclarationMetadata(node, symbol, publicName, false)
 }
 
@@ -699,16 +694,16 @@ func (e *extractor) collectDeclarationMetadata(node *ast.Node, symbol *ast.Symbo
 	return id, fact, supported
 }
 
-func (e *extractor) addDeclaration(origin observationOrigin, node *ast.Node, symbol *ast.Symbol, publicName string, space string) (string, bool) {
-	id, fact, supported := e.addDeclarationMetadata(origin, node, symbol, publicName)
+func (e *extractor) addDeclaration(node *ast.Node, symbol *ast.Symbol, publicName string, space string) (string, bool) {
+	id, fact, supported := e.addDeclarationMetadata(node, symbol, publicName)
 	if fact == nil {
 		return id, false
 	}
-	if e.demand.has(DemandDeclarationTypes) {
+	if e.demand.has(DemandTypeStructure) {
 		fact.TypeSubjects = sortedUnique(append(fact.TypeSubjects, space))
 	}
 	if !supported {
-		if e.demand.has(DemandDeclarationTypes) {
+		if e.demand.has(DemandTypeStructure) {
 			fact.TypeIncomplete = append(fact.TypeIncomplete, DeclarationTypeUncertainty{space, AssociationUnsupported})
 		}
 		return id, false
@@ -723,7 +718,7 @@ func (e *extractor) addDeclaration(origin observationOrigin, node *ast.Node, sym
 	if e.demand.has(DemandDeclarationInitializers) {
 		e.classifyDeclarationInitializer(fact, node)
 	}
-	if !e.demand.has(DemandDeclarationTypes) {
+	if !e.demand.has(DemandTypeStructure) {
 		return id, true
 	}
 	fact.TypesComplete = true
@@ -732,7 +727,7 @@ func (e *extractor) addDeclaration(origin observationOrigin, node *ast.Node, sym
 			if expression := node.AsExportAssignment().Expression; expression != nil {
 				typeValue := e.checker.GetTypeAtLocation(expression)
 				if typeValue != nil {
-					e.addDeclarationType(origin, fact, SpaceValue, e.emitFunctionType(typeValue, origin))
+					e.addDeclarationType(fact, SpaceValue, e.emitFunctionType(typeValue))
 					return id, true
 				}
 			}
@@ -762,24 +757,21 @@ func (e *extractor) addDeclaration(origin observationOrigin, node *ast.Node, sym
 		fact.TypeIncomplete = append(fact.TypeIncomplete, DeclarationTypeUncertainty{space, AssociationUnresolved})
 		return id, true
 	}
-	e.addDeclarationType(origin, fact, space, e.emitFunctionType(typeValue, origin))
+	e.addDeclarationType(fact, space, e.emitFunctionType(typeValue))
 	return id, true
 }
 
 func (e *extractor) linkDeclarationFunction(fact *DeclarationFact, function string) {
 	if fact.Function != "" && fact.Function != function {
-		if e.originError == nil {
-			e.originError = fmt.Errorf("inconsistent function links for declaration %s", fact.ID)
+		if e.extractErr == nil {
+			e.extractErr = fmt.Errorf("inconsistent function links for declaration %s", fact.ID)
 		}
 		return
 	}
 	fact.Function = function
 }
 
-func (e *extractor) addDeclarationType(origin observationOrigin, fact *DeclarationFact, space string, typeID string) {
-	if !e.validateOrigin(origin, "declaration type", nil) {
-		return
-	}
+func (e *extractor) addDeclarationType(fact *DeclarationFact, space string, typeID string) {
 	if typeID == "" {
 		fact.TypesComplete = false
 		fact.TypeIncomplete = append(fact.TypeIncomplete, DeclarationTypeUncertainty{space, AssociationUnresolved})
@@ -804,7 +796,7 @@ func (e *extractor) addExport(moduleIdentity string, file string, name string, s
 	}
 	targetIDs = sortedUnique(targetIDs)
 	fact.Targets = sortedUnique(append(fact.Targets, targetIDs...))
-	if e.demand.has(DemandDeclarationTypes) {
+	if e.demand.has(DemandTypeStructure) {
 		for _, target := range targetIDs {
 			fact.typeSubjects = append(fact.typeSubjects, declarationTypeSubject{target, declarationSpace})
 		}

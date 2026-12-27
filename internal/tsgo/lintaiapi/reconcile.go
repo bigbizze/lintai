@@ -6,18 +6,10 @@ import (
 	"maps"
 	"reflect"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/bigbizze/lintai/internal/tsgo/internal/compiler"
 )
-
-// validatedContribution is produced by buildSnapshotForGroup only after its
-// collector has validated every observation origin. Aggregation accepts this
-// type so an arbitrary Snapshot cannot cross the provenance boundary.
-type validatedContribution struct {
-	*Snapshot
-}
 
 func (e *extractor) partialSnapshot(modules []Module, directives []ModuleDirective, parseErrors []ParseError) *Snapshot {
 	return &Snapshot{
@@ -204,8 +196,43 @@ func keepRetainedSemantics(snap *Snapshot) {
 	snap.ExportSites = slices.DeleteFunc(snap.ExportSites, func(item ExportSiteFact) bool { return !sites[item.ID] })
 }
 
-func mergeSnapshot(into *Snapshot, contribution *validatedContribution) error {
-	partial := contribution.Snapshot
+func mergeSnapshot(into, partial *Snapshot) {
+	mergeOwnedFamilies(into, partial)
+	mergeCrossProgramFamilies(into, partial)
+}
+
+func mergeOwnedFamilies(into, partial *Snapshot) {
+	into.Modules = append(into.Modules, partial.Modules...)
+	into.Functions = append(into.Functions, partial.Functions...)
+	into.ImportEdges = append(into.ImportEdges, partial.ImportEdges...)
+	into.ImportsOpaque = append(into.ImportsOpaque, partial.ImportsOpaque...)
+	into.CallEdges = append(into.CallEdges, partial.CallEdges...)
+	into.ExternalCalls = append(into.ExternalCalls, partial.ExternalCalls...)
+	into.CallsUnresolved = append(into.CallsUnresolved, partial.CallsUnresolved...)
+	into.FnRefs = append(into.FnRefs, partial.FnRefs...)
+	into.FunctionEscapes = append(into.FunctionEscapes, partial.FunctionEscapes...)
+	into.CallArguments = append(into.CallArguments, partial.CallArguments...)
+	into.CallArgumentsIncomplete = append(into.CallArgumentsIncomplete, partial.CallArgumentsIncomplete...)
+	into.ParameterReferences = append(into.ParameterReferences, partial.ParameterReferences...)
+	into.ParameterReferencesUnsupported = append(into.ParameterReferencesUnsupported, partial.ParameterReferencesUnsupported...)
+	into.ParameterAssignments = append(into.ParameterAssignments, partial.ParameterAssignments...)
+	into.ParameterCalls = append(into.ParameterCalls, partial.ParameterCalls...)
+	into.ParameterEscapes = append(into.ParameterEscapes, partial.ParameterEscapes...)
+	into.ArgumentFunctions = append(into.ArgumentFunctions, partial.ArgumentFunctions...)
+	into.ArgumentParameters = append(into.ArgumentParameters, partial.ArgumentParameters...)
+	into.ArgumentNone = append(into.ArgumentNone, partial.ArgumentNone...)
+	into.SuspensionSites = append(into.SuspensionSites, partial.SuspensionSites...)
+	into.Accesses = append(into.Accesses, partial.Accesses...)
+	into.TypeRefs = append(into.TypeRefs, partial.TypeRefs...)
+	into.TypeAssertions = append(into.TypeAssertions, partial.TypeAssertions...)
+	into.AmbientUses = append(into.AmbientUses, partial.AmbientUses...)
+	into.GlobalRefs = append(into.GlobalRefs, partial.GlobalRefs...)
+	into.Directives = append(into.Directives, partial.Directives...)
+	into.ParseErrors = append(into.ParseErrors, partial.ParseErrors...)
+	into.callDeclarationObservations = append(into.callDeclarationObservations, partial.callDeclarationObservations...)
+}
+
+func mergeCrossProgramFamilies(into, partial *Snapshot) {
 	if partial.siteConflict != "" {
 		into.siteConflict = partial.siteConflict
 	}
@@ -233,55 +260,11 @@ func mergeSnapshot(into *Snapshot, contribution *validatedContribution) error {
 			into.Tracking[id] = support
 		}
 	}
-	into.callDeclarationObservations = append(into.callDeclarationObservations, partial.callDeclarationObservations...)
-	into.Modules = mergeByEntityID(into.Modules, partial.Modules, func(item Module) string { return item.EntityID })
-	var err error
-	into.Functions, err = mergeFunctionSlices(into.Functions, partial.Functions)
-	if err != nil {
-		return err
-	}
-	into.ImportEdges = append(into.ImportEdges, partial.ImportEdges...)
-	into.CallEdges = mergeByEntityID(into.CallEdges, partial.CallEdges, func(item CallEdge) string { return item.EntityID + "\x00" + item.ToSemanticKey })
-	into.ExternalCalls = mergeByEntityID(into.ExternalCalls, partial.ExternalCalls, func(item ExternalCall) string {
-		return item.EntityID + "\x00" + item.OriginKind + "\x00" + item.Module + "\x00" + item.Name
-	})
-	into.CallsUnresolved = mergeByEntityID(into.CallsUnresolved, partial.CallsUnresolved, func(item CallUnresolved) string { return item.EntityID })
-	into.ImportsOpaque = mergeByEntityID(into.ImportsOpaque, partial.ImportsOpaque, func(item ImportOpaque) string { return item.EntityID })
-	into.FnRefs = mergeByEntityID(into.FnRefs, partial.FnRefs, func(item FnRef) string { return item.EntityID + "\x00" + item.ToSemanticKey })
-	into.FunctionEscapes = mergeByEntityID(into.FunctionEscapes, partial.FunctionEscapes, func(item FunctionEscape) string {
-		return fmt.Sprintf("%s\x00%s\x00%t", item.Site, item.Target, item.Unknown)
-	})
-	into.CallArguments = mergeByEntityID(into.CallArguments, partial.CallArguments, func(item CallArgument) string {
-		return item.Call + "\x00" + strconv.Itoa(item.Position)
-	})
-	into.CallArgumentsIncomplete = mergeByEntityID(into.CallArgumentsIncomplete, partial.CallArgumentsIncomplete, func(item CallArgumentsIncomplete) string {
-		return item.Call + "\x00" + item.Reason
-	})
-	into.ParameterReferences = mergeByEntityID(into.ParameterReferences, partial.ParameterReferences, func(item ParameterReference) string {
-		return item.Site
-	})
-	into.ParameterReferencesUnsupported = mergeByEntityID(into.ParameterReferencesUnsupported, partial.ParameterReferencesUnsupported, func(item ParameterReferenceUnsupported) string {
-		return item.Site
-	})
-	into.ParameterAssignments = mergeByEntityID(into.ParameterAssignments, partial.ParameterAssignments, func(item ParameterAssignment) string {
-		return item.Function + "\x00" + strconv.Itoa(item.Position)
-	})
-	mergeCallbackBindings(into, partial)
-	into.SuspensionSites = mergeByEntityID(into.SuspensionSites, partial.SuspensionSites, func(item SuspensionSite) string { return item.EntityID })
-	into.Accesses = mergeByEntityID(into.Accesses, partial.Accesses, func(item Access) string { return item.EntityID })
-	into.TypeRefs = mergeByEntityID(into.TypeRefs, partial.TypeRefs, func(item TypeRef) string { return item.EntityID })
-	into.TypeAssertions = mergeByEntityID(into.TypeAssertions, partial.TypeAssertions, func(item TypeAssertion) string { return item.Site })
-	into.AmbientUses = mergeByEntityID(into.AmbientUses, partial.AmbientUses, func(item AmbientUse) string {
-		return item.EntityID + "\x00" + item.Source + "\x00" + item.Capability + "\x00" + item.Key
-	})
-	into.GlobalRefs = mergeByEntityID(into.GlobalRefs, partial.GlobalRefs, func(item GlobalRef) string { return item.EntityID })
-	into.Directives = mergeByEntityID(into.Directives, partial.Directives, func(item ModuleDirective) string { return item.EntityID })
-	into.ParseErrors = mergeByEntityID(into.ParseErrors, partial.ParseErrors, func(item ParseError) string { return item.EntityID })
 	into.Types = mergeTypes(into.Types, partial.Types)
 	into.Declarations = append(into.Declarations, partial.Declarations...)
 	into.Exports = append(into.Exports, partial.Exports...)
 	into.ModuleExportObservations = append(into.ModuleExportObservations, partial.ModuleExportObservations...)
-	into.ExportSites = mergeByEntityID(into.ExportSites, partial.ExportSites, func(item ExportSiteFact) string { return item.ID })
+	into.ExportSites = mergeExportSites(into.ExportSites, partial.ExportSites)
 	into.DeclarationSourceCandidates = append(into.DeclarationSourceCandidates, partial.DeclarationSourceCandidates...)
 	into.DeclarationSources = append(into.DeclarationSources, partial.DeclarationSources...)
 	into.DeclarationSourceOutcomes = append(into.DeclarationSourceOutcomes, partial.DeclarationSourceOutcomes...)
@@ -296,7 +279,6 @@ func mergeSnapshot(into *Snapshot, contribution *validatedContribution) error {
 			into.SourceTracking[id] = support
 		}
 	}
-	return nil
 }
 
 func sortSnapshot(snapshot *Snapshot) {
@@ -337,36 +319,20 @@ func sortSnapshot(snapshot *Snapshot) {
 	sortCallbackBindings(snapshot)
 }
 
-func mergeFunctionSlices(existing []Function, incoming []Function) ([]Function, error) {
-	index := make(map[string]int, len(existing))
-	for i, item := range existing {
-		index[item.EntityID] = i
+func mergeExportSites(existing, incoming []ExportSiteFact) []ExportSiteFact {
+	if len(incoming) == 0 {
+		return existing
 	}
-	for _, item := range incoming {
-		if i, ok := index[item.EntityID]; ok {
-			if !reflect.DeepEqual(existing[i], item) {
-				return nil, fmt.Errorf("inconsistent owner function contribution for %s", item.EntityID)
-			}
-			continue
-		}
-		index[item.EntityID] = len(existing)
-		existing = append(existing, item)
-	}
-	return existing, nil
-}
-
-func mergeByEntityID[T any](existing []T, incoming []T, entityID func(T) string) []T {
 	seen := make(map[string]struct{}, len(existing))
 	for _, item := range existing {
-		seen[entityID(item)] = struct{}{}
+		seen[item.ID] = struct{}{}
 	}
 	for _, item := range incoming {
-		id := entityID(item)
-		if _, ok := seen[id]; ok {
+		if _, ok := seen[item.ID]; ok {
 			continue
 		}
 		existing = append(existing, item)
-		seen[id] = struct{}{}
+		seen[item.ID] = struct{}{}
 	}
 	return existing
 }

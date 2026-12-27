@@ -98,7 +98,7 @@ type extractor struct {
 	demand                      DemandMask
 	shared                      *SharedExtractionState
 	programState                ProgramExtractionState
-	originError                 error
+	extractErr                  error
 }
 
 // SharedExtractionState holds per-snapshot state shared across ordinary and
@@ -131,7 +131,9 @@ type ProgramExtractionState struct {
 	visits *semanticOperationVisits
 }
 
-type fileWalkState struct {
+type rootWalk struct {
+	path             string
+	file             *ast.SourceFile
 	functionRefs     bool
 	ambientFile      *ambientFileState
 	pendingArguments map[*ast.Node]argumentSlot
@@ -146,28 +148,35 @@ type semanticOperationVisits struct {
 	parameterBindings, declarationInitializers int
 }
 
-type observationOrigin struct {
-	rootFile string
-	context  *ordinaryProgram
-}
-
-func (e *extractor) validateOrigin(origin observationOrigin, family string, direct *ast.Node) bool {
+func (e *extractor) beginRoot(file string) (*rootWalk, error) {
 	var expected *ordinaryProgram
 	if e.programState.plan != nil {
-		expected = e.programState.plan.owners[origin.rootFile]
+		expected = e.programState.plan.owners[file]
 	}
-	valid := origin.context != nil && expected == origin.context && e.programState.owner == origin.context && origin.context.prepared.program == e.program
-	if valid && direct != nil {
-		file := ast.GetSourceFileOfNode(direct)
-		if valid = file != nil; valid {
-			name, root := file.FileName(), tspath.RootedFilePathFromAbsolute(origin.rootFile)
-			valid = name == root || e.program.PathKeyForFileName(name) == e.program.PathKeyForFileName(root)
-		}
+	owner := e.programState.owner
+	if owner == nil || expected != owner || owner.prepared.program != e.program {
+		return nil, fmt.Errorf("invalid root origin: root %s, actual context %p, expected context %p", file, owner, expected)
 	}
-	if !valid && e.originError == nil {
-		e.originError = fmt.Errorf("invalid %s origin: root %s, actual context %p, expected context %p", family, origin.rootFile, origin.context, expected)
+	sourceFile := e.filesByPath[file]
+	if sourceFile == nil && e.program != nil {
+		sourceFile = e.program.GetSourceFile(tspath.RootedFilePathFromAbsolute(file))
 	}
-	return valid
+	if sourceFile == nil {
+		return nil, fmt.Errorf("invalid root origin: missing source file %s", file)
+	}
+	name, rootPath := sourceFile.FileName(), tspath.RootedFilePathFromAbsolute(file)
+	if name != rootPath && e.program.PathKeyForFileName(name) != e.program.PathKeyForFileName(rootPath) {
+		return nil, fmt.Errorf("invalid root origin: root %s does not match source file %s", file, name)
+	}
+	walk := &rootWalk{
+		path:         file,
+		file:         sourceFile,
+		functionRefs: e.demand.has(DemandFunctionRefs) && !sourceFile.IsDeclarationFile,
+	}
+	if e.demand.has(DemandAmbient) {
+		walk.ambientFile = e.newAmbientFileState(sourceFile)
+	}
+	return walk, nil
 }
 
 // extractTiming records where extraction spends its time. BuildSnapshot
@@ -271,8 +280,8 @@ func buildSnapshotAttempt(ctx context.Context, req BuildSnapshotRequest, shared 
 	if err != nil {
 		return nil, err
 	}
-	membership := req.RequestedRelations == nil || slices.Contains(req.RequestedRelations, "module_config")
-	plan, err := planOrdinary(ctx, host, workspaceRoot, files, exactFiles, req.TsconfigFiles, membership, configs, timing)
+	demand := demandForRelations(req.RequestedRelations)
+	plan, err := planOrdinary(ctx, host, workspaceRoot, files, exactFiles, req.TsconfigFiles, demand.has(DemandMembership), configs, timing)
 	if err != nil {
 		return nil, err
 	}
@@ -291,7 +300,6 @@ func buildSnapshotAttempt(ctx context.Context, req BuildSnapshotRequest, shared 
 		host.FS().FileExists(tspath.RootedFilePathFromAbsolute(entry.CheckedPath))
 		host.FS().FileExists(tspath.RootedFilePathFromAbsolute(entry.SourcePath))
 	}
-	demand := demandForRelations(req.RequestedRelations)
 	merged.SourceDigests = make(map[string]string)
 	merged.trackingCache = req.trackingCache
 	if shared == nil {
@@ -301,18 +309,11 @@ func buildSnapshotAttempt(ctx context.Context, req BuildSnapshotRequest, shared 
 	shared.trackingCache = req.trackingCache
 	shared.trackingPrevious = req.trackingPrevious
 	for _, owner := range plan.programs {
-		programState := ProgramExtractionState{
-			plan:   plan,
-			owner:  owner,
-			visits: visits,
-		}
-		partial, err := buildSnapshotForGroup(ctx, host, workspaceRoot, files, owner.group, owner.prepared, req.AmbientMatchers, sourceEntries, auxiliary, entryResolutions, timing, demand, shared, programState)
+		partial, err := buildSnapshotForGroup(ctx, host, workspaceRoot, files, plan, owner, req.AmbientMatchers, sourceEntries, auxiliary, entryResolutions, timing, demand, shared, visits)
 		if err != nil {
 			return nil, err
 		}
-		if err := mergeSnapshot(merged, partial); err != nil {
-			return nil, err
-		}
+		mergeSnapshot(merged, partial)
 	}
 	if err := finalizeSnapshot(merged, workspaceRoot, host, plan, demand, sourceEntries, configs, auxiliary, entryResolutions, trackedFS); err != nil {
 		return nil, err
@@ -324,8 +325,9 @@ func buildSnapshotAttempt(ctx context.Context, req BuildSnapshotRequest, shared 
 	return merged, nil
 }
 
-func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, workspaceRoot string, requestedFiles []string, group configGroup, prepared groupProgram, ambientMatchers []AmbientMatcher, sourceEntries []configuredSourceEntry, auxiliary *auxiliarySourcePrograms, resolutions *sourceEntryResolutions, timing *extractTiming, demand DemandMask, shared *SharedExtractionState, programState ProgramExtractionState) (*validatedContribution, error) {
-	program, resolver := prepared.program, prepared.resolver
+func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, workspaceRoot string, requestedFiles []string, plan *ordinaryPlan, owner *ordinaryProgram, ambientMatchers []AmbientMatcher, sourceEntries []configuredSourceEntry, auxiliary *auxiliarySourcePrograms, resolutions *sourceEntryResolutions, timing *extractTiming, demand DemandMask, shared *SharedExtractionState, visits *semanticOperationVisits) (*Snapshot, error) {
+	group := owner.group
+	program, resolver := owner.prepared.program, owner.prepared.resolver
 	checkerStarted := time.Now()
 	typeChecker, done := program.GetTypeChecker(ctx)
 	defer done()
@@ -358,7 +360,7 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 		instanceOwners: make(map[*ast.Node]*functionState),
 		demand:         demand,
 		shared:         shared,
-		programState:   programState,
+		programState:   ProgramExtractionState{plan: plan, owner: owner, visits: visits},
 	}
 	if ex.demand.has(DemandAmbient) {
 		ex.ambient = newAmbientIndex(ambientMatchers)
@@ -369,20 +371,23 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 		}
 	}
 
+	roots := make([]*rootWalk, 0, len(group.PrimaryFiles))
 	modules := make([]Module, 0, len(group.PrimaryFiles))
 	directives := make([]ModuleDirective, 0)
 	parseErrors := make([]ParseError, 0)
 	for _, file := range group.PrimaryFiles {
-		sourceFile := ex.filesByPath[file]
-		if sourceFile == nil {
+		if ex.filesByPath[file] == nil {
 			continue
 		}
 		var canceled error
+		var rootErr error
+		var root *rootWalk
 		ex.shared.withFile(file, func() {
 			if canceled = ctx.Err(); canceled != nil {
 				return
 			}
-			if !ex.validateOrigin(observationOrigin{rootFile: file, context: ex.programState.owner}, "module", sourceFile.AsNode()) {
+			root, rootErr = ex.beginRoot(file)
+			if rootErr != nil {
 				return
 			}
 			relative := ex.relativePath(file)
@@ -391,16 +396,20 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 				EntityID:    moduleID(relative),
 				SemanticKey: moduleID(relative),
 				Path:        relative,
-				Range:       ex.moduleRange(sourceFile),
+				Range:       ex.moduleRange(root.file),
 			})
-			directives = append(directives, ex.moduleDirectives(sourceFile, relative)...)
-			if parseError, ok := ex.moduleParseError(sourceFile, relative); ok {
+			directives = append(directives, ex.moduleDirectives(root.file, relative)...)
+			if parseError, ok := ex.moduleParseError(root.file, relative); ok {
 				parseErrors = append(parseErrors, parseError)
 			}
 		})
 		if canceled != nil {
 			return nil, canceled
 		}
+		if rootErr != nil {
+			return nil, rootErr
+		}
+		roots = append(roots, root)
 	}
 
 	if ex.demand.has(DemandFunctions) {
@@ -420,49 +429,34 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 		if ex.demand.needsParameterIndex() {
 			ex.parameters = newParameterIndex()
 		}
-		for _, file := range group.PrimaryFiles {
-			if sourceFile := ex.filesByPath[file]; sourceFile != nil {
-				ex.shared.withFile(file, func() {
-					if ex.parameters != nil && ex.programState.visits != nil {
-						ex.programState.visits.parameterIndex++
-					}
-					ex.walkFunctions(sourceFile.AsNode(), nil, observationOrigin{rootFile: file, context: ex.programState.owner})
-				})
-			}
+		for _, root := range roots {
+			ex.shared.withFile(root.path, func() {
+				if ex.parameters != nil && ex.programState.visits != nil {
+					ex.programState.visits.parameterIndex++
+				}
+				ex.walkFunctions(root.file.AsNode(), nil)
+			})
 		}
 		if ex.demand.has(DemandParameterBindings) {
 			ex.emitParameterAssignments()
 		}
 	}
 	if ex.demand.needsWalkFacts() {
-		for _, file := range group.PrimaryFiles {
-			sourceFile := ex.filesByPath[file]
-			if sourceFile == nil {
-				continue
-			}
-			ex.shared.withFile(file, func() {
-				// Declaration files contain no runtime function values.
-				fileState := &fileWalkState{
-					functionRefs: ex.demand.has(DemandFunctionRefs) && !sourceFile.IsDeclarationFile,
-				}
-				if ex.demand.has(DemandAmbient) {
-					fileState.ambientFile = ex.newAmbientFileState(sourceFile)
-				}
-				ex.walkFacts(sourceFile.AsNode(), nil, observationOrigin{rootFile: file, context: ex.programState.owner}, fileState)
+		for _, root := range roots {
+			ex.shared.withFile(root.path, func() {
+				ex.walkFacts(root.file.AsNode(), nil, root)
 			})
 		}
 	}
 	if ex.demand.has(DemandExports) {
-		for _, file := range group.PrimaryFiles {
-			if sourceFile := ex.filesByPath[file]; sourceFile != nil {
-				ex.shared.withFile(file, func() {
-					ex.collectSemanticExports(sourceFile, observationOrigin{rootFile: file, context: ex.programState.owner})
-				})
-			}
+		for _, root := range roots {
+			ex.shared.withFile(root.path, func() {
+				ex.collectSemanticExports(root)
+			})
 		}
 	}
-	if ex.originError != nil {
-		return nil, ex.originError
+	if ex.extractErr != nil {
+		return nil, ex.extractErr
 	}
 	if len(sourceEntries) > 0 && ex.demand.has(DemandSourceRecovery) {
 		if err := ex.applyConfiguredSourceEntries(sourceEntries, auxiliary, resolutions); err != nil {
@@ -475,5 +469,5 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 
 	partial := ex.partialSnapshot(modules, directives, parseErrors)
 	sortSnapshot(partial)
-	return &validatedContribution{Snapshot: partial}, nil
+	return partial, nil
 }

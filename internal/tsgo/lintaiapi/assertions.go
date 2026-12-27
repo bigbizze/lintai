@@ -45,10 +45,7 @@ func assertionForm(node *ast.Node) string {
 	return AssertionFormNonNull
 }
 
-func (e *extractor) collectTypeAssertion(node *ast.Node, owner *functionState, origin observationOrigin) {
-	if !e.validateOrigin(origin, "collectTypeAssertion", node) {
-		return
-	}
+func (e *extractor) collectTypeAssertion(node *ast.Node, owner *functionState) {
 	key := e.registerSite(node, e.callSourceFor(node, owner))
 	// A JSDoc cast can wrap an assertion of the same kind and span. Both
 	// nodes have one site ID; keep the outer one, which is visited first.
@@ -77,12 +74,12 @@ func (e *extractor) collectTypeAssertion(node *ast.Node, owner *functionState, o
 		}
 	}
 	if e.demand.has(DemandTypeStructure) && !item.Const {
-		e.resolveAssertionTypes(node, &item, origin)
+		e.resolveAssertionTypes(node, &item)
 	}
 	e.typeAssertions = append(e.typeAssertions, item)
 }
 
-func (e *extractor) resolveAssertionTypes(node *ast.Node, item *TypeAssertion, origin observationOrigin) {
+func (e *extractor) resolveAssertionTypes(node *ast.Node, item *TypeAssertion) {
 	started := time.Now()
 	defer func() { e.timing.types += time.Since(started) }()
 	if e.programState.visits != nil {
@@ -95,6 +92,6 @@ func (e *extractor) resolveAssertionTypes(node *ast.Node, item *TypeAssertion, o
 		target = e.checker.GetTypeFromTypeNode(node.Type())
 	}
 	source := e.checker.GetTypeAtLocation(node.Expression())
-	item.Source = e.emitFunctionType(source, origin)
-	item.Target = e.emitFunctionType(target, origin)
+	item.Source = e.emitFunctionType(source)
+	item.Target = e.emitFunctionType(target)
 }

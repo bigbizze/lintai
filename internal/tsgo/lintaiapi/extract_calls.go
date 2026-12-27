@@ -37,20 +37,17 @@ func (e *extractor) callSourceFor(node *ast.Node, currentFunction *functionState
 
 // collectCall records one fact for a call or new expression: a call edge to
 // a collected function, an external call, or an unresolved call.
-func (e *extractor) collectCall(source callSource, node *ast.Node, origin observationOrigin, fileState *fileWalkState) {
-	if !e.validateOrigin(origin, "call", node) {
-		return
-	}
-	site := e.recordRuntimeCall(source, node, fileState)
+func (e *extractor) collectCall(source callSource, node *ast.Node, root *rootWalk) {
+	site := e.recordRuntimeCall(source, node, root)
 	if e.demand.has(DemandArguments) && site != "" {
 		e.collectCallArguments(source, site, node)
 	}
 	if e.demand.has(DemandCallDeclarations) && site != "" {
-		e.collectCallDeclaration(node, site, origin)
+		e.collectCallDeclaration(node, site)
 	}
 }
 
-func (e *extractor) recordRuntimeCall(source callSource, node *ast.Node, fileState *fileWalkState) string {
+func (e *extractor) recordRuntimeCall(source callSource, node *ast.Node, root *rootWalk) string {
 	file := ast.GetSourceFileOfNode(node)
 	if file == nil {
 		return ""
@@ -97,7 +94,7 @@ func (e *extractor) recordRuntimeCall(source callSource, node *ast.Node, fileSta
 		Range:           location,
 	})
 	if e.demand.has(DemandArgumentBindings) || e.demand.has(DemandArgumentFunctions) {
-		e.recordArgumentBindings(source, node, semanticKey, target, fileState)
+		e.recordArgumentBindings(source, node, semanticKey, target, root)
 	}
 	return semanticKey
 }
@@ -350,12 +347,9 @@ func hasInstanceInitializer(class *ast.Node) bool {
 // identifier or a property name that resolves to the function, outside the
 // callee of a call or new expression, a declaration name, an import or
 // export, an assignment target and a type position.
-func (e *extractor) matchFnRef(node *ast.Node, currentFunction *functionState, origin observationOrigin, fileState *fileWalkState) {
+func (e *extractor) matchFnRef(node *ast.Node, currentFunction *functionState, root *rootWalk) {
 	if e.programState.visits != nil {
 		e.programState.visits.matchFnRef++
-	}
-	if !e.validateOrigin(origin, "matchFnRef", node) {
-		return
 	}
 	parent := node.Parent
 	if parent == nil {
@@ -394,7 +388,7 @@ func (e *extractor) matchFnRef(node *ast.Node, currentFunction *functionState, o
 		return
 	}
 	ref := e.recordFnRef(e.callSourceFor(reference, currentFunction), target, reference)
-	if slot, ok := fileState.pendingArguments[reference]; ok && e.certainBindingTarget(symbol) == target {
+	if slot, ok := root.pendingArguments[reference]; ok && e.certainBindingTarget(symbol) == target {
 		e.argumentFunctions = append(e.argumentFunctions, ArgumentFunction{Site: slot.site, Index: slot.index, Ref: ref})
 	}
 }
