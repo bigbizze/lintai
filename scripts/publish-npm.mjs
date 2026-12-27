@@ -44,7 +44,7 @@ function assertVersionsAligned() {
 function publishPackage(dir) {
 	const manifest = readPackageManifest(dir);
 	console.log(`publishing ${manifest.name}@${manifest.version}`);
-	execFileSync("pnpm", ["publish", "--access", "public", "--no-git-checks"], {
+	execFileSync("pnpm", ["publish", "--access", "public"], {
 		cwd: path.join(root, dir),
 		stdio: "inherit",
 	});
