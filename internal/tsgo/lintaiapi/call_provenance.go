@@ -101,7 +101,7 @@ func (e *extractor) addCallDeclarationMetadata(node *ast.Node) (string, bool) {
 	if node.Name() != nil {
 		name, _ = ast.TryGetTextOfPropertyName(node.Name())
 	}
-	id, fact, supported := e.addDeclarationMetadata(node, node.Symbol(), name)
+	id, fact, supported := e.collectDeclarationMetadata(node, node.Symbol(), name, false)
 	if fact != nil {
 		// A symbol fallback can select a different overload or implementation.
 		if function := e.functionNodes[node]; function != nil {

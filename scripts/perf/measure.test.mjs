@@ -43,16 +43,20 @@ const SAMPLE_GNU_STDERR = `
 	Exit status: 1
 `;
 
-function makeMetrics({ real, wall = real + 0.02, user, sys, rssMiB }) {
+function makeMetrics({ real, user, sys, rssMiB }) {
 	return {
 		real_s: real,
-		wall_hr_s: wall,
+		wall_hr_s: real + 0.02,
 		user_s: user,
 		sys_s: sys,
 		cpu_s: Number((user + sys).toFixed(4)),
 		max_rss_bytes: rssMiB * MIB,
 		peak_footprint_bytes: null,
 	};
+}
+
+function makePair(baseline, candidate = baseline) {
+	return { baseline: makeMetrics(baseline), candidate: makeMetrics(candidate) };
 }
 
 test("parseTimeOutput parses BSD and GNU fixtures and rejects malformed stderr", () => {
@@ -99,36 +103,14 @@ test("computeDeltas cancels linear drift across pairs even when group medians dr
 	// Linear machine drift across pairs (1.0 -> 3.0s, 100 -> 180 MiB) with a single-pair
 	// candidate spike in pair 1 that shifts the candidate group median onto the next drifted pair.
 	const pairs = [
-		{
-			index: 1,
-			order: ["baseline", "candidate"],
-			baseline: makeMetrics({ real: 1.0, user: 1.6, sys: 0.4, rssMiB: 100 }),
-			candidate: makeMetrics({ real: 3.5, user: 5.6, sys: 1.4, rssMiB: 200 }),
-		},
-		{
-			index: 2,
-			order: ["candidate", "baseline"],
-			baseline: makeMetrics({ real: 1.5, user: 2.4, sys: 0.6, rssMiB: 120 }),
-			candidate: makeMetrics({ real: 1.5, user: 2.4, sys: 0.6, rssMiB: 120 }),
-		},
-		{
-			index: 3,
-			order: ["baseline", "candidate"],
-			baseline: makeMetrics({ real: 2.0, user: 3.2, sys: 0.8, rssMiB: 140 }),
-			candidate: makeMetrics({ real: 2.0, user: 3.2, sys: 0.8, rssMiB: 140 }),
-		},
-		{
-			index: 4,
-			order: ["candidate", "baseline"],
-			baseline: makeMetrics({ real: 2.5, user: 4.0, sys: 1.0, rssMiB: 160 }),
-			candidate: makeMetrics({ real: 2.5, user: 4.0, sys: 1.0, rssMiB: 160 }),
-		},
-		{
-			index: 5,
-			order: ["baseline", "candidate"],
-			baseline: makeMetrics({ real: 3.0, user: 4.8, sys: 1.2, rssMiB: 180 }),
-			candidate: makeMetrics({ real: 3.0, user: 4.8, sys: 1.2, rssMiB: 180 }),
-		},
+		makePair(
+			{ real: 1.0, user: 1.6, sys: 0.4, rssMiB: 100 },
+			{ real: 3.5, user: 5.6, sys: 1.4, rssMiB: 200 },
+		),
+		makePair({ real: 1.5, user: 2.4, sys: 0.6, rssMiB: 120 }),
+		makePair({ real: 2.0, user: 3.2, sys: 0.8, rssMiB: 140 }),
+		makePair({ real: 2.5, user: 4.0, sys: 1.0, rssMiB: 160 }),
+		makePair({ real: 3.0, user: 4.8, sys: 1.2, rssMiB: 180 }),
 	];
 
 	const baseSummary = summarizeGroup(pairs.map((p) => p.baseline));
@@ -147,30 +129,22 @@ test("computeDeltas cancels linear drift across pairs even when group medians dr
 
 test("computeDeltas computes even-pair median, min, and max under linear drift", () => {
 	const pairs = [
-		{
-			index: 1,
-			order: ["baseline", "candidate"],
-			baseline: makeMetrics({ real: 1.0, user: 1.5, sys: 0.5, rssMiB: 100 }),
-			candidate: makeMetrics({ real: 0.88, user: 1.32, sys: 0.44, rssMiB: 90 }),
-		},
-		{
-			index: 2,
-			order: ["candidate", "baseline"],
-			baseline: makeMetrics({ real: 2.0, user: 3.0, sys: 1.0, rssMiB: 120 }),
-			candidate: makeMetrics({ real: 1.8, user: 2.7, sys: 0.9, rssMiB: 105 }),
-		},
-		{
-			index: 3,
-			order: ["baseline", "candidate"],
-			baseline: makeMetrics({ real: 3.0, user: 4.5, sys: 1.5, rssMiB: 140 }),
-			candidate: makeMetrics({ real: 2.76, user: 4.14, sys: 1.38, rssMiB: 120 }),
-		},
-		{
-			index: 4,
-			order: ["candidate", "baseline"],
-			baseline: makeMetrics({ real: 4.0, user: 6.0, sys: 2.0, rssMiB: 160 }),
-			candidate: makeMetrics({ real: 3.76, user: 5.64, sys: 1.88, rssMiB: 135 }),
-		},
+		makePair(
+			{ real: 1.0, user: 1.5, sys: 0.5, rssMiB: 100 },
+			{ real: 0.88, user: 1.32, sys: 0.44, rssMiB: 90 },
+		),
+		makePair(
+			{ real: 2.0, user: 3.0, sys: 1.0, rssMiB: 120 },
+			{ real: 1.8, user: 2.7, sys: 0.9, rssMiB: 105 },
+		),
+		makePair(
+			{ real: 3.0, user: 4.5, sys: 1.5, rssMiB: 140 },
+			{ real: 2.76, user: 4.14, sys: 1.38, rssMiB: 120 },
+		),
+		makePair(
+			{ real: 4.0, user: 6.0, sys: 2.0, rssMiB: 160 },
+			{ real: 3.76, user: 5.64, sys: 1.88, rssMiB: 135 },
+		),
 	];
 
 	const deltas = computeDeltas(pairs);
@@ -181,18 +155,14 @@ test("computeDeltas computes even-pair median, min, and max under linear drift",
 
 test("computeDeltas returns null for percentage fields when any pair has a zero baseline", () => {
 	const pairs = [
-		{
-			index: 1,
-			order: ["baseline", "candidate"],
-			baseline: makeMetrics({ real: 1.0, user: 1.0, sys: 0, rssMiB: 100 }),
-			candidate: makeMetrics({ real: 0.9, user: 0.9, sys: 0.1, rssMiB: 90 }),
-		},
-		{
-			index: 2,
-			order: ["candidate", "baseline"],
-			baseline: makeMetrics({ real: 2.0, user: 2.0, sys: 0.5, rssMiB: 120 }),
-			candidate: makeMetrics({ real: 1.8, user: 1.8, sys: 0.4, rssMiB: 100 }),
-		},
+		makePair(
+			{ real: 1.0, user: 1.0, sys: 0, rssMiB: 100 },
+			{ real: 0.9, user: 0.9, sys: 0.1, rssMiB: 90 },
+		),
+		makePair(
+			{ real: 2.0, user: 2.0, sys: 0.5, rssMiB: 120 },
+			{ real: 1.8, user: 1.8, sys: 0.4, rssMiB: 100 },
+		),
 	];
 
 	const deltas = computeDeltas(pairs);

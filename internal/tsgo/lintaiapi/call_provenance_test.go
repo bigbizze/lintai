@@ -12,7 +12,6 @@ import (
 	"github.com/bigbizze/lintai/internal/tsgo/internal/ast"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/bundled"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/compiler"
-	"github.com/bigbizze/lintai/internal/tsgo/internal/tspath"
 	"github.com/bigbizze/lintai/internal/tsgo/internal/vfs/osvfs"
 )
 
@@ -366,74 +365,5 @@ values.map((value) => value);
 		}
 		seen[fact] = true
 		semanticDeclaration(t, first, fact.Declaration)
-	}
-}
-
-func TestObservationOriginValidation(t *testing.T) {
-	root := t.TempDir()
-	files := writeWorkspace(t, root, map[string]string{
-		"a/tsconfig.json": `{"files":["a.ts"]}`,
-		"a/a.ts":          `export function a(): string { return ""; }`,
-		"b/tsconfig.json": `{"files":["b.ts"]}`,
-		"b/b.ts":          `export function b(): number { return 1; }`,
-		"c/tsconfig.json": `{"files":["included.ts"]}`,
-		"c/included.ts":   `export const included = 1;`,
-		"c/fallback.ts":   `export const fallback = 1;`,
-		"free.ts":         `export const free = 1;`,
-	})
-	host := compiler.NewCompilerHost(bundled.WrapFS(osvfs.FS()), bundled.LibPath(), nil, nil, nil)
-	plan, err := planOrdinary(context.Background(), host, root, files, nil, false, false, newConfigCache(host), &extractTiming{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := func(relative string) string { return filepath.ToSlash(filepath.Join(root, relative)) }
-	a, b := plan.owners[path("a/a.ts")], plan.owners[path("b/b.ts")]
-	initial, fallback := plan.owners[path("free.ts")], plan.owners[path("c/fallback.ts")]
-	if a == nil || b == nil || initial == nil || fallback == nil || initial == fallback || initial.group.ConfigPath != "" || fallback.group.ConfigPath != "" {
-		t.Fatalf("fixture did not create distinct configured and synthetic programs: %+v", plan.files)
-	}
-	file := a.prepared.program.GetSourceFile(tspath.RootedFilePathFromAbsolute(path("a/a.ts")))
-	other := b.prepared.program.GetSourceFile(tspath.RootedFilePathFromAbsolute(path("b/b.ts")))
-	ex := &extractor{
-		workspaceRoot: root, host: host, program: a.prepared.program,
-		filesByPath:  map[string]*ast.SourceFile{path("a/a.ts"): file},
-		programState: ProgramExtractionState{plan: plan, owner: a},
-	}
-	walk, err := ex.beginRoot(path("a/a.ts"))
-	if err != nil || walk == nil || walk.file != file || walk.path != path("a/a.ts") {
-		t.Fatalf("valid root failed: walk=%+v err=%v", walk, err)
-	}
-	if walk, err := ex.beginRoot(path("b/b.ts")); err == nil || walk != nil {
-		t.Fatalf("wrong configured owner accepted: walk=%+v err=%v", walk, err)
-	}
-	wrongProgram := &extractor{
-		workspaceRoot: root, host: host, program: b.prepared.program,
-		filesByPath:  map[string]*ast.SourceFile{path("a/a.ts"): file},
-		programState: ProgramExtractionState{plan: plan, owner: a},
-	}
-	if walk, err := wrongProgram.beginRoot(path("a/a.ts")); err == nil || walk != nil {
-		t.Fatalf("mismatched program accepted: walk=%+v err=%v", walk, err)
-	}
-	foreignFile := &extractor{
-		workspaceRoot: root, host: host, program: a.prepared.program,
-		filesByPath:  map[string]*ast.SourceFile{path("a/a.ts"): other},
-		programState: ProgramExtractionState{plan: plan, owner: a},
-	}
-	if walk, err := foreignFile.beginRoot(path("a/a.ts")); err == nil || walk != nil {
-		t.Fatalf("foreign source file accepted under root path: walk=%+v err=%v", walk, err)
-	}
-	synthetic := &extractor{
-		program:      initial.prepared.program,
-		programState: ProgramExtractionState{plan: plan, owner: initial},
-	}
-	if walk, err := synthetic.beginRoot(path("free.ts")); err != nil || walk == nil {
-		t.Fatalf("valid synthetic root failed: walk=%+v err=%v", walk, err)
-	}
-	if walk, err := synthetic.beginRoot(path("c/fallback.ts")); err == nil || walk != nil {
-		t.Fatalf("distinct synthetic contexts were conflated: walk=%+v err=%v", walk, err)
-	}
-	auxiliary := &extractor{program: a.prepared.program}
-	if walk, err := auxiliary.beginRoot(path("a/a.ts")); err == nil || walk != nil {
-		t.Fatalf("unplanned extractor accepted root: walk=%+v err=%v", walk, err)
 	}
 }

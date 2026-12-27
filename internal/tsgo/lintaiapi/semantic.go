@@ -620,10 +620,6 @@ func (e *extractor) starExportInventory(file *ast.SourceFile) ([]string, []strin
 	return sortedUnique(sources), sortedUnique(reasons)
 }
 
-func (e *extractor) addDeclarationMetadata(node *ast.Node, symbol *ast.Symbol, publicName string) (string, *DeclarationFact, bool) {
-	return e.collectDeclarationMetadata(node, symbol, publicName, false)
-}
-
 func (e *extractor) collectDeclarationMetadata(node *ast.Node, symbol *ast.Symbol, publicName string, correspondence bool) (string, *DeclarationFact, bool) {
 	if node == nil {
 		return "", nil, false
@@ -695,7 +691,7 @@ func (e *extractor) collectDeclarationMetadata(node *ast.Node, symbol *ast.Symbo
 }
 
 func (e *extractor) addDeclaration(node *ast.Node, symbol *ast.Symbol, publicName string, space string) (string, bool) {
-	id, fact, supported := e.addDeclarationMetadata(node, symbol, publicName)
+	id, fact, supported := e.collectDeclarationMetadata(node, symbol, publicName, false)
 	if fact == nil {
 		return id, false
 	}

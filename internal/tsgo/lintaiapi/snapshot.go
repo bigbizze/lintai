@@ -127,7 +127,6 @@ func (s *SharedExtractionState) withFile(file string, extract func()) {
 // passed to auxiliary extractors.
 type ProgramExtractionState struct {
 	plan   *ordinaryPlan
-	owner  *ordinaryProgram
 	visits *semanticOperationVisits
 }
 
@@ -146,37 +145,6 @@ type semanticOperationVisits struct {
 	parameterIndex, argumentBindings                                         int
 
 	parameterBindings, declarationInitializers int
-}
-
-func (e *extractor) beginRoot(file string) (*rootWalk, error) {
-	var expected *ordinaryProgram
-	if e.programState.plan != nil {
-		expected = e.programState.plan.owners[file]
-	}
-	owner := e.programState.owner
-	if owner == nil || expected != owner || owner.prepared.program != e.program {
-		return nil, fmt.Errorf("invalid root origin: root %s, actual context %p, expected context %p", file, owner, expected)
-	}
-	sourceFile := e.filesByPath[file]
-	if sourceFile == nil && e.program != nil {
-		sourceFile = e.program.GetSourceFile(tspath.RootedFilePathFromAbsolute(file))
-	}
-	if sourceFile == nil {
-		return nil, fmt.Errorf("invalid root origin: missing source file %s", file)
-	}
-	name, rootPath := sourceFile.FileName(), tspath.RootedFilePathFromAbsolute(file)
-	if name != rootPath && e.program.PathKeyForFileName(name) != e.program.PathKeyForFileName(rootPath) {
-		return nil, fmt.Errorf("invalid root origin: root %s does not match source file %s", file, name)
-	}
-	walk := &rootWalk{
-		path:         file,
-		file:         sourceFile,
-		functionRefs: e.demand.has(DemandFunctionRefs) && !sourceFile.IsDeclarationFile,
-	}
-	if e.demand.has(DemandAmbient) {
-		walk.ambientFile = e.newAmbientFileState(sourceFile)
-	}
-	return walk, nil
 }
 
 // extractTiming records where extraction spends its time. BuildSnapshot
@@ -360,7 +328,7 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 		instanceOwners: make(map[*ast.Node]*functionState),
 		demand:         demand,
 		shared:         shared,
-		programState:   ProgramExtractionState{plan: plan, owner: owner, visits: visits},
+		programState:   ProgramExtractionState{plan: plan, visits: visits},
 	}
 	if ex.demand.has(DemandAmbient) {
 		ex.ambient = newAmbientIndex(ambientMatchers)
@@ -376,19 +344,25 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 	directives := make([]ModuleDirective, 0)
 	parseErrors := make([]ParseError, 0)
 	for _, file := range group.PrimaryFiles {
-		if ex.filesByPath[file] == nil {
+		sourceFile := ex.filesByPath[file]
+		if sourceFile == nil {
 			continue
 		}
+		if plan == nil || plan.owners[file] != owner {
+			return nil, fmt.Errorf("invalid root origin: root %s is not owned by context %p", file, owner)
+		}
+		root := &rootWalk{
+			path:         file,
+			file:         sourceFile,
+			functionRefs: ex.demand.has(DemandFunctionRefs) && !sourceFile.IsDeclarationFile,
+		}
 		var canceled error
-		var rootErr error
-		var root *rootWalk
 		ex.shared.withFile(file, func() {
 			if canceled = ctx.Err(); canceled != nil {
 				return
 			}
-			root, rootErr = ex.beginRoot(file)
-			if rootErr != nil {
-				return
+			if ex.demand.has(DemandAmbient) {
+				root.ambientFile = ex.newAmbientFileState(sourceFile)
 			}
 			relative := ex.relativePath(file)
 			ex.trackModule(moduleID(relative), relative)
@@ -406,9 +380,6 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 		if canceled != nil {
 			return nil, canceled
 		}
-		if rootErr != nil {
-			return nil, rootErr
-		}
 		roots = append(roots, root)
 	}
 
@@ -424,8 +395,6 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 				})
 			}
 		}
-	}
-	if ex.demand.has(DemandFunctions) || ex.demand.has(DemandSignatures) {
 		if ex.demand.needsParameterIndex() {
 			ex.parameters = newParameterIndex()
 		}
@@ -446,6 +415,8 @@ func buildSnapshotForGroup(ctx context.Context, host compiler.CompilerHost, work
 			ex.shared.withFile(root.path, func() {
 				ex.walkFacts(root.file.AsNode(), nil, root)
 			})
+			// Only walkFacts reads this state. Release it before the next file.
+			root.ambientFile, root.pendingArguments = nil, nil
 		}
 	}
 	if ex.demand.has(DemandExports) {

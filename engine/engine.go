@@ -770,7 +770,7 @@ func dispatchRuleJobs(ctx context.Context, jobs []*ruleRecord, producers produce
 					}
 					defer rule.release()
 
-					var sharedInputs []consumerSharedInput
+					var sharedInputs map[string]consumerSharedInput
 					if isConsumer {
 						inputs, failedErr, cancelled := awaitConsumerInputs(ctx, cp)
 						if cancelled {
@@ -841,7 +841,7 @@ dispatch:
 	return outcomes, nil
 }
 
-func awaitConsumerInputs(ctx context.Context, cp consumerRulePlan) ([]consumerSharedInput, error, bool) {
+func awaitConsumerInputs(ctx context.Context, cp consumerRulePlan) (map[string]consumerSharedInput, error, bool) {
 	_, minFailErr, cancelled := awaitCatalogDeps(ctx, cp.heldDeps)
 	if cancelled {
 		return nil, nil, true
@@ -849,24 +849,23 @@ func awaitConsumerInputs(ctx context.Context, cp consumerRulePlan) ([]consumerSh
 	if minFailErr != nil {
 		return nil, minFailErr, false
 	}
-	inputs := make([]consumerSharedInput, 0, len(cp.transitiveDeps))
+	inputs := make(map[string]consumerSharedInput, len(cp.transitiveDeps))
 	loadAll := len(cp.heldDeps) == len(cp.transitiveDeps)
 	for _, u := range cp.transitiveDeps {
 		var store factstore.ReadOnlyFactStore
 		if loadAll || slices.Contains(cp.heldDeps, u) {
 			store = u.loadStore()
 		}
-		inputs = append(inputs, consumerSharedInput{
-			id:         u.unit.id,
+		inputs[u.unit.id] = consumerSharedInput{
 			store:      store,
 			predicates: u.unit.predSet,
 			counts:     u.counts,
-		})
+		}
 	}
 	return inputs, nil, false
 }
 
-func runPreparedRule(ctx context.Context, rule *ruleRecord, assembled composedFacts, options Config, hooks testHooks, jobTiming *RuleTiming, sharedInputs []consumerSharedInput) (outcome ruleOutcome) {
+func runPreparedRule(ctx context.Context, rule *ruleRecord, assembled composedFacts, options Config, hooks testHooks, jobTiming *RuleTiming, sharedInputs map[string]consumerSharedInput) (outcome ruleOutcome) {
 	if jobTiming != nil {
 		jobStart := time.Now()
 		defer func() {

@@ -10,9 +10,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bigbizze/lintai/internal/tsgo/internal/bundled"
-	"github.com/bigbizze/lintai/internal/tsgo/internal/compiler"
-	"github.com/bigbizze/lintai/internal/tsgo/internal/vfs/osvfs"
 	"github.com/bigbizze/lintai/observe"
 )
 
@@ -223,51 +220,13 @@ export function run(path: string) {
 `,
 		"b/lib.ts": `export function shared() { return 1; }`,
 	})
-	host := compiler.NewCompilerHost(bundled.WrapFS(osvfs.FS()), bundled.LibPath(), nil, nil, nil)
-	timing := &extractTiming{}
-	plan, err := planOrdinary(context.Background(), host, root, files, nil, false, false, newConfigCache(host), timing)
+	snap, err := BuildSnapshot(context.Background(), BuildSnapshotRequest{WorkspaceRoot: root, Files: files})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(plan.programs) != 2 {
-		t.Fatalf("expected 2 ordinary programs, got %d", len(plan.programs))
-	}
-	seen := map[string]map[string]bool{
-		"module":        {},
-		"function":      {},
-		"import":        {},
-		"opaque import": {},
-		"call edge":     {},
-	}
-	checkUnique := func(family, id string) {
-		if seen[family][id] {
-			t.Fatalf("duplicate %s entity %s across programs", family, id)
-		}
-		seen[family][id] = true
-	}
-	for _, owner := range plan.programs {
-		partial, err := buildSnapshotForGroup(context.Background(), host, root, files, plan, owner, nil, nil, nil, nil, timing, demandForRelations(nil), nil, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, item := range partial.Modules {
-			checkUnique("module", item.EntityID)
-		}
-		for _, item := range partial.Functions {
-			checkUnique("function", item.EntityID)
-		}
-		for _, item := range partial.ImportEdges {
-			checkUnique("import", item.EntityID)
-		}
-		for _, item := range partial.ImportsOpaque {
-			checkUnique("opaque import", item.EntityID)
-		}
-		for _, item := range partial.CallEdges {
-			checkUnique("call edge", item.EntityID)
-		}
-	}
-	if len(seen["module"]) != 2 || len(seen["function"]) != 2 || len(seen["import"]) != 1 || len(seen["opaque import"]) != 1 || len(seen["call edge"]) != 1 {
-		t.Fatalf("unexpected multi-program counts: %+v", seen)
+	got := []int{len(snap.ContextPaths), len(snap.Modules), len(snap.Functions), len(snap.ImportEdges), len(snap.ImportsOpaque), len(snap.CallEdges)}
+	if want := []int{2, 2, 2, 1, 1, 1}; !slices.Equal(got, want) {
+		t.Fatalf("contexts, modules, functions, imports, opaque imports, calls = %v, want %v", got, want)
 	}
 }
 

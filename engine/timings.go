@@ -9,7 +9,6 @@ import (
 	mangleanalysis "codeberg.org/TauCeti/mangle-go/analysis"
 	"codeberg.org/TauCeti/mangle-go/ast"
 	mangleengine "codeberg.org/TauCeti/mangle-go/engine"
-	"codeberg.org/TauCeti/mangle-go/factstore"
 )
 
 const (
@@ -274,30 +273,4 @@ func buildStrataTimings(stats mangleengine.Stats, counts map[ast.PredicateSym]in
 		})
 	}
 	return strata
-}
-
-// countingFactStore wraps a job's private derived store to count successful Add
-// calls per non-internal predicate without scanning the store after evaluation.
-type countingFactStore struct {
-	*factstore.MultiIndexedArrayInMemoryStore
-	counts map[ast.PredicateSym]int
-}
-
-func (c *countingFactStore) Add(atom ast.Atom) bool {
-	if !c.MultiIndexedArrayInMemoryStore.Add(atom) {
-		return false
-	}
-	if !atom.Predicate.IsInternalPredicate() {
-		c.counts[atom.Predicate]++
-	}
-	return true
-}
-
-func (c *countingFactStore) Merge(other factstore.ReadOnlyFactStore) {
-	for _, pred := range other.ListPredicates() {
-		_ = other.GetFacts(ast.NewQuery(pred), func(fact ast.Atom) error {
-			c.Add(fact)
-			return nil
-		})
-	}
 }

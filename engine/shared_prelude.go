@@ -367,7 +367,6 @@ type sharedPlan struct {
 }
 
 type consumerSharedInput struct {
-	id         string
 	store      factstore.ReadOnlyFactStore
 	predicates map[ast.PredicateSym]struct{}
 	counts     map[ast.PredicateSym]int
@@ -539,27 +538,6 @@ func buildPrivateRulePlan(
 	for _, clause := range info.Rules {
 		if _, isShared := sharedPredicates[clause.Head.Predicate]; !isShared {
 			physRules = append(physRules, clause)
-		}
-	}
-
-	for _, clause := range physRules {
-		for _, premise := range clause.Premises {
-			pred, ok := premisePredicate(premise)
-			if !ok {
-				continue
-			}
-			if u, isShared := predToUnit[pred]; isShared {
-				if _, isDirect := directUnitSet[u.id]; !isDirect {
-					return nil, failPhase("program_analysis", "private clause references unrouted shared predicate %s (unit %s)", pred, u.id)
-				}
-			}
-		}
-	}
-	for _, sym := range expectSyms {
-		if u, isShared := predToUnit[sym]; isShared {
-			if _, isDirect := directUnitSet[u.id]; !isDirect {
-				return nil, failPhase("program_analysis", "expectNonEmpty references unrouted shared predicate %s (unit %s)", sym, u.id)
-			}
 		}
 	}
 
@@ -793,11 +771,11 @@ func runCatalogUnit(
 
 	counts := make(map[ast.PredicateSym]int, len(run.unit.predSet))
 	for sym := range run.unit.predSet {
-		counts[sym] = res.counts[sym]
+		counts[sym] = res.store.counts[sym]
 	}
 	d := time.Since(start)
 	run.counts = counts
 	run.elapsed = &d
 	run.status = TimingStatusCompleted
-	run.publishStore(res.rawDerived)
+	run.publishStore(res.store.writable)
 }

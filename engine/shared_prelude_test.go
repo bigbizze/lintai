@@ -940,13 +940,12 @@ func TestSharedPreludeJoinOrderUsesSharedCounts(t *testing.T) {
 		countingBase := newCountingReadStore(baseStore)
 		countingShared := newCountingReadStore(sharedStore)
 		sharedInput := consumerSharedInput{
-			id:         "demo.reach/2",
 			store:      countingShared,
 			predicates: map[ast.PredicateSym]struct{}{reachSym: {}},
 			counts:     map[ast.PredicateSym]int{reachSym: 500},
 		}
 		if _, perr := plan.evaluate(countingBase, baseCounts, nil, nil, evalOptions{
-			shared: []consumerSharedInput{sharedInput},
+			shared: map[string]consumerSharedInput{"demo.reach/2": sharedInput},
 		}); perr != nil {
 			t.Fatalf("plan.evaluate with shared input failed: %v", perr)
 		}
@@ -1027,13 +1026,12 @@ func TestSharedPreludeJoinOrderUsesSharedCounts(t *testing.T) {
 				countingBase := newCountingReadStore(baseStore)
 				countingShared := newCountingReadStore(sharedStore)
 				input := consumerSharedInput{
-					id:         "demo.reach/2",
 					store:      countingShared,
 					predicates: map[ast.PredicateSym]struct{}{reachSym: {}},
 					counts:     tc.inputCounts,
 				}
 				if _, perr := plan.evaluate(countingBase, baseCounts, nil, nil, evalOptions{
-					shared: []consumerSharedInput{input},
+					shared: map[string]consumerSharedInput{"demo.reach/2": input},
 					beforeEvaluation: func() {
 						countingBase.lookups = 0
 						countingBase.queries = nil
