@@ -131,17 +131,6 @@ func (s *RoutedFactStore) ListPredicates() []ast.PredicateSym {
 	return preds
 }
 
-func (s *RoutedFactStore) isExplanationOrdered(pred ast.PredicateSym) bool {
-	if s.virtualOverlay != nil {
-		if view, ok := s.virtualOverlay[pred]; ok {
-			if ordered, ok := view.(orderedExplanationStore); ok {
-				return ordered.isExplanationOrdered(pred)
-			}
-		}
-	}
-	return false
-}
-
 func (s *RoutedFactStore) hasVirtualNonEmpty(pred ast.PredicateSym) (nonEmpty bool, isVirtual bool) {
 	store, ok := s.lookupReadOnly(pred)
 	if !ok || store == nil {
@@ -241,17 +230,6 @@ func (r routedReadSet) knownRowCount(pred ast.PredicateSym) (int, bool) {
 
 func (r routedReadSet) isVirtual(pred ast.PredicateSym) bool {
 	return r.readOnly[pred].kind == routedRelationVirtual
-}
-
-func (r routedReadSet) clone() routedReadSet {
-	copied := make(map[ast.PredicateSym]routedRelation, len(r.readOnly))
-	for k, v := range r.readOnly {
-		copied[k] = v
-	}
-	return routedReadSet{
-		readOnly:      copied,
-		readOnlyTotal: r.readOnlyTotal,
-	}
 }
 
 func (r routedReadSet) store(writable factstore.FactStore) *RoutedFactStore {

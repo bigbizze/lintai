@@ -605,25 +605,20 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 	partialProofs := 0
 	if options.explain {
 		if usedShared {
-			proofReads := reads.clone()
+			proofOverlay := make(map[ast.PredicateSym]factstore.ReadOnlyFactStore, len(plan.private.sharedPredicates))
 			for _, unitID := range plan.private.transitiveUnitIDs {
 				input := options.shared[unitID]
 				if input.virtual != nil {
 					continue
 				}
-				if input.store == nil {
-					return nil, failPhase("evaluation", "shared unit %s store is unavailable", unitID)
-				}
 				for sym := range input.predicates {
 					if _, needed := plan.private.sharedPredicates[sym]; !needed {
 						continue
 					}
-					if proofReads.relationKind(sym) != routedRelationMissing {
+					if reads.relationKind(sym) != routedRelationMissing {
 						continue
 					}
-					if err := proofReads.addMaterializedUnknown(sym, input.store); err != nil {
-						return nil, failPhase("evaluation", "%v", err)
-					}
+					proofOverlay[sym] = input.store
 				}
 			}
 			if len(virtualGraphs) > 0 {
@@ -631,29 +626,26 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 				if effectiveLimit <= 0 {
 					effectiveLimit = DefaultFactLimit
 				}
-				proofBudget := newVirtualProofBudget(effectiveLimit)
+				proofBudget := newVirtualAttemptBudget(effectiveLimit, 0, nil, 0)
 				proofViews = make(map[ast.PredicateSym]*virtualGraphView, len(virtualGraphs))
-				proofOverlay := make(map[ast.PredicateSym]factstore.ReadOnlyFactStore, len(virtualGraphs))
 				for pred, binding := range virtualGraphs {
 					view := newVirtualGraphView(virtualGraphViewConfig{
 						ctx:          options.ctx,
 						pred:         pred,
 						graph:        binding.graph,
 						orientation:  binding.orientation,
-						proofBudget:  proofBudget,
+						budget:       proofBudget,
 						proofMode:    true,
 						abortOnError: true,
 					})
 					proofViews[pred] = view
 					proofOverlay[pred] = view
 				}
-				var err error
-				proofStore, err = proofReads.storeWithVirtualOverlay(store.writable, proofOverlay, nil)
-				if err != nil {
-					return nil, failPhase("evaluation", "%v", err)
-				}
-			} else {
-				proofStore = proofReads.store(store.writable)
+			}
+			var err error
+			proofStore, err = reads.storeWithVirtualOverlay(store.writable, proofOverlay, nil)
+			if err != nil {
+				return nil, failPhase("evaluation", "%v", err)
 			}
 		} else {
 			proofStore = store
@@ -1473,8 +1465,15 @@ func findSym(decls map[ast.PredicateSym]*ast.Decl, name string) (ast.PredicateSy
 	return ast.PredicateSym{}, false
 }
 
-type orderedExplanationStore interface {
-	isExplanationOrdered(pred ast.PredicateSym) bool
+func isOrderedProofView(store factstore.ReadOnlyFactStore, pred ast.PredicateSym) bool {
+	if routed, ok := store.(*RoutedFactStore); ok {
+		store, ok = routed.lookupReadOnly(pred)
+		if !ok {
+			return false
+		}
+	}
+	view, ok := store.(*virtualGraphView)
+	return ok && view.proofMode && view.pred == pred
 }
 
 // explanationFactStore gives provenance a stable order for each fact query.
@@ -1500,22 +1499,22 @@ func newExplanationFactStore(ctx context.Context, store factstore.ReadOnlyFactSt
 
 func (store explanationFactStore) Contains(atom ast.Atom) bool {
 	if err := checkContextDone(store.ctx, store.done); err != nil {
-		panic(virtualProofAbortPanic{err: err})
+		panic(virtualAbortPanic{err: err})
 	}
 	return store.ReadOnlyFactStore.Contains(atom)
 }
 
 func (store explanationFactStore) GetFacts(query ast.Atom, callback func(ast.Atom) error) error {
 	if err := checkContextDone(store.ctx, store.done); err != nil {
-		panic(virtualProofAbortPanic{err: err})
+		panic(virtualAbortPanic{err: err})
 	}
-	if ordered, ok := store.ReadOnlyFactStore.(orderedExplanationStore); ok && ordered.isExplanationOrdered(query.Predicate) {
+	if isOrderedProofView(store.ReadOnlyFactStore, query.Predicate) {
 		return store.ReadOnlyFactStore.GetFacts(query, callback)
 	}
 	var matches []ast.Atom
 	if err := store.ReadOnlyFactStore.GetFacts(query, func(atom ast.Atom) error {
 		if err := checkContextDone(store.ctx, store.done); err != nil {
-			panic(virtualProofAbortPanic{err: err})
+			panic(virtualAbortPanic{err: err})
 		}
 		matches = append(matches, atom)
 		return nil
@@ -1525,7 +1524,7 @@ func (store explanationFactStore) GetFacts(query ast.Atom, callback func(ast.Ato
 	slices.SortFunc(matches, compareExplanationAtoms)
 	for _, atom := range matches {
 		if err := checkContextDone(store.ctx, store.done); err != nil {
-			panic(virtualProofAbortPanic{err: err})
+			panic(virtualAbortPanic{err: err})
 		}
 		if err := callback(atom); err != nil {
 			return err
@@ -1610,42 +1609,28 @@ func explainGoal(ctx context.Context, info *mangleanalysis.ProgramInfo, store fa
 			return nil, false, ctxErr
 		}
 	}
-	var proofs []*provenance.ProofNode
-	var provErr error
-	func() {
-		defer func() {
-			if recovered := recover(); recovered != nil {
-				abort, ok := recovered.(virtualProofAbortPanic)
-				if !ok {
-					panic(recovered)
-				}
-				if ctx != nil && ctx.Err() != nil {
-					err = ctx.Err()
-					return
-				}
-				if errors.Is(abort.err, errProofBudgetExceeded) {
-					partialBudget = true
-					return
-				}
-				if abort.err != nil {
-					err = abort.err
-				} else {
-					err = abort
-				}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			abort, ok := recovered.(virtualAbortPanic)
+			if !ok {
+				panic(recovered)
 			}
-		}()
-		proofs, provErr = provenance.Explain(info, newExplanationFactStore(ctx, store), goal, provenance.Options{MaxProofs: 16})
+			if ctx != nil && ctx.Err() != nil {
+				lines, partialBudget, err = nil, false, ctx.Err()
+				return
+			}
+			if isFactLimitError(abort.err) {
+				lines, partialBudget, err = []string{goal.String(), partialGraphProofBudgetMarker}, true, nil
+				return
+			}
+			lines, partialBudget, err = nil, false, abort.err
+		}
 	}()
-	if err != nil {
-		return nil, false, err
-	}
+	proofs, provErr := provenance.Explain(info, newExplanationFactStore(ctx, store), goal, provenance.Options{MaxProofs: 16})
 	if ctx != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, false, ctxErr
 		}
-	}
-	if partialBudget {
-		return []string{goal.String(), partialGraphProofBudgetMarker}, true, nil
 	}
 	if provErr != nil || len(proofs) == 0 {
 		return []string{goal.String()}, false, nil
