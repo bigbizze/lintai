@@ -6,7 +6,6 @@ import (
 	mangleanalysis "codeberg.org/TauCeti/mangle-go/analysis"
 	"codeberg.org/TauCeti/mangle-go/ast"
 	"codeberg.org/TauCeti/mangle-go/builtin"
-	"codeberg.org/TauCeti/mangle-go/factstore"
 )
 
 type joinPlan struct {
@@ -52,36 +51,18 @@ func planJoinOrder(info *mangleanalysis.ProgramInfo, predToStratum map[ast.Predi
 }
 
 // collectKnownEDBCounts returns exact row counts for all non-external EDB
-// predicates visible to this rule evaluation, using precomputed base counts
-// without mutating any retained plan state.
-func collectKnownEDBCounts(plan *rulePlan, baseCounts map[ast.PredicateSym]int) map[ast.PredicateSym]int {
-	return collectKnownEDBCountsFromInfo(plan.info, plan.ruleFacts, baseCounts)
-}
-
-func collectKnownEDBCountsFromInfo(info *mangleanalysis.ProgramInfo, ruleFacts factstore.ReadOnlyFactStore, baseCounts map[ast.PredicateSym]int) map[ast.PredicateSym]int {
+// predicates visible to an evaluation, combining routed read-only store counts
+// with inline initial facts.
+func collectKnownEDBCounts(info *mangleanalysis.ProgramInfo, reads routedReadSet) map[ast.PredicateSym]int {
 	counts := make(map[ast.PredicateSym]int, len(info.EdbPredicates))
 	for pred := range info.EdbPredicates {
 		if isExternalPredicate(info, pred) {
 			continue
 		}
-		counts[pred] = 0
-	}
-	for pred, count := range baseCounts {
-		if _, ok := counts[pred]; ok {
-			counts[pred] = count
-		}
-	}
-	if ruleFacts != nil {
-		for _, pred := range ruleFacts.ListPredicates() {
-			if _, ok := counts[pred]; !ok {
-				continue
-			}
-			n := 0
-			_ = ruleFacts.GetFacts(ast.NewQuery(pred), func(ast.Atom) error {
-				n++
-				return nil
-			})
-			counts[pred] += n
+		if rows, ok := reads.rows(pred); ok {
+			counts[pred] = rows
+		} else {
+			counts[pred] = 0
 		}
 	}
 	for _, fact := range info.InitialFacts {

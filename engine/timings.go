@@ -129,7 +129,7 @@ func (r *timingRecorder) initJobs(jobs []*ruleRecord) {
 	}
 }
 
-func (r *timingRecorder) initShared(units []*catalogUnitRun) {
+func (r *timingRecorder) setShared(units []*catalogUnitRun) {
 	r.report.Shared = make([]SharedTiming, len(units))
 	for i, run := range units {
 		preds := make([]PredicateTiming, 0, len(run.unit.preds))
@@ -137,9 +137,14 @@ func (r *timingRecorder) initShared(units []*catalogUnitRun) {
 			if sym.IsInternalPredicate() {
 				continue
 			}
+			rows := 0
+			if run.status == TimingStatusCompleted {
+				rows = run.counts[sym]
+			}
 			preds = append(preds, PredicateTiming{
 				Name:  sym.Symbol,
 				Arity: sym.Arity,
+				Rows:  rows,
 			})
 		}
 		sortPredicateTimings(preds)
@@ -147,11 +152,17 @@ func (r *timingRecorder) initShared(units []*catalogUnitRun) {
 		if consumers == nil {
 			consumers = []string{}
 		}
+		var elapsedUS *int64
+		if run.elapsed != nil {
+			elapsedUS = durationUSPtr(*run.elapsed)
+		}
 		r.report.Shared[i] = SharedTiming{
 			ID:         run.unit.id,
-			Status:     TimingStatusCancelled,
+			Status:     run.status,
 			Predicates: preds,
 			Consumers:  consumers,
+			Rows:       run.totalRows,
+			ElapsedUS:  elapsedUS,
 		}
 	}
 }
@@ -204,20 +215,24 @@ func computeRecursiveStrata(info *mangleanalysis.ProgramInfo, strata []mangleana
 	return rec
 }
 
-func buildMergedStrataTimings(meta []mergedStratumMeta, stats mangleengine.Stats, counts map[ast.PredicateSym]int, reorderedStrata map[int]bool, recursiveStrata map[int]bool) []StratumTiming {
+func buildMergedStrataTimings(layout []plannedStratumMeta, sharedCounts map[ast.PredicateSym]int, stats mangleengine.Stats, counts map[ast.PredicateSym]int, reorderedStrata map[int]bool, recursiveStrata map[int]bool) []StratumTiming {
 	localStrata := buildStrataTimings(stats, counts, reorderedStrata, recursiveStrata)
-	strata := make([]StratumTiming, 0, len(meta))
-	for _, entry := range meta {
+	strata := make([]StratumTiming, 0, len(layout))
+	for _, entry := range layout {
 		if entry.shared {
-			preds := slices.Clone(entry.predicates)
-			if preds == nil {
-				preds = []PredicateTiming{}
+			preds := make([]PredicateTiming, len(entry.predicates))
+			for i, sym := range entry.predicates {
+				preds[i] = PredicateTiming{
+					Name:  sym.Symbol,
+					Arity: sym.Arity,
+					Rows:  sharedCounts[sym],
+				}
 			}
 			strata = append(strata, StratumTiming{
 				Predicates: preds,
 				ElapsedUS:  nil,
 				Strategy:   TimingStrategyShared,
-				SharedID:   entry.sharedID,
+				SharedID:   entry.sharedUnitID,
 				Recursive:  entry.recursive,
 			})
 			continue
@@ -269,24 +284,12 @@ type countingFactStore struct {
 	counts map[ast.PredicateSym]int
 }
 
-var _ factstore.FactStoreWithRemove = (*countingFactStore)(nil)
-
 func (c *countingFactStore) Add(atom ast.Atom) bool {
 	if !c.MultiIndexedArrayInMemoryStore.Add(atom) {
 		return false
 	}
 	if !atom.Predicate.IsInternalPredicate() {
 		c.counts[atom.Predicate]++
-	}
-	return true
-}
-
-func (c *countingFactStore) Remove(atom ast.Atom) bool {
-	if !c.MultiIndexedArrayInMemoryStore.Remove(atom) {
-		return false
-	}
-	if !atom.Predicate.IsInternalPredicate() && c.counts[atom.Predicate] > 0 {
-		c.counts[atom.Predicate]--
 	}
 	return true
 }

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"cmp"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -88,6 +89,8 @@ type rulePlan struct {
 	info             *mangleanalysis.ProgramInfo
 	strata           []mangleanalysis.Nodeset
 	predToStratum    map[ast.PredicateSym]int
+	recursiveStrata  map[int]bool
+	private          *privateRulePlan
 	ruleFacts        factstore.ReadOnlyFactStore
 	ruleFactCounts   map[ast.PredicateSym]int
 	basePredicates   map[ast.PredicateSym]struct{}
@@ -103,7 +106,7 @@ type rulePlan struct {
 }
 
 func evaluateProgram(base factstore.ReadOnlyFactStore, catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym]ast.Decl, anchors map[string]facts.AnchorSupport, reportable map[facts.Predicate]map[string]struct{}, namespaces []string, output runtime.ProgramOutput, report, expectNonEmpty []string, options evalOptions) ([]violation, *phaseError) {
-	plan, perr := prepareProgram(catalog, schemaDecls, namespaces, output, report, nil, expectNonEmpty, nil)
+	plan, perr := prepareProgram(catalog, schemaDecls, nil, namespaces, output, report, nil, expectNonEmpty, nil)
 	if perr != nil {
 		return nil, perr
 	}
@@ -113,7 +116,7 @@ func evaluateProgram(base factstore.ReadOnlyFactStore, catalog []parse.SourceUni
 // prepareProgram compiles a generated program. reportConfig lists the
 // reported predicates that are configuration predicates; each one is also in
 // report.
-func prepareProgram(catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym]ast.Decl, namespaces []string, output runtime.ProgramOutput, report, reportConfig, expectNonEmpty []string, suppressionDeclarations []runtime.SuppressionDeclaration) (*rulePlan, *phaseError) {
+func prepareProgram(catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym]ast.Decl, graph *catalogGraph, namespaces []string, output runtime.ProgramOutput, report, reportConfig, expectNonEmpty []string, suppressionDeclarations []runtime.SuppressionDeclaration) (*rulePlan, *phaseError) {
 	unit, err := parse.Unit(strings.NewReader(splitConstantTerminators(output.Text)))
 	if err != nil {
 		return nil, failPhase("program_parse", "%v", err)
@@ -206,11 +209,21 @@ func prepareProgram(catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym
 		if _, isBase := basePredicates[fact.Predicate]; isBase {
 			return nil, failPhase("program_analysis", "fact %s targets read-only base predicate", fact)
 		}
+		if _, isRuleFact := ruleFactCounts[fact.Predicate]; isRuleFact {
+			return nil, failPhase("program_analysis", "fact %s targets read-only facts() predicate", fact)
+		}
+	}
+	privatePlan, perr := buildPrivateRulePlan(info, strata, expectSyms, graph)
+	if perr != nil {
+		return nil, perr
 	}
 	allPairsClosures := analyzeAllPairsClosures(info, strata, predToStratum, reportDecls, expectSyms)
 	return &rulePlan{
-		info: info, strata: strata, predToStratum: predToStratum, ruleFacts: ruleFacts,
-		ruleFactCounts: ruleFactCounts, basePredicates: basePredicates, reportDecls: reportDecls,
+		info: info, strata: strata, predToStratum: predToStratum,
+		recursiveStrata: computeRecursiveStrata(info, strata, predToStratum),
+		private:         privatePlan,
+		ruleFacts:       ruleFacts,
+		ruleFactCounts:  ruleFactCounts, basePredicates: basePredicates, reportDecls: reportDecls,
 		expectSyms: expectSyms, suppressionRules: policies, configSyms: configSyms, allPairsClosures: allPairsClosures,
 	}, nil
 }
@@ -265,137 +278,252 @@ func generatedRulePlanKey(catalogIdentity string, output runtime.ProgramOutput, 
 	return hex.EncodeToString(digest[:]), nil
 }
 
-func isFactLimitError(err error) bool {
-	return err != nil && strings.HasPrefix(err.Error(), "fact size limit reached")
+type factLimitKind uint8
+
+const (
+	factLimitIntermediate factLimitKind = iota + 1
+	factLimitTotal
+)
+
+type factLimitError struct {
+	kind factLimitKind
+	msg  string
 }
 
-func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[ast.PredicateSym]int, anchors map[string]facts.AnchorSupport, reportable map[facts.Predicate]map[string]struct{}, options evalOptions) ([]violation, *phaseError) {
-	baseReadSet, baseCounts := newRoutedReadSet(base, plan.basePredicates, factCounts)
-	for pred := range plan.ruleFactCounts {
-		if _, err := baseReadSet.addOne(pred, plan.ruleFacts, plan.ruleFactCounts); err != nil {
-			return nil, failPhase("program_analysis", "%v", err)
-		}
+func (e *factLimitError) Error() string {
+	return e.msg
+}
+
+func isRetryableFactLimit(err error) bool {
+	var limitErr *factLimitError
+	return errors.As(err, &limitErr) && limitErr.kind == factLimitIntermediate
+}
+
+func classifyMangleFactLimitError(err error) error {
+	if err == nil {
+		return nil
 	}
-	if err := baseReadSet.validateProgram(plan.info); err != nil {
-		return nil, failPhase("program_analysis", "%v", err)
+	const prefix = "fact size limit reached"
+	msg := err.Error()
+	if !strings.HasPrefix(msg, prefix) {
+		return err
 	}
-	effectiveLimit := options.factLimit
+	rest := strings.TrimPrefix(msg, prefix)
+	if len(rest) > 1 && rest[0] == ' ' && rest[1] >= '0' && rest[1] <= '9' {
+		return &factLimitError{kind: factLimitTotal, msg: msg}
+	}
+	return &factLimitError{kind: factLimitIntermediate, msg: msg}
+}
+
+type stratifiedEvalParams struct {
+	ctx                context.Context
+	info               *mangleanalysis.ProgramInfo
+	strata             []mangleanalysis.Nodeset
+	predToStratum      map[ast.PredicateSym]int
+	reads              routedReadSet
+	initialFacts       []ast.Atom
+	factLimit          int
+	priorRows          int
+	disableJoinReorder bool
+	countRows          bool
+	beforeEvaluation   func()
+}
+
+type stratifiedEvalResult struct {
+	store            *RoutedFactStore
+	rawDerived       *factstore.MultiIndexedArrayInMemoryStore
+	counts           map[ast.PredicateSym]int
+	stats            mangleengine.Stats
+	reorderedStrata  map[int]bool
+	evalDuration     time.Duration
+	fallbackDuration *time.Duration
+}
+
+func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult, error) {
+	effectiveLimit := params.factLimit
 	if effectiveLimit <= 0 {
 		effectiveLimit = DefaultFactLimit
 	}
-
-	physInfo := plan.info
-	physStrata := plan.strata
-	physPredToStratum := plan.predToStratum
-	activeReads := baseReadSet
-	usedShared := false
-	catalogRows := 0
-	var stratumMeta []mergedStratumMeta
-	var sharedCounts map[ast.PredicateSym]int
-
-	if pruned, ok := pruneConsumerPlan(plan, options.shared, options.timing != nil); ok {
-		sharedReads := baseReadSet.clone()
-		for sym, readStore := range pruned.sharedStores {
-			if _, err := sharedReads.addOne(sym, readStore, pruned.sharedCounts); err != nil {
-				return nil, failPhase("program_analysis", "%v", err)
-			}
+	if params.priorRows > effectiveLimit {
+		return stratifiedEvalResult{}, &factLimitError{
+			kind: factLimitTotal,
+			msg:  fmt.Sprintf("fact size limit reached %d > %d", params.priorRows, effectiveLimit),
 		}
-		if err := sharedReads.validateProgram(pruned.info); err != nil {
-			return nil, failPhase("program_analysis", "%v", err)
-		}
-		usedShared = true
-		physInfo = pruned.info
-		physStrata = pruned.strata
-		physPredToStratum = pruned.predToStratum
-		catalogRows = pruned.catalogRows
-		activeReads = sharedReads
-		stratumMeta = pruned.stratumMeta
-		sharedCounts = pruned.sharedCounts
 	}
 
-	var evalStart time.Time
-	if options.timing != nil {
-		evalStart = time.Now()
-	}
-	if catalogRows > effectiveLimit {
-		if options.timing != nil {
-			options.timing.EvaluationUS = durationUSPtr(time.Since(evalStart))
-		}
-		return nil, failPhase("evaluation", "fact size limit reached %d > %d", catalogRows, effectiveLimit)
-	}
-
-	evalInfo := physInfo
+	evalInfo := params.info
 	var planned joinPlan
-	if !options.disableJoinReorder {
-		knownCounts := collectKnownEDBCounts(plan, baseCounts)
-		for sym, rows := range sharedCounts {
-			knownCounts[sym] = rows
-		}
-		planned = planJoinOrder(physInfo, physPredToStratum, knownCounts)
+	if !params.disableJoinReorder {
+		knownCounts := collectKnownEDBCounts(params.info, params.reads)
+		planned = planJoinOrder(params.info, params.predToStratum, knownCounts)
 		evalInfo = planned.info
 	}
 
-	newAttemptStore := func(reads routedReadSet) (*RoutedFactStore, *factstore.MultiIndexedArrayInMemoryStore, int, *countingFactStore) {
+	newAttemptStore := func() (*RoutedFactStore, *factstore.MultiIndexedArrayInMemoryStore, int, *countingFactStore) {
 		rawDerived := factstore.NewMultiIndexedArrayInMemoryStore()
 		var derived factstore.FactStore = rawDerived
 		var counter *countingFactStore
-		if options.timing != nil {
+		if params.countRows {
 			counter = &countingFactStore{
 				MultiIndexedArrayInMemoryStore: rawDerived,
 				counts:                         make(map[ast.PredicateSym]int),
 			}
 			derived = counter
 		}
-		store := reads.store(derived)
-		for _, fact := range plan.info.InitialFacts {
+		store := params.reads.store(derived)
+		for _, fact := range params.initialFacts {
 			store.Add(fact)
 		}
 		return store, rawDerived, rawDerived.EstimateFactCount(), counter
 	}
 
-	store, rawDerived, initialWritableRows, counter := newAttemptStore(activeReads)
-	if options.timing != nil {
-		evalStart = time.Now()
-	}
-	stats, evaluationErr := runEvaluation(evalInfo, physStrata, physPredToStratum, store, effectiveLimit, options.beforeEvaluation)
-	usedReordered := planned.reorderedStrata
+	store, rawDerived, initialWritableRows, counter := newAttemptStore()
+	evalStart := time.Now()
+	stats, evalErr := runEvaluation(evalInfo, params.strata, params.predToStratum, store, effectiveLimit, params.beforeEvaluation)
+	reordered := planned.reorderedStrata
 	var fallbackDuration *time.Duration
-	if evaluationErr != nil && planned.changed && isFactLimitError(evaluationErr) {
-		store, rawDerived, initialWritableRows, counter = newAttemptStore(activeReads)
-		var fallbackStart time.Time
-		if options.timing != nil {
-			fallbackStart = time.Now()
-		}
-		stats, evaluationErr = runEvaluation(physInfo, physStrata, physPredToStratum, store, effectiveLimit, nil)
-		if options.timing != nil {
-			d := time.Since(fallbackStart)
-			fallbackDuration = &d
-		}
-		usedReordered = nil
+	if evalErr != nil && planned.changed && isRetryableFactLimit(evalErr) && (params.ctx == nil || params.ctx.Err() == nil) {
+		store, rawDerived, initialWritableRows, counter = newAttemptStore()
+		fallbackStart := time.Now()
+		stats, evalErr = runEvaluation(params.info, params.strata, params.predToStratum, store, effectiveLimit, nil)
+		d := time.Since(fallbackStart)
+		fallbackDuration = &d
+		reordered = nil
 	}
-	if evaluationErr == nil {
-		privateDerivedRows := rawDerived.EstimateFactCount() - initialWritableRows
-		if totalRows := catalogRows + privateDerivedRows; totalRows > effectiveLimit {
-			evaluationErr = fmt.Errorf("fact size limit reached %d > %d", totalRows, effectiveLimit)
+	if evalErr == nil {
+		derivedRows := rawDerived.EstimateFactCount() - initialWritableRows
+		if totalRows := params.priorRows + derivedRows; totalRows > effectiveLimit {
+			evalErr = &factLimitError{
+				kind: factLimitTotal,
+				msg:  fmt.Sprintf("fact size limit reached %d > %d", totalRows, effectiveLimit),
+			}
 		}
 	}
+	evalDuration := time.Since(evalStart)
+	var counts map[ast.PredicateSym]int
+	if counter != nil {
+		counts = counter.counts
+	}
+	return stratifiedEvalResult{
+		store:            store,
+		rawDerived:       rawDerived,
+		counts:           counts,
+		stats:            stats,
+		reorderedStrata:  reordered,
+		evalDuration:     evalDuration,
+		fallbackDuration: fallbackDuration,
+	}, evalErr
+}
+
+func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[ast.PredicateSym]int, anchors map[string]facts.AnchorSupport, reportable map[facts.Predicate]map[string]struct{}, options evalOptions) ([]violation, *phaseError) {
+	reads, err := newRoutedReadSet(base, plan.basePredicates, factCounts)
+	if err != nil {
+		return nil, failPhase("evaluation", "%v", err)
+	}
+	for pred := range plan.ruleFactCounts {
+		if _, err := reads.addOne(pred, plan.ruleFacts, plan.ruleFactCounts); err != nil {
+			return nil, failPhase("evaluation", "%v", err)
+		}
+	}
+
+	physInfo := plan.info
+	physStrata := plan.strata
+	physPredToStratum := plan.predToStratum
+	usedShared := false
+	catalogRows := 0
+	var sharedCounts map[ast.PredicateSym]int
+
+	if plan.private != nil && len(options.shared) > 0 {
+		inputByID := make(map[string]consumerSharedInput, len(options.shared))
+		for _, input := range options.shared {
+			if _, exists := inputByID[input.id]; !exists {
+				inputByID[input.id] = input
+			}
+		}
+		directSet := make(map[string]struct{}, len(plan.private.directUnitIDs))
+		for _, id := range plan.private.directUnitIDs {
+			directSet[id] = struct{}{}
+		}
+		if options.timing != nil {
+			sharedCounts = make(map[ast.PredicateSym]int, len(plan.private.sharedPredicates))
+		}
+		for _, unitID := range plan.private.transitiveUnitIDs {
+			input, ok := inputByID[unitID]
+			_, isDirect := directSet[unitID]
+			if !ok {
+				if isDirect || options.explain {
+					return nil, failPhase("evaluation", "shared unit %s input is unavailable", unitID)
+				}
+				continue
+			}
+			if input.store == nil && (isDirect || options.explain) {
+				return nil, failPhase("evaluation", "shared unit %s store is unavailable", unitID)
+			}
+			for sym := range input.predicates {
+				if _, needed := plan.private.sharedPredicates[sym]; !needed {
+					continue
+				}
+				var n int
+				if input.store != nil {
+					n, err = reads.addOne(sym, input.store, input.counts)
+					if err != nil {
+						return nil, failPhase("evaluation", "%v", err)
+					}
+				} else {
+					n = input.counts[sym]
+				}
+				catalogRows += n
+				if sharedCounts != nil {
+					sharedCounts[sym] = n
+				}
+			}
+		}
+		usedShared = true
+		physInfo = plan.private.info
+		physStrata = plan.private.strata
+		physPredToStratum = plan.private.predToStratum
+	}
+
+	evalRes, evaluationErr := evalStratifiedWithRetry(stratifiedEvalParams{
+		info:               physInfo,
+		strata:             physStrata,
+		predToStratum:      physPredToStratum,
+		reads:              reads,
+		initialFacts:       plan.info.InitialFacts,
+		factLimit:          options.factLimit,
+		priorRows:          catalogRows,
+		disableJoinReorder: options.disableJoinReorder,
+		countRows:          options.timing != nil,
+		beforeEvaluation:   options.beforeEvaluation,
+	})
 	if options.timing != nil {
-		options.timing.EvaluationUS = durationUSPtr(time.Since(evalStart))
-		if fallbackDuration != nil {
-			options.timing.FallbackUS = durationUSPtr(*fallbackDuration)
+		options.timing.EvaluationUS = durationUSPtr(evalRes.evalDuration)
+		if evalRes.fallbackDuration != nil {
+			options.timing.FallbackUS = durationUSPtr(*evalRes.fallbackDuration)
 		}
 		if evaluationErr == nil {
-			recursiveStrata := computeRecursiveStrata(physInfo, physStrata, physPredToStratum)
 			if usedShared {
-				options.timing.Strata = buildMergedStrataTimings(stratumMeta, stats, counter.counts, usedReordered, recursiveStrata)
+				options.timing.Strata = buildMergedStrataTimings(
+					plan.private.stratumLayout,
+					sharedCounts,
+					evalRes.stats,
+					evalRes.counts,
+					evalRes.reorderedStrata,
+					plan.private.recursiveStrata,
+				)
 			} else {
-				options.timing.Strata = buildStrataTimings(stats, counter.counts, usedReordered, recursiveStrata)
+				recursiveStrata := plan.recursiveStrata
+				if recursiveStrata == nil {
+					recursiveStrata = computeRecursiveStrata(physInfo, physStrata, physPredToStratum)
+				}
+				options.timing.Strata = buildStrataTimings(evalRes.stats, evalRes.counts, evalRes.reorderedStrata, recursiveStrata)
 			}
 		}
 	}
 	if evaluationErr != nil {
 		return nil, failPhase("evaluation", "%v", evaluationErr)
 	}
+	store := evalRes.store
 
 	empty := make([]string, 0)
 	for _, sym := range plan.expectSyms {
@@ -504,9 +632,6 @@ func runEvaluation(info *mangleanalysis.ProgramInfo, strata []mangleanalysis.Nod
 			err = fmt.Errorf("evaluation failed: %v", recovered)
 		}
 	}()
-	if factLimit <= 0 {
-		factLimit = DefaultFactLimit
-	}
 	if beforeEvaluation != nil {
 		beforeEvaluation()
 	}
@@ -522,7 +647,7 @@ func runEvaluation(info *mangleanalysis.ProgramInfo, strata []mangleanalysis.Nod
 		mangleengine.WithCreatedFactLimit(factLimit),
 		mangleengine.WithExternalPredicates(externalPredicates),
 	)
-	return stats, err
+	return stats, classifyMangleFactLimitError(err)
 }
 
 var forbiddenTimeFunctions = map[string]struct{}{
@@ -622,9 +747,10 @@ func checkClausePureTimeFunctions(clause ast.Clause) *phaseError {
 
 func checkFunDepsAndMergePredicates(units []parse.SourceUnit) *phaseError {
 	for _, unit := range units {
+		pkg := sourcePackageName(unit)
 		for _, decl := range unit.Decls {
 			if declHasFunDepsOrMerge(&decl) {
-				return failPhase("program_analysis", "predicate %s uses unsupported fundep/merge declaration", decl.DeclaredAtom.Predicate.Symbol)
+				return failPhase("program_analysis", "predicate %s uses unsupported fundep/merge declaration", qualifyPredicate(pkg, decl.DeclaredAtom.Predicate.Symbol))
 			}
 		}
 	}

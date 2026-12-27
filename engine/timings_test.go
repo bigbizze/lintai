@@ -124,13 +124,16 @@ func TestTimingTransformDerivedCountsExcludeTmpAndIncludeZeroBase(t *testing.T) 
 		t.Fatalf("optional fields should be omitted: %s", raw)
 	}
 
-	plan, perr := prepareProgram(session.catalog.sources, session.catalog.schemaDecls, session.catalog.namespaces, runtime.ProgramOutput{Text: program}, []string{"violation"}, nil, nil, nil)
+	plan, perr := prepareProgram(session.catalog.sources, session.catalog.schemaDecls, session.catalog.graph, session.catalog.namespaces, runtime.ProgramOutput{Text: program}, []string{"violation"}, nil, nil, nil)
 	if perr != nil {
 		t.Fatal(perr)
 	}
 	rawDerived := factstore.NewMultiIndexedArrayInMemoryStore()
 	counter := &countingFactStore{MultiIndexedArrayInMemoryStore: rawDerived, counts: make(map[ast.PredicateSym]int)}
-	reads, _ := newRoutedReadSet(session.currentFacts.base, plan.basePredicates, session.currentFacts.factCounts)
+	reads, err := newRoutedReadSet(session.currentFacts.base, plan.basePredicates, session.currentFacts.factCounts)
+	if err != nil {
+		t.Fatal(err)
+	}
 	store := reads.store(counter)
 	stats, err := runEvaluation(plan.info, plan.strata, plan.predToStratum, store, 0, nil)
 	if err != nil {

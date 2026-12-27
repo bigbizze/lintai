@@ -31,20 +31,15 @@ type catalogGraph struct {
 	predToUnit map[ast.PredicateSym]*catalogSCCUnit
 }
 
-var catalogGraphCache sync.Map
-
-func getOrBuildCatalogGraph(sources []parse.SourceUnit, schemaDecls map[ast.PredicateSym]ast.Decl, identity string) *catalogGraph {
-	if identity != "" {
-		if cached, ok := catalogGraphCache.Load(identity); ok {
-			return cached.(*catalogGraph)
-		}
+func premisePredicate(premise ast.Term) (ast.PredicateSym, bool) {
+	switch typed := premise.(type) {
+	case ast.Atom:
+		return typed.Predicate, true
+	case ast.NegAtom:
+		return typed.Atom.Predicate, true
+	default:
+		return ast.PredicateSym{}, false
 	}
-	graph := buildCatalogGraph(sources, schemaDecls)
-	if identity != "" {
-		actual, _ := catalogGraphCache.LoadOrStore(identity, graph)
-		return actual.(*catalogGraph)
-	}
-	return graph
 }
 
 func isPlainSharedDecl(decl *ast.Decl, extensional bool) bool {
@@ -155,18 +150,14 @@ func buildCatalogGraph(sources []parse.SourceUnit, schemaDecls map[ast.Predicate
 				break
 			}
 			for _, premise := range clause.Premises {
-				var pred ast.PredicateSym
-				switch typed := premise.(type) {
-				case ast.Atom:
-					pred = typed.Predicate
-				case ast.NegAtom:
-					pred = typed.Atom.Predicate
-				case ast.Eq, ast.Ineq:
-					continue
-				default:
-					isEligible = false
-				}
-				if !isEligible {
+				pred, ok := premisePredicate(premise)
+				if !ok {
+					switch premise.(type) {
+					case ast.Eq, ast.Ineq:
+						continue
+					default:
+						isEligible = false
+					}
 					break
 				}
 				if pred.IsBuiltin() {
@@ -323,6 +314,8 @@ type catalogUnitRun struct {
 	rootCauseID  string
 	rootCauseErr error
 	counts       map[ast.PredicateSym]int
+	totalRows    int
+	elapsed      *time.Duration
 
 	// Store lifetime guarded by storeMu.
 	storeMu        sync.Mutex
@@ -382,22 +375,212 @@ type consumerSharedInput struct {
 	recursive  bool
 }
 
-type mergedStratumMeta struct {
-	shared     bool
-	sharedID   string
-	recursive  bool
-	predicates []PredicateTiming
-	physIdx    int
+type plannedStratumMeta struct {
+	shared       bool
+	sharedUnitID string
+	recursive    bool
+	predicates   []ast.PredicateSym // sorted non-internal predicates when shared == true
+	physIdx      int                // index into private strata when shared == false
 }
 
-type prunedConsumerPlan struct {
-	info          *mangleanalysis.ProgramInfo
-	strata        []mangleanalysis.Nodeset
-	predToStratum map[ast.PredicateSym]int
-	sharedStores  map[ast.PredicateSym]factstore.ReadOnlyFactStore
-	catalogRows   int
-	stratumMeta   []mergedStratumMeta
-	sharedCounts  map[ast.PredicateSym]int
+type privateRulePlan struct {
+	info              *mangleanalysis.ProgramInfo
+	strata            []mangleanalysis.Nodeset
+	predToStratum     map[ast.PredicateSym]int
+	recursiveStrata   map[int]bool
+	stratumLayout     []plannedStratumMeta
+	directUnitIDs     []string // sorted
+	transitiveUnitIDs []string // topological order; used for budget & explain
+	sharedPredicates  map[ast.PredicateSym]struct{}
+}
+
+func buildPrivateRulePlan(
+	info *mangleanalysis.ProgramInfo,
+	strata []mangleanalysis.Nodeset,
+	expectSyms []ast.PredicateSym,
+	graph *catalogGraph,
+) (*privateRulePlan, *phaseError) {
+	if graph == nil || len(graph.units) == 0 || info == nil {
+		return nil, nil
+	}
+
+	directUnitSet := make(map[string]struct{})
+	for _, clause := range info.Rules {
+		if _, isShared := graph.predToUnit[clause.Head.Predicate]; isShared {
+			continue
+		}
+		for _, premise := range clause.Premises {
+			pred, ok := premisePredicate(premise)
+			if !ok {
+				continue
+			}
+			if u, isShared := graph.predToUnit[pred]; isShared {
+				directUnitSet[u.id] = struct{}{}
+			}
+		}
+	}
+	for _, sym := range expectSyms {
+		if u, isShared := graph.predToUnit[sym]; isShared {
+			directUnitSet[u.id] = struct{}{}
+		}
+	}
+	if len(directUnitSet) == 0 {
+		return nil, nil
+	}
+
+	directUnitIDs := make([]string, 0, len(directUnitSet))
+	stack := make([]string, 0, len(directUnitSet))
+	for id := range directUnitSet {
+		directUnitIDs = append(directUnitIDs, id)
+		stack = append(stack, id)
+	}
+	slices.Sort(directUnitIDs)
+
+	transitiveUnitSet := make(map[string]struct{}, len(directUnitSet))
+	for len(stack) > 0 {
+		curr := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if _, seen := transitiveUnitSet[curr]; seen {
+			continue
+		}
+		u, ok := graph.units[curr]
+		if !ok {
+			return nil, failPhase("program_analysis", "catalog graph references unknown unit %q", curr)
+		}
+		transitiveUnitSet[curr] = struct{}{}
+		stack = append(stack, u.unitDeps...)
+	}
+
+	transitiveUnitIDs := topoSortUnits(graph.units, transitiveUnitSet)
+	if len(transitiveUnitIDs) != len(transitiveUnitSet) {
+		return nil, failPhase("program_analysis", "catalog unit dependency graph contains a cycle")
+	}
+
+	sharedPredicates := make(map[ast.PredicateSym]struct{})
+	predToUnit := make(map[ast.PredicateSym]*catalogSCCUnit)
+	for _, id := range transitiveUnitIDs {
+		u := graph.units[id]
+		for sym := range u.predSet {
+			if _, needed := info.IdbPredicates[sym]; !needed {
+				continue
+			}
+			sharedPredicates[sym] = struct{}{}
+			predToUnit[sym] = u
+		}
+	}
+	if len(sharedPredicates) == 0 {
+		return nil, nil
+	}
+
+	physStrata := make([]mangleanalysis.Nodeset, 0, len(strata))
+	physPredToStratum := make(map[ast.PredicateSym]int, len(info.IdbPredicates))
+	stratumLayout := make([]plannedStratumMeta, len(strata))
+
+	for origIdx, nodeset := range strata {
+		sharedCount := 0
+		sharedUnitID := ""
+		recursive := len(nodeset) > 1
+		for sym := range nodeset {
+			u, isShared := predToUnit[sym]
+			if !isShared {
+				continue
+			}
+			sharedCount++
+			if sharedUnitID == "" {
+				sharedUnitID = u.id
+			} else if sharedUnitID != u.id {
+				return nil, failPhase("program_analysis", "stratum mixes distinct catalog units %s and %s", sharedUnitID, u.id)
+			}
+			if u.recursive {
+				recursive = true
+			}
+		}
+		if sharedCount == 0 {
+			physIdx := len(physStrata)
+			physStrata = append(physStrata, nodeset)
+			for sym := range nodeset {
+				physPredToStratum[sym] = physIdx
+			}
+			stratumLayout[origIdx] = plannedStratumMeta{
+				shared:  false,
+				physIdx: physIdx,
+			}
+			continue
+		}
+		if sharedCount != len(nodeset) {
+			return nil, failPhase("program_analysis", "stratum mixes shared catalog unit %s with private predicates", sharedUnitID)
+		}
+		preds := make([]ast.PredicateSym, 0, len(nodeset))
+		for sym := range nodeset {
+			if !sym.IsInternalPredicate() {
+				preds = append(preds, sym)
+			}
+		}
+		slices.SortFunc(preds, comparePredicateSym)
+		stratumLayout[origIdx] = plannedStratumMeta{
+			shared:       true,
+			sharedUnitID: sharedUnitID,
+			recursive:    recursive,
+			predicates:   preds,
+		}
+	}
+
+	physIDB := make(map[ast.PredicateSym]struct{}, len(info.IdbPredicates))
+	for sym := range info.IdbPredicates {
+		if _, isShared := sharedPredicates[sym]; !isShared {
+			physIDB[sym] = struct{}{}
+		}
+	}
+	physEDB := make(map[ast.PredicateSym]struct{}, len(info.EdbPredicates)+len(sharedPredicates))
+	for sym := range info.EdbPredicates {
+		physEDB[sym] = struct{}{}
+	}
+	for sym := range sharedPredicates {
+		physEDB[sym] = struct{}{}
+	}
+	physRules := make([]ast.Clause, 0, len(info.Rules))
+	for _, clause := range info.Rules {
+		if _, isShared := sharedPredicates[clause.Head.Predicate]; !isShared {
+			physRules = append(physRules, clause)
+		}
+	}
+
+	for _, clause := range physRules {
+		for _, premise := range clause.Premises {
+			pred, ok := premisePredicate(premise)
+			if !ok {
+				continue
+			}
+			if u, isShared := predToUnit[pred]; isShared {
+				if _, isDirect := directUnitSet[u.id]; !isDirect {
+					return nil, failPhase("program_analysis", "private clause references unrouted shared predicate %s (unit %s)", pred, u.id)
+				}
+			}
+		}
+	}
+	for _, sym := range expectSyms {
+		if u, isShared := predToUnit[sym]; isShared {
+			if _, isDirect := directUnitSet[u.id]; !isDirect {
+				return nil, failPhase("program_analysis", "expectNonEmpty references unrouted shared predicate %s (unit %s)", sym, u.id)
+			}
+		}
+	}
+
+	copied := *info
+	copied.IdbPredicates = physIDB
+	copied.EdbPredicates = physEDB
+	copied.Rules = physRules
+
+	return &privateRulePlan{
+		info:              &copied,
+		strata:            physStrata,
+		predToStratum:     physPredToStratum,
+		recursiveStrata:   computeRecursiveStrata(&copied, physStrata, physPredToStratum),
+		stratumLayout:     stratumLayout,
+		directUnitIDs:     directUnitIDs,
+		transitiveUnitIDs: transitiveUnitIDs,
+		sharedPredicates:  sharedPredicates,
+	}, nil
 }
 
 func planSharedEvaluations(
@@ -418,72 +601,15 @@ func planSharedEvaluations(
 		return plan
 	}
 
-	type ruleDemand struct {
-		transitive map[string]struct{}
-		direct     map[string]struct{}
-	}
-	demands := make(map[int]ruleDemand)
 	demandedUnits := make(map[string]struct{})
 	unitConsumers := make(map[string]map[string]struct{})
 
 	for jobIdx, rule := range jobs {
-		if rule == nil || rule.plan == nil || rule.plan.info == nil {
+		if rule == nil || rule.plan == nil || rule.plan.private == nil || len(rule.plan.private.directUnitIDs) == 0 {
 			plan.independentRules = append(plan.independentRules, jobIdx)
 			continue
 		}
-
-		directUnits := make(map[string]struct{})
-		for _, clause := range rule.plan.info.Rules {
-			if _, isShared := graph.predToUnit[clause.Head.Predicate]; isShared {
-				continue
-			}
-			for _, premise := range clause.Premises {
-				var pred ast.PredicateSym
-				switch typed := premise.(type) {
-				case ast.Atom:
-					pred = typed.Predicate
-				case ast.NegAtom:
-					pred = typed.Atom.Predicate
-				default:
-					continue
-				}
-				if u, ok := graph.predToUnit[pred]; ok {
-					directUnits[u.id] = struct{}{}
-				}
-			}
-		}
-		for _, sym := range rule.plan.expectSyms {
-			if u, ok := graph.predToUnit[sym]; ok {
-				directUnits[u.id] = struct{}{}
-			}
-		}
-		if len(directUnits) == 0 {
-			plan.independentRules = append(plan.independentRules, jobIdx)
-			continue
-		}
-
-		// Close transitive set upward from directUnits so unused catalog predicates
-		// cannot stay demanded without a user.
-		transitiveUnits := make(map[string]struct{}, len(directUnits))
-		stack := make([]string, 0, len(directUnits))
-		for id := range directUnits {
-			stack = append(stack, id)
-		}
-		for len(stack) > 0 {
-			curr := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			if _, seen := transitiveUnits[curr]; seen {
-				continue
-			}
-			transitiveUnits[curr] = struct{}{}
-			stack = append(stack, graph.units[curr].unitDeps...)
-		}
-
-		demands[jobIdx] = ruleDemand{
-			transitive: transitiveUnits,
-			direct:     directUnits,
-		}
-		for id := range transitiveUnits {
+		for _, id := range rule.plan.private.transitiveUnitIDs {
 			demandedUnits[id] = struct{}{}
 			if unitConsumers[id] == nil {
 				unitConsumers[id] = make(map[string]struct{})
@@ -531,19 +657,14 @@ func planSharedEvaluations(
 	}
 
 	for _, jobIdx := range plan.consumerRules {
-		d := demands[jobIdx]
-		directList := make([]*catalogUnitRun, 0, len(d.direct))
-		for id := range d.direct {
-			directList = append(directList, runByID[id])
+		priv := jobs[jobIdx].plan.private
+		directList := make([]*catalogUnitRun, len(priv.directUnitIDs))
+		for i, id := range priv.directUnitIDs {
+			directList[i] = runByID[id]
 		}
-		slices.SortFunc(directList, func(a, b *catalogUnitRun) int {
-			return strings.Compare(a.unit.id, b.unit.id)
-		})
-		transitiveList := make([]*catalogUnitRun, 0, len(d.transitive))
-		for _, id := range order {
-			if _, ok := d.transitive[id]; ok {
-				transitiveList = append(transitiveList, runByID[id])
-			}
+		transitiveList := make([]*catalogUnitRun, len(priv.transitiveUnitIDs))
+		for i, id := range priv.transitiveUnitIDs {
+			transitiveList[i] = runByID[id]
 		}
 		held := directList
 		if explain {
@@ -587,19 +708,16 @@ func runCatalogUnit(
 	assembled composedFacts,
 	options Config,
 	hooks testHooks,
-	timing *SharedTiming,
 ) {
 	var start time.Time
 	fail := func(err error) {
 		run.status = TimingStatusFailed
 		run.rootCauseID = run.unit.id
 		run.rootCauseErr = err
-		if timing != nil {
-			timing.Status = TimingStatusFailed
-			timing.Rows = 0
-			if !start.IsZero() {
-				timing.ElapsedUS = durationUSPtr(time.Since(start))
-			}
+		run.totalRows = 0
+		if !start.IsZero() {
+			d := time.Since(start)
+			run.elapsed = &d
 		}
 	}
 	defer func() {
@@ -622,17 +740,12 @@ func runCatalogUnit(
 		run.status = TimingStatusSkipped
 		run.rootCauseID = minFailID
 		run.rootCauseErr = minFailErr
-		if timing != nil {
-			timing.Status = TimingStatusSkipped
-			timing.Rows = 0
-			timing.ElapsedUS = nil
-		}
+		run.totalRows = 0
+		run.elapsed = nil
 		return
 	}
 
-	if timing != nil {
-		start = time.Now()
-	}
+	start = time.Now()
 
 	if hooks.beforeSharedEvaluation != nil {
 		if err := hooks.beforeSharedEvaluation(run.unit.id); err != nil {
@@ -644,12 +757,11 @@ func runCatalogUnit(
 		return
 	}
 
-	effectiveLimit := options.FactLimit
-	if effectiveLimit <= 0 {
-		effectiveLimit = DefaultFactLimit
+	unitReads, err := newRoutedReadSet(assembled.base, run.unit.baseDeps, assembled.factCounts)
+	if err != nil {
+		fail(err)
+		return
 	}
-
-	unitReads, knownCounts := newRoutedReadSet(assembled.base, run.unit.baseDeps, assembled.factCounts)
 	for _, dep := range run.deps {
 		depStore := dep.loadStore()
 		if depStore == nil {
@@ -664,38 +776,19 @@ func runCatalogUnit(
 				fail(err)
 				return
 			}
-			knownCounts[sym] = dep.counts[sym]
 		}
 	}
-	if err := unitReads.validateProgram(run.unit.info); err != nil {
-		fail(err)
-		return
-	}
 
-	evalInfo := run.unit.info
-	var planned joinPlan
-	if !hooks.disableJoinReorder {
-		planned = planJoinOrder(run.unit.info, run.unit.predToStratum, knownCounts)
-		evalInfo = planned.info
-	}
-
-	evalAttempt := func(info *mangleanalysis.ProgramInfo) (*factstore.MultiIndexedArrayInMemoryStore, *countingFactStore, error) {
-		rawDerived := factstore.NewMultiIndexedArrayInMemoryStore()
-		counter := &countingFactStore{MultiIndexedArrayInMemoryStore: rawDerived, counts: make(map[ast.PredicateSym]int)}
-		store := unitReads.store(counter)
-		_, err := runEvaluation(info, run.unit.strata, run.unit.predToStratum, store, effectiveLimit, nil)
-		if err == nil {
-			if derived := rawDerived.EstimateFactCount(); derived > effectiveLimit {
-				err = fmt.Errorf("fact size limit reached %d > %d", derived, effectiveLimit)
-			}
-		}
-		return rawDerived, counter, err
-	}
-
-	rawDerived, counter, evalErr := evalAttempt(evalInfo)
-	if evalErr != nil && planned.changed && isFactLimitError(evalErr) && ctx.Err() == nil {
-		rawDerived, counter, evalErr = evalAttempt(run.unit.info)
-	}
+	res, evalErr := evalStratifiedWithRetry(stratifiedEvalParams{
+		ctx:                ctx,
+		info:               run.unit.info,
+		strata:             run.unit.strata,
+		predToStratum:      run.unit.predToStratum,
+		reads:              unitReads,
+		factLimit:          options.FactLimit,
+		disableJoinReorder: hooks.disableJoinReorder,
+		countRows:          true,
+	})
 	if ctx.Err() != nil {
 		return
 	}
@@ -707,182 +800,14 @@ func runCatalogUnit(
 	counts := make(map[ast.PredicateSym]int, len(run.unit.predSet))
 	totalRows := 0
 	for sym := range run.unit.predSet {
-		n := counter.counts[sym]
+		n := res.counts[sym]
 		counts[sym] = n
 		totalRows += n
 	}
+	d := time.Since(start)
 	run.counts = counts
+	run.totalRows = totalRows
+	run.elapsed = &d
 	run.status = TimingStatusCompleted
-	run.publishStore(rawDerived)
-	if timing != nil {
-		timing.Status = TimingStatusCompleted
-		timing.ElapsedUS = durationUSPtr(time.Since(start))
-		timing.Rows = totalRows
-		for i := range timing.Predicates {
-			sym := ast.PredicateSym{Symbol: timing.Predicates[i].Name, Arity: timing.Predicates[i].Arity}
-			timing.Predicates[i].Rows = counts[sym]
-		}
-	}
-}
-
-func pruneConsumerPlan(plan *rulePlan, inputs []consumerSharedInput, withTiming bool) (prunedConsumerPlan, bool) {
-	if plan == nil || plan.info == nil || len(inputs) == 0 {
-		return prunedConsumerPlan{}, false
-	}
-
-	sharedPreds := make(map[ast.PredicateSym]struct{})
-	predToSharedID := make(map[ast.PredicateSym]string)
-	predRecursive := make(map[ast.PredicateSym]bool)
-	predCounts := make(map[ast.PredicateSym]int)
-	sharedStores := make(map[ast.PredicateSym]factstore.ReadOnlyFactStore)
-	catalogRows := 0
-
-	for _, input := range inputs {
-		for sym := range input.predicates {
-			if _, needed := plan.info.IdbPredicates[sym]; !needed {
-				continue
-			}
-			if _, alreadyAssigned := sharedPreds[sym]; alreadyAssigned {
-				continue
-			}
-			sharedPreds[sym] = struct{}{}
-			if input.store != nil {
-				sharedStores[sym] = input.store
-			}
-			predToSharedID[sym] = input.id
-			predRecursive[sym] = input.recursive
-			if n, ok := input.counts[sym]; ok {
-				predCounts[sym] = n
-				catalogRows += n
-			}
-		}
-	}
-
-	if len(sharedPreds) == 0 {
-		return prunedConsumerPlan{}, false
-	}
-
-	// Verify every logical stratum is either completely shared (from one SCC unit) or completely local.
-	physStrata := make([]mangleanalysis.Nodeset, 0, len(plan.strata))
-	physPredToStratum := make(map[ast.PredicateSym]int, len(plan.predToStratum))
-	stratumMeta := make([]mergedStratumMeta, len(plan.strata))
-
-	for origIdx, nodeset := range plan.strata {
-		sharedCount := 0
-		sharedID := ""
-		recursive := len(nodeset) > 1
-		mixedID := false
-		for sym := range nodeset {
-			if _, isShared := sharedPreds[sym]; isShared {
-				sharedCount++
-				id := predToSharedID[sym]
-				if sharedID == "" {
-					sharedID = id
-				} else if sharedID != id {
-					mixedID = true
-				}
-				if predRecursive[sym] {
-					recursive = true
-				}
-			}
-		}
-		if sharedCount == 0 {
-			physIdx := len(physStrata)
-			physStrata = append(physStrata, nodeset)
-			for sym := range nodeset {
-				physPredToStratum[sym] = physIdx
-			}
-			stratumMeta[origIdx] = mergedStratumMeta{
-				shared:  false,
-				physIdx: physIdx,
-			}
-			continue
-		}
-		if sharedCount != len(nodeset) || mixedID {
-			return prunedConsumerPlan{}, false
-		}
-		if !withTiming {
-			continue
-		}
-		preds := make([]PredicateTiming, 0, len(nodeset))
-		for sym := range nodeset {
-			if sym.IsInternalPredicate() {
-				continue
-			}
-			preds = append(preds, PredicateTiming{
-				Name:  sym.Symbol,
-				Arity: sym.Arity,
-				Rows:  predCounts[sym],
-			})
-		}
-		sortPredicateTimings(preds)
-		stratumMeta[origIdx] = mergedStratumMeta{
-			shared:     true,
-			sharedID:   sharedID,
-			recursive:  recursive,
-			predicates: preds,
-		}
-	}
-
-	physIDB := make(map[ast.PredicateSym]struct{}, len(plan.info.IdbPredicates))
-	for sym := range plan.info.IdbPredicates {
-		if _, isShared := sharedPreds[sym]; !isShared {
-			physIDB[sym] = struct{}{}
-		}
-	}
-	physEDB := make(map[ast.PredicateSym]struct{}, len(plan.info.EdbPredicates)+len(sharedPreds))
-	for sym := range plan.info.EdbPredicates {
-		physEDB[sym] = struct{}{}
-	}
-	for sym := range sharedPreds {
-		physEDB[sym] = struct{}{}
-	}
-	physRules := make([]ast.Clause, 0, len(plan.info.Rules))
-	for _, clause := range plan.info.Rules {
-		if _, isShared := sharedPreds[clause.Head.Predicate]; !isShared {
-			physRules = append(physRules, clause)
-		}
-	}
-
-	// Ensure every shared predicate directly referenced by private clauses or expectSyms has a routed store.
-	for _, clause := range physRules {
-		for _, premise := range clause.Premises {
-			var pred ast.PredicateSym
-			switch typed := premise.(type) {
-			case ast.Atom:
-				pred = typed.Predicate
-			case ast.NegAtom:
-				pred = typed.Atom.Predicate
-			default:
-				continue
-			}
-			if _, isShared := sharedPreds[pred]; isShared {
-				if _, routed := sharedStores[pred]; !routed {
-					return prunedConsumerPlan{}, false
-				}
-			}
-		}
-	}
-	for _, sym := range plan.expectSyms {
-		if _, isShared := sharedPreds[sym]; isShared {
-			if _, routed := sharedStores[sym]; !routed {
-				return prunedConsumerPlan{}, false
-			}
-		}
-	}
-
-	copied := *plan.info
-	copied.IdbPredicates = physIDB
-	copied.EdbPredicates = physEDB
-	copied.Rules = physRules
-
-	return prunedConsumerPlan{
-		info:          &copied,
-		strata:        physStrata,
-		predToStratum: physPredToStratum,
-		sharedStores:  sharedStores,
-		catalogRows:   catalogRows,
-		stratumMeta:   stratumMeta,
-		sharedCounts:  predCounts,
-	}, true
+	run.publishStore(res.rawDerived)
 }
