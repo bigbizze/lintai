@@ -326,6 +326,7 @@ func TestAnalyzeAllPairsClosures(t *testing.T) {
 			plan, perr := prepareProgram(
 				catalog,
 				declarations,
+				nil,
 				[]string{"ts"},
 				runtime.ProgramOutput{Text: tc.program},
 				tc.report,
@@ -534,30 +535,29 @@ export function rootOne() { shared(); }
 export function rootTwo() { shared(); }
 `
 
-	t.Run("keepRoot true includeRoot true with one-sided projection emits no warning", func(t *testing.T) {
-		result := runClosureRule(t, callGraphSource, `import { dl, reachesFrom, rule } from "@lintai/sdk";
-export default rule("test.reaches-from-keep-root-inclusive").version(1).program(dl`+"`"+`
+	cases := []struct {
+		name string
+		rule string
+		want []string
+	}{
+		{
+			name: "keepRoot true includeRoot true with one-sided projection emits no warning",
+			rule: `import { dl, reachesFrom, rule } from "@lintai/sdk";
+export default rule("test.reaches-from-keep-root-inclusive").version(1).program(dl` + "`" + `
 	Decl entry(Fn).
 	entry(Fn) :- ts.fn(Fn, _, "isolated").
 	entry(Fn) :- ts.fn(Fn, _, "rootOne").
 	${reachesFrom({ root: "entry", edge: "ts.calls", out: "from_entry", includeRoot: true, keepRoot: true })}
 	Decl violation(Fn, Name).
 	violation(Fn, Name) :- from_entry(_, Fn), ts.fn(Fn, _, Name).
-`+"`"+`).report("violation").message((row) => String(row.Name));
-`)
-		if len(result.Warnings) != 0 {
-			t.Fatalf("reachesFrom with keepRoot: true, includeRoot: true must not emit a closure warning, got %v", result.Warnings)
-		}
-		got := collectViolationMessages(t, result)
-		want := []string{"isolated", "leaf", "rootOne", "shared"}
-		if !slices.Equal(got, want) {
-			t.Fatalf("got %v, want %v", got, want)
-		}
-	})
-
-	t.Run("keepRoot true strict 1+ step covers cycles, self-loops, isolated, and multiple roots", func(t *testing.T) {
-		result := runClosureRule(t, callGraphSource, `import { dl, reachesFrom, rule } from "@lintai/sdk";
-export default rule("test.reaches-from-graph").version(1).program(dl`+"`"+`
+` + "`" + `).report("violation").message((row) => String(row.Name));
+`,
+			want: []string{"isolated", "leaf", "rootOne", "shared"},
+		},
+		{
+			name: "keepRoot true strict 1+ step covers cycles, self-loops, isolated, and multiple roots",
+			rule: `import { dl, reachesFrom, rule } from "@lintai/sdk";
+export default rule("test.reaches-from-graph").version(1).program(dl` + "`" + `
 	Decl entry(Fn).
 	entry(Fn) :- ts.fn(Fn, _, "cycA").
 	entry(Fn) :- ts.fn(Fn, _, "selfLoop").
@@ -570,29 +570,22 @@ export default rule("test.reaches-from-graph").version(1).program(dl`+"`"+`
 		from_entry(R, N),
 		ts.fn(R, _, RootName),
 		ts.fn(N, _, NodeName).
-`+"`"+`).report("violation").message((row) => `+"`${row.RootName}->${row.NodeName}`"+`);
-`)
-		if len(result.Warnings) != 0 {
-			t.Fatalf("expected no warnings, got %v", result.Warnings)
-		}
-		got := collectViolationMessages(t, result)
-		want := []string{
-			"cycA->cycA",
-			"cycA->cycB",
-			"rootOne->leaf",
-			"rootOne->shared",
-			"rootTwo->leaf",
-			"rootTwo->shared",
-			"selfLoop->selfLoop",
-		}
-		if !slices.Equal(got, want) {
-			t.Fatalf("got %v, want %v", got, want)
-		}
-	})
-
-	t.Run("keepRoot false with carry preserves strict 1+ step cycle reachability", func(t *testing.T) {
-		result := runClosureRule(t, callGraphSource, `import { dl, reachesFrom, rule } from "@lintai/sdk";
-export default rule("test.reaches-from-drop-root-carry").version(1).program(dl`+"`"+`
+` + "`" + `).report("violation").message((row) => ` + "`${row.RootName}->${row.NodeName}`" + `);
+`,
+			want: []string{
+				"cycA->cycA",
+				"cycA->cycB",
+				"rootOne->leaf",
+				"rootOne->shared",
+				"rootTwo->leaf",
+				"rootTwo->shared",
+				"selfLoop->selfLoop",
+			},
+		},
+		{
+			name: "keepRoot false with carry preserves strict 1+ step cycle reachability",
+			rule: `import { dl, reachesFrom, rule } from "@lintai/sdk";
+export default rule("test.reaches-from-drop-root-carry").version(1).program(dl` + "`" + `
 	Decl entry(Fn, Tag).
 	entry(Fn, "cyc") :- ts.fn(Fn, _, "cycA").
 	entry(Fn, "self") :- ts.fn(Fn, _, "selfLoop").
@@ -602,29 +595,22 @@ export default rule("test.reaches-from-drop-root-carry").version(1).program(dl`+
 	${reachesFrom({ root: "entry", edge: "ts.calls", out: "reachable", keepRoot: false, carry: ["Tag"] })}
 	Decl violation(Fn, Name, Tag).
 	violation(N, Name, Tag) :- reachable(N, Tag), ts.fn(N, _, Name).
-`+"`"+`).report("violation").message((row) => `+"`${row.Tag}:${row.Name}`"+`);
-`)
-		if len(result.Warnings) != 0 {
-			t.Fatalf("expected no warnings, got %v", result.Warnings)
-		}
-		got := collectViolationMessages(t, result)
-		want := []string{
-			"cyc:cycA",
-			"cyc:cycB",
-			"r1:leaf",
-			"r1:shared",
-			"r2:leaf",
-			"r2:shared",
-			"self:selfLoop",
-		}
-		if !slices.Equal(got, want) {
-			t.Fatalf("got %v, want %v", got, want)
-		}
-	})
-
-	t.Run("reachesTarget strict 1+ step covers cycles, self-loops, isolated seeds, and chains", func(t *testing.T) {
-		result := runClosureRule(t, callGraphSource, `import { dl, reachesTarget, rule } from "@lintai/sdk";
-export default rule("test.reaches-target-strict").version(1).program(dl`+"`"+`
+` + "`" + `).report("violation").message((row) => ` + "`${row.Tag}:${row.Name}`" + `);
+`,
+			want: []string{
+				"cyc:cycA",
+				"cyc:cycB",
+				"r1:leaf",
+				"r1:shared",
+				"r2:leaf",
+				"r2:shared",
+				"self:selfLoop",
+			},
+		},
+		{
+			name: "reachesTarget strict 1+ step covers cycles, self-loops, isolated seeds, and chains",
+			rule: `import { dl, reachesTarget, rule } from "@lintai/sdk";
+export default rule("test.reaches-target-strict").version(1).program(dl` + "`" + `
 	Decl seed(Fn).
 	seed(Fn) :- ts.fn(Fn, _, "cycA").
 	seed(Fn) :- ts.fn(Fn, _, "selfLoop").
@@ -633,36 +619,36 @@ export default rule("test.reaches-target-strict").version(1).program(dl`+"`"+`
 	${reachesTarget({ seed: "seed", edge: "ts.calls", out: "calls_seed", includeSeed: false })}
 	Decl violation(Fn, Name).
 	violation(Fn, Name) :- calls_seed(Fn), ts.fn(Fn, _, Name).
-`+"`"+`).report("violation").message((row) => String(row.Name));
-`)
-		if len(result.Warnings) != 0 {
-			t.Fatalf("expected no warnings, got %v", result.Warnings)
-		}
-		got := collectViolationMessages(t, result)
-		want := []string{"cycA", "cycB", "rootOne", "rootTwo", "selfLoop", "shared"}
-		if !slices.Equal(got, want) {
-			t.Fatalf("got %v, want %v", got, want)
-		}
-	})
-
-	t.Run("reachesTarget inclusive with carry and isolated seed", func(t *testing.T) {
-		result := runClosureRule(t, callGraphSource, `import { dl, reachesTarget, rule } from "@lintai/sdk";
-export default rule("test.reaches-target-inclusive-carry").version(1).program(dl`+"`"+`
+` + "`" + `).report("violation").message((row) => String(row.Name));
+`,
+			want: []string{"cycA", "cycB", "rootOne", "rootTwo", "selfLoop", "shared"},
+		},
+		{
+			name: "reachesTarget inclusive with carry and isolated seed",
+			rule: `import { dl, reachesTarget, rule } from "@lintai/sdk";
+export default rule("test.reaches-target-inclusive-carry").version(1).program(dl` + "`" + `
 	Decl seed(Fn, Reason).
 	seed(Fn, "iso") :- ts.fn(Fn, _, "isolated").
 	seed(Fn, "leaf") :- ts.fn(Fn, _, "leaf").
 	${reachesTarget({ seed: "seed", edge: "ts.calls", out: "reaches_seed", carry: ["Reason"] })}
 	Decl violation(Fn, Name, Reason).
 	violation(Fn, Name, R) :- reaches_seed(Fn, R), ts.fn(Fn, _, Name).
-`+"`"+`).report("violation").message((row) => `+"`${row.Name}:${row.Reason}`"+`);
-`)
-		if len(result.Warnings) != 0 {
-			t.Fatalf("expected no warnings, got %v", result.Warnings)
-		}
-		got := collectViolationMessages(t, result)
-		want := []string{"isolated:iso", "leaf:leaf", "rootOne:leaf", "rootTwo:leaf", "shared:leaf"}
-		if !slices.Equal(got, want) {
-			t.Fatalf("got %v, want %v", got, want)
-		}
-	})
+` + "`" + `).report("violation").message((row) => ` + "`${row.Name}:${row.Reason}`" + `);
+`,
+			want: []string{"isolated:iso", "leaf:leaf", "rootOne:leaf", "rootTwo:leaf", "shared:leaf"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result := runClosureRule(t, callGraphSource, tc.rule)
+			if len(result.Warnings) != 0 {
+				t.Fatalf("expected no warnings, got %v", result.Warnings)
+			}
+			got := collectViolationMessages(t, result)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
 }

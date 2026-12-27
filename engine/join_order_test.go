@@ -1199,29 +1199,7 @@ export default rule("limit.cycle").version(1)
 	skewWorkspace := t.TempDir()
 	// Message callback counts invocations via a counter inside JS to verify
 	// callbacks are never repeated after fallback.
-	writeTestFile(t, skewWorkspace, "lintai-rules/skew.ts", `import { dl, rule } from "@lintai/sdk";
-let calls = 0;
-export default rule("limit.skew").version(1)
-	.facts(() => {
-		const medium = [];
-		for (let i = 0; i < 5; i++) medium.push(["hot", `+"`y${i}`"+`]);
-		for (let i = 0; i < 7; i++) medium.push([`+"`cold${i}`"+`, "y0"]);
-		const filt = [["catalog:x0", "z0"]];
-		for (let i = 1; i < 15; i++) filt.push([`+"`unrelated${i}`"+`, `+"`z${i}`"+`]);
-		return { medium, filt };
-	})
-	.program(dl`+"`"+`
-		Decl filt(X, Z) descr [extensional()].
-		Decl medium(K, Y) descr [extensional()].
-		Decl hit(X, K, Y, Z).
-		hit(X, K, Y, Z) :- filt(X, Z), catalog.item(X, K), medium(K, Y).
-	`+"`"+`)
-	.report("hit")
-	.message((row) => {
-		calls += 1;
-		return `+"`${row.K}:${row.X}:${row.Y}:${calls}`"+`;
-	});
-`)
+	writeTestFile(t, skewWorkspace, "lintai-rules/skew.ts", skewRetryRuleSource("limit.skew", "catalog:x0", "catalog.item"))
 	skewItems := make([][2]string, 10)
 	for i := range 10 {
 		skewItems[i] = [2]string{fmt.Sprintf("x%d", i), "hot"}

@@ -3,16 +3,19 @@ package engine
 import (
 	"cmp"
 	"fmt"
-	"maps"
 	"slices"
 
-	mangleanalysis "codeberg.org/TauCeti/mangle-go/analysis"
 	"codeberg.org/TauCeti/mangle-go/ast"
 	"codeberg.org/TauCeti/mangle-go/factstore"
 )
 
+type routedRelation struct {
+	store factstore.ReadOnlyFactStore
+	rows  int
+}
+
 type RoutedFactStore struct {
-	readOnly      map[ast.PredicateSym]factstore.ReadOnlyFactStore
+	readOnly      map[ast.PredicateSym]routedRelation
 	readOnlyTotal int
 	writable      factstore.FactStore
 }
@@ -20,27 +23,15 @@ type RoutedFactStore struct {
 var _ factstore.FactStore = (*RoutedFactStore)(nil)
 
 func (s *RoutedFactStore) GetFacts(query ast.Atom, fn func(ast.Atom) error) error {
-	if ro, ok := s.readOnly[query.Predicate]; ok {
-		if ro == nil {
-			return nil
-		}
-		return ro.GetFacts(query, fn)
-	}
-	if s.writable == nil {
-		return nil
+	if rel, ok := s.readOnly[query.Predicate]; ok {
+		return rel.store.GetFacts(query, fn)
 	}
 	return s.writable.GetFacts(query, fn)
 }
 
 func (s *RoutedFactStore) Contains(a ast.Atom) bool {
-	if ro, ok := s.readOnly[a.Predicate]; ok {
-		if ro == nil {
-			return false
-		}
-		return ro.Contains(a)
-	}
-	if s.writable == nil {
-		return false
+	if rel, ok := s.readOnly[a.Predicate]; ok {
+		return rel.store.Contains(a)
 	}
 	return s.writable.Contains(a)
 }
@@ -49,14 +40,11 @@ func (s *RoutedFactStore) Add(a ast.Atom) bool {
 	if _, ok := s.readOnly[a.Predicate]; ok {
 		return false
 	}
-	if s.writable == nil {
-		return false
-	}
 	return s.writable.Add(a)
 }
 
 func (s *RoutedFactStore) Merge(other factstore.ReadOnlyFactStore) {
-	if other == nil || s.writable == nil {
+	if other == nil {
 		return
 	}
 	for _, pred := range other.ListPredicates() {
@@ -71,25 +59,18 @@ func (s *RoutedFactStore) Merge(other factstore.ReadOnlyFactStore) {
 }
 
 func (s *RoutedFactStore) EstimateFactCount() int {
-	if s.writable == nil {
-		return s.readOnlyTotal
-	}
 	return s.readOnlyTotal + s.writable.EstimateFactCount()
 }
 
 func (s *RoutedFactStore) ListPredicates() []ast.PredicateSym {
-	seen := make(map[ast.PredicateSym]struct{}, len(s.readOnly))
-	preds := make([]ast.PredicateSym, 0, len(s.readOnly))
+	writablePreds := s.writable.ListPredicates()
+	preds := make([]ast.PredicateSym, 0, len(s.readOnly)+len(writablePreds))
 	for pred := range s.readOnly {
-		seen[pred] = struct{}{}
 		preds = append(preds, pred)
 	}
-	if s.writable != nil {
-		for _, pred := range s.writable.ListPredicates() {
-			if _, ok := seen[pred]; !ok {
-				seen[pred] = struct{}{}
-				preds = append(preds, pred)
-			}
+	for _, pred := range writablePreds {
+		if _, ok := s.readOnly[pred]; !ok {
+			preds = append(preds, pred)
 		}
 	}
 	slices.SortFunc(preds, comparePredicateSym)
@@ -104,60 +85,52 @@ func comparePredicateSym(a, b ast.PredicateSym) int {
 }
 
 type routedReadSet struct {
-	readOnly      map[ast.PredicateSym]factstore.ReadOnlyFactStore
+	readOnly      map[ast.PredicateSym]routedRelation
 	readOnlyTotal int
 }
 
-func newRoutedReadSet(store factstore.ReadOnlyFactStore, preds map[ast.PredicateSym]struct{}, knownCounts map[ast.PredicateSym]int) (routedReadSet, map[ast.PredicateSym]int) {
+func newRoutedReadSet(store factstore.ReadOnlyFactStore, preds map[ast.PredicateSym]struct{}, knownCounts map[ast.PredicateSym]int) (routedReadSet, error) {
 	reads := routedReadSet{
-		readOnly: make(map[ast.PredicateSym]factstore.ReadOnlyFactStore, len(preds)),
+		readOnly: make(map[ast.PredicateSym]routedRelation, len(preds)),
 	}
-	perPred := make(map[ast.PredicateSym]int, len(preds))
 	for pred := range preds {
-		n, _ := reads.addOne(pred, store, knownCounts)
-		perPred[pred] = n
+		if _, err := reads.addOne(pred, store, knownCounts); err != nil {
+			return routedReadSet{}, err
+		}
 	}
-	return reads, perPred
+	return reads, nil
 }
 
 func (r *routedReadSet) addOne(pred ast.PredicateSym, store factstore.ReadOnlyFactStore, knownCounts map[ast.PredicateSym]int) (int, error) {
+	if store == nil {
+		return 0, fmt.Errorf("read-only predicate %s requires a non-nil store", pred)
+	}
 	if _, exists := r.readOnly[pred]; exists {
 		return 0, fmt.Errorf("read-only predicate %s is already owned by another store", pred)
 	}
 	n := 0
 	if count, known := knownCounts[pred]; known {
 		n = count
-	} else if store != nil {
+	} else {
 		_ = store.GetFacts(ast.NewQuery(pred), func(ast.Atom) error {
 			n++
 			return nil
 		})
 	}
-	r.readOnly[pred] = store
+	r.readOnly[pred] = routedRelation{store: store, rows: n}
 	r.readOnlyTotal += n
 	return n, nil
 }
 
-func (r routedReadSet) clone() routedReadSet {
-	return routedReadSet{
-		readOnly:      maps.Clone(r.readOnly),
-		readOnlyTotal: r.readOnlyTotal,
-	}
-}
-
-func (r routedReadSet) validateProgram(info *mangleanalysis.ProgramInfo) error {
-	if info == nil || len(r.readOnly) == 0 {
-		return nil
-	}
-	for _, clause := range info.Rules {
-		if _, routed := r.readOnly[clause.Head.Predicate]; routed {
-			return fmt.Errorf("clause head %s targets read-only routed predicate", clause.Head.Predicate)
-		}
-	}
-	return nil
+func (r routedReadSet) rows(pred ast.PredicateSym) (int, bool) {
+	rel, ok := r.readOnly[pred]
+	return rel.rows, ok
 }
 
 func (r routedReadSet) store(writable factstore.FactStore) *RoutedFactStore {
+	if writable == nil {
+		panic("engine: RoutedFactStore requires a non-nil writable store")
+	}
 	return &RoutedFactStore{
 		readOnly:      r.readOnly,
 		readOnlyTotal: r.readOnlyTotal,

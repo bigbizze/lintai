@@ -686,13 +686,8 @@ func dispatchRuleJobs(ctx context.Context, jobs []*ruleRecord, producers produce
 
 	shared := planSharedEvaluations(jobs, producers, options.Explain, hooks)
 	var jobTimings []RuleTiming
-	var sharedTimings []SharedTiming
 	if recorder != nil {
 		jobTimings = recorder.report.Rules
-		if len(shared.units) > 0 {
-			recorder.initShared(shared.units)
-			sharedTimings = recorder.report.Shared
-		}
 	}
 
 	workers := options.RuleWorkers
@@ -755,11 +750,7 @@ func dispatchRuleJobs(ctx context.Context, jobs []*ruleRecord, producers produce
 			defer group.Done()
 			for item := range workChan {
 				if item.sharedIndex >= 0 {
-					var timing *SharedTiming
-					if sharedTimings != nil {
-						timing = &sharedTimings[item.sharedIndex]
-					}
-					runCatalogUnit(ctx, shared.units[item.sharedIndex], assembled, options, hooks, timing)
+					runCatalogUnit(ctx, shared.units[item.sharedIndex], assembled, options, hooks)
 					continue
 				}
 				index := item.ruleIndex
@@ -838,6 +829,9 @@ dispatch:
 			}
 		}
 	}
+	if recorder != nil && len(shared.units) > 0 {
+		recorder.setShared(shared.units)
+	}
 	if err := ctx.Err(); err != nil {
 		for _, rule := range jobs {
 			rule.release()
@@ -867,7 +861,6 @@ func awaitConsumerInputs(ctx context.Context, cp consumerRulePlan) ([]consumerSh
 			store:      store,
 			predicates: u.unit.predSet,
 			counts:     u.counts,
-			recursive:  u.unit.recursive,
 		})
 	}
 	return inputs, nil, false

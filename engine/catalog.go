@@ -139,7 +139,7 @@ func bindProducers(producers []backend.Producer) (producerCatalog, error) {
 	}
 	return producerCatalog{
 		entries: entries, sources: sourceUnits, schemaDecls: schemaDecls, namespaces: namespaces,
-		identity: identity, graph: getOrBuildCatalogGraph(sourceUnits, schemaDecls, identity),
+		identity: identity, graph: buildCatalogGraph(sourceUnits, schemaDecls),
 	}, nil
 }
 

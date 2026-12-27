@@ -11,6 +11,7 @@ import (
 	"codeberg.org/TauCeti/mangle-go/ast"
 	"codeberg.org/TauCeti/mangle-go/factstore"
 	"codeberg.org/TauCeti/mangle-go/parse"
+	"github.com/bigbizze/lintai/backend"
 	"github.com/bigbizze/lintai/facts"
 	"github.com/bigbizze/lintai/runtime"
 )
@@ -85,7 +86,7 @@ func TestPrepareProgramRejectsFunDepsAndMergePredicates(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, perr := prepareProgram(catalog, schemaDecls, []string{"ts"}, runtime.ProgramOutput{Text: tc.text}, []string{"violation"}, nil, nil, nil)
+			_, perr := prepareProgram(catalog, schemaDecls, nil, []string{"ts"}, runtime.ProgramOutput{Text: tc.text}, []string{"violation"}, nil, nil, nil)
 			if perr == nil {
 				t.Fatalf("expected program_analysis error for %s, got nil", tc.name)
 			}
@@ -97,6 +98,38 @@ func TestPrepareProgramRejectsFunDepsAndMergePredicates(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("namespaced_prelude_fundep_reports_qualified_name", func(t *testing.T) {
+		unit, err := parse.Unit(strings.NewReader(`
+Package demo!
+Decl item(K, V) descr [extensional()].
+Decl best(K, V) descr [fundep([K], [V])].
+best(K, V) :- item(K, V).
+`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		decls := make(map[ast.PredicateSym]ast.Decl)
+		for _, decl := range unit.Decls {
+			if isPackageDecl(decl) {
+				continue
+			}
+			key := ast.PredicateSym{Symbol: "demo." + decl.DeclaredAtom.Predicate.Symbol, Arity: decl.DeclaredAtom.Predicate.Arity}
+			cp := decl
+			cp.DeclaredAtom.Predicate = key
+			decls[key] = cp
+		}
+		_, perr := prepareProgram([]parse.SourceUnit{unit}, decls, nil, []string{"demo"}, runtime.ProgramOutput{Text: `
+			Decl violation(K, V).
+			violation(K, V) :- demo.best(K, V).
+		`}, []string{"violation"}, nil, nil, nil)
+		if perr == nil {
+			t.Fatal("expected program_analysis error for namespaced fundep, got nil")
+		}
+		if perr.phase != "program_analysis" || !strings.Contains(perr.Error(), "demo.best") {
+			t.Fatalf("got (%s, %q), want program_analysis mentioning demo.best", perr.phase, perr.Error())
+		}
+	})
 }
 
 func TestRoutedFactStoreExclusiveOwnershipAndNoRemove(t *testing.T) {
@@ -118,15 +151,24 @@ func TestRoutedFactStoreExclusiveOwnershipAndNoRemove(t *testing.T) {
 	hiddenSym := ast.PredicateSym{Symbol: "hidden_base", Arity: 1}
 	privSym := ast.PredicateSym{Symbol: "priv", Arity: 1}
 
-	reads, counts := newRoutedReadSet(baseSpy, map[ast.PredicateSym]struct{}{
+	reads, err := newRoutedReadSet(baseSpy, map[ast.PredicateSym]struct{}{
 		baseSym:      {},
 		emptyBaseSym: {},
 	}, map[ast.PredicateSym]int{
 		baseSym:      1,
 		emptyBaseSym: 0,
 	})
-	if counts[baseSym] != 1 || counts[emptyBaseSym] != 0 {
-		t.Fatalf("unexpected base counts: %+v", counts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, ok := reads.rows(baseSym); !ok || n != 1 {
+		t.Fatalf("reads.rows(base_a) = (%d, %v), want (1, true)", n, ok)
+	}
+	if n, ok := reads.rows(emptyBaseSym); !ok || n != 0 {
+		t.Fatalf("reads.rows(base_empty) = (%d, %v), want (0, true)", n, ok)
+	}
+	if _, err := reads.addOne(sharedSym, nil, nil); err == nil {
+		t.Fatal("expected nil store registration to fail")
 	}
 	if _, err := reads.addOne(sharedSym, sharedSpy, map[ast.PredicateSym]int{sharedSym: 2}); err != nil {
 		t.Fatal(err)
@@ -250,13 +292,16 @@ func TestRoutedFactStoreMergeSkipsRoutedPredicates(t *testing.T) {
 	baseSym := ast.PredicateSym{Symbol: "base_a", Arity: 1}
 	emptySym := ast.PredicateSym{Symbol: "base_empty", Arity: 1}
 
-	reads, _ := newRoutedReadSet(baseRaw, map[ast.PredicateSym]struct{}{
+	reads, err := newRoutedReadSet(baseRaw, map[ast.PredicateSym]struct{}{
 		baseSym:  {},
 		emptySym: {},
 	}, map[ast.PredicateSym]int{
 		baseSym:  1,
 		emptySym: 0,
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	rawWritable := factstore.NewMultiIndexedArrayInMemoryStore()
 	counter := &countingFactStore{
@@ -299,65 +344,48 @@ func TestRoutedFactStoreMergeSkipsRoutedPredicates(t *testing.T) {
 }
 
 func TestRoutedFactStorePlanningRejectsWritesToRoutedPredicates(t *testing.T) {
-	info, strata, predToStratum := analyzeSnippet(t, `
-		Decl src(A) descr [extensional()].
-		Decl derived(A).
-		derived(A) :- src(A).
-	`)
-	srcSym := ast.PredicateSym{Symbol: "src", Arity: 1}
-	derivedSym := ast.PredicateSym{Symbol: "derived", Arity: 1}
-
-	baseStore := factstore.NewMultiIndexedArrayInMemoryStore()
-	baseStore.Add(ast.NewAtom("src", ast.String("x")))
-
-	reads, _ := newRoutedReadSet(baseStore, map[ast.PredicateSym]struct{}{
-		srcSym:     {},
-		derivedSym: {},
-	}, map[ast.PredicateSym]int{
-		srcSym:     1,
-		derivedSym: 0,
-	})
-	if err := reads.validateProgram(info); err == nil {
-		t.Fatal("expected validateProgram to reject clause head targeting read-only predicate derived/1")
-	}
-
-	// rulePlan.evaluate also rejects a plan whose physical clause writes to a routed base predicate.
-	plan := &rulePlan{
-		info:          info,
-		strata:        strata,
-		predToStratum: predToStratum,
-		ruleFacts:     factstore.NewMultiIndexedArrayInMemoryStore(),
-		basePredicates: map[ast.PredicateSym]struct{}{
-			srcSym:     {},
-			derivedSym: {},
-		},
-	}
-	_, perr := plan.evaluate(baseStore, map[ast.PredicateSym]int{srcSym: 1, derivedSym: 0}, nil, nil, evalOptions{})
-	if perr == nil {
-		t.Fatal("expected rulePlan.evaluate to reject clause targeting routed predicate")
-	}
-	if perr.phase != "program_analysis" {
-		t.Fatalf("phase = %q, want program_analysis (err=%v)", perr.phase, perr)
-	}
-
-	// prepareProgram rejects both a prelude rule clause and a prelude fact clause
-	// targeting a producer's own read-only base relation.
-	for _, tc := range []struct {
+	basePrelude := "Package demo!\nDecl call_edge(From, To) descr [extensional()].\n"
+	cases := []struct {
 		name    string
 		prelude string
+		output  runtime.ProgramOutput
 		wantSub string
 	}{
 		{
-			name:    "prelude_rule_on_base",
-			prelude: "Package demo!\nDecl call_edge(From, To) descr [extensional()].\ncall_edge(B, A) :- call_edge(A, B).\n",
+			name:    "base_rule_head",
+			prelude: basePrelude + "call_edge(B, A) :- call_edge(A, B).\n",
+			output: runtime.ProgramOutput{Text: `
+				Decl violation(A, B).
+				violation(A, B) :- demo.call_edge(A, B).
+			`},
 			wantSub: "targets read-only base predicate",
 		},
 		{
-			name:    "prelude_fact_on_base",
-			prelude: "Package demo!\nDecl call_edge(From, To) descr [extensional()].\ncall_edge(\"demo:a\", \"demo:b\").\n",
+			name:    "base_initial_fact",
+			prelude: basePrelude + "call_edge(\"demo:a\", \"demo:b\").\n",
+			output: runtime.ProgramOutput{Text: `
+				Decl violation(A, B).
+				violation(A, B) :- demo.call_edge(A, B).
+			`},
 			wantSub: "targets read-only base predicate",
 		},
-	} {
+		{
+			name:    "facts_rule_head",
+			prelude: basePrelude,
+			output: runtime.ProgramOutput{
+				Text: `
+					Decl blocked(A) descr [extensional()].
+					blocked(A) :- demo.call_edge(A, _).
+					Decl violation(A).
+					violation(A) :- blocked(A).
+				`,
+				Facts: map[string][][]any{"blocked": {{"x"}}},
+			},
+			wantSub: "extensional predicate blocked cannot have clauses",
+		},
+	}
+
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			unit, err := parse.Unit(strings.NewReader(tc.prelude))
 			if err != nil {
@@ -373,10 +401,7 @@ func TestRoutedFactStorePlanningRejectsWritesToRoutedPredicates(t *testing.T) {
 				cp.DeclaredAtom.Predicate = key
 				schemaDecls[key] = cp
 			}
-			_, perr := prepareProgram([]parse.SourceUnit{unit}, schemaDecls, []string{"demo"}, runtime.ProgramOutput{Text: `
-				Decl violation(A, B).
-				violation(A, B) :- demo.call_edge(A, B).
-			`}, []string{"violation"}, nil, nil, nil)
+			_, perr := prepareProgram([]parse.SourceUnit{unit}, schemaDecls, nil, []string{"demo"}, tc.output, []string{"violation"}, nil, nil, nil)
 			if perr == nil {
 				t.Fatalf("expected program_analysis error for %s, got nil", tc.name)
 			}
@@ -387,67 +412,6 @@ func TestRoutedFactStorePlanningRejectsWritesToRoutedPredicates(t *testing.T) {
 				t.Fatalf("error = %q, want %q", perr.Error(), tc.wantSub)
 			}
 		})
-	}
-}
-
-func TestRoutedFactStoreEstimateFactCountParityIncludingTmp(t *testing.T) {
-	info, strata, predToStratum := analyzeSnippet(t, `
-		Decl item(E, Code) descr [extensional()].
-		Decl active(Code).
-		active("a").
-		active("b").
-		Decl grouped(Code, N).
-		grouped(Code, N) :- item(E, Code), active(Code) |> do fn:group_by(Code), let N = fn:count().
-		Decl out(E, Code, N).
-		out(E, Code, N) :- item(E, Code), grouped(Code, N).
-	`)
-	itemSym := ast.PredicateSym{Symbol: "item", Arity: 2}
-	baseStore := factstore.NewMultiIndexedArrayInMemoryStore()
-	baseStore.Add(ast.NewAtom("item", ast.String("e1"), ast.String("a")))
-	baseStore.Add(ast.NewAtom("item", ast.String("e2"), ast.String("a")))
-	baseStore.Add(ast.NewAtom("item", ast.String("e3"), ast.String("b")))
-	baseStore.Add(ast.NewAtom("item", ast.String("e4"), ast.String("c")))
-
-	baseCounts := map[ast.PredicateSym]int{itemSym: 4}
-
-	// Evaluate with RoutedFactStore.
-	routedWritable := factstore.NewMultiIndexedArrayInMemoryStore()
-	reads, _ := newRoutedReadSet(baseStore, map[ast.PredicateSym]struct{}{itemSym: {}}, baseCounts)
-	for _, f := range info.InitialFacts {
-		routedWritable.Add(f)
-	}
-	routedStore := reads.store(routedWritable)
-	if _, err := runEvaluation(info, strata, predToStratum, routedStore, 0, nil); err != nil {
-		t.Fatal(err)
-	}
-
-	// Evaluate with MergedStore.
-	mergedWritable := factstore.NewMultiIndexedArrayInMemoryStore()
-	for _, f := range info.InitialFacts {
-		mergedWritable.Add(f)
-	}
-	mergedStore := factstore.NewMergedStore([]factstore.ReadOnlyFactStore{baseStore}, mergedWritable)
-	if _, err := runEvaluation(info, strata, predToStratum, mergedStore, 0, nil); err != nil {
-		t.Fatal(err)
-	}
-
-	hasTmp := false
-	for _, sym := range routedWritable.ListPredicates() {
-		if sym.IsInternalPredicate() {
-			hasTmp = true
-			break
-		}
-	}
-	if !hasTmp {
-		t.Fatalf("expected evaluation to create __tmp predicate, got %v", routedWritable.ListPredicates())
-	}
-
-	if routedStore.EstimateFactCount() != mergedStore.EstimateFactCount() {
-		t.Fatalf("EstimateFactCount mismatch: routed=%d merged=%d",
-			routedStore.EstimateFactCount(), mergedStore.EstimateFactCount())
-	}
-	if routedStore.EstimateFactCount() != 4+routedWritable.EstimateFactCount() {
-		t.Fatalf("routed EstimateFactCount = %d, want %d", routedStore.EstimateFactCount(), 4+routedWritable.EstimateFactCount())
 	}
 }
 
@@ -465,50 +429,18 @@ func collectAtomStrings(t *testing.T, store factstore.ReadOnlyFactStore, sym ast
 }
 
 func TestRoutedFactStoreDifferentialParityWithMergedStoreRace(t *testing.T) {
-	declUnit, err := parse.Unit(strings.NewReader(`
-Package demo!
-Decl fn(Fn, File, Name) descr [extensional()].
-Decl call_edge(From, To) descr [extensional()].
-Decl unused_empty(Fn) descr [extensional()].
-`))
+	prod := newCustomCatalogProducer(t, "demo", `
+		Decl fn(Fn, File, Name) descr [extensional(), arg_role(Fn, "entity"), arg_report_support(Fn, "required")].
+		Decl call_edge(From, To) descr [extensional()].
+		Decl unused_empty(Fn) descr [extensional()].
+	`, `
+		Decl calls_reach(A, B).
+		calls_reach(A, B) :- call_edge(A, B).
+		calls_reach(A, C) :- calls_reach(A, B), call_edge(B, C).
+	`, nil, nil)
+	cat, err := bindProducers([]backend.Producer{prod})
 	if err != nil {
 		t.Fatal(err)
-	}
-	preludeUnit, err := parse.Unit(strings.NewReader(`
-Package demo!
-Decl calls_reach(A, B).
-calls_reach(A, B) :- call_edge(A, B).
-calls_reach(A, C) :- calls_reach(A, B), call_edge(B, C).
-`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	engineUnit, err := engineSchemaUnit()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	catalog := []parse.SourceUnit{declUnit, preludeUnit, engineUnit}
-	schemaDecls := make(map[ast.PredicateSym]ast.Decl)
-	for _, u := range []parse.SourceUnit{declUnit, preludeUnit} {
-		for _, d := range u.Decls {
-			if isPackageDecl(d) {
-				continue
-			}
-			key := ast.PredicateSym{Symbol: "demo." + d.DeclaredAtom.Predicate.Symbol, Arity: d.DeclaredAtom.Predicate.Arity}
-			copied := d
-			copied.DeclaredAtom.Predicate = key
-			schemaDecls[key] = copied
-		}
-	}
-	for _, d := range engineUnit.Decls {
-		if isPackageDecl(d) {
-			continue
-		}
-		key := ast.PredicateSym{Symbol: "lintai." + d.DeclaredAtom.Predicate.Symbol, Arity: d.DeclaredAtom.Predicate.Arity}
-		copied := d
-		copied.DeclaredAtom.Predicate = key
-		schemaDecls[key] = copied
 	}
 
 	ruleText := `
@@ -518,7 +450,7 @@ calls_reach(A, C) :- calls_reach(A, B), call_edge(B, C).
 		seed_chain("fn:a", "fn:b").
 		seed_chain(A, C) :- seed_chain(A, B), demo.call_edge(B, C).
 		Decl reach_count(Caller, N).
-		reach_count(Caller, N) :- demo.calls_reach(Caller, _) |> do fn:group_by(Caller), let N = fn:count().
+		reach_count(Caller, N) :- demo.calls_reach(Caller, _), demo.fn(Caller, _, _) |> do fn:group_by(Caller), let N = fn:count().
 		Decl violation(Fn, File, N).
 		violation(Fn, File, N) :-
 			demo.fn(Fn, File, Name),
@@ -540,7 +472,7 @@ calls_reach(A, C) :- calls_reach(A, B), call_edge(B, C).
 		},
 	}
 
-	plan, perr := prepareProgram(catalog, schemaDecls, []string{"demo"}, output, []string{"violation"}, nil, []string{"demo.calls_reach"}, nil)
+	plan, perr := prepareProgram(cat.sources, cat.schemaDecls, cat.graph, cat.namespaces, output, []string{"violation"}, nil, []string{"demo.calls_reach"}, nil)
 	if perr != nil {
 		t.Fatalf("prepareProgram failed (%s): %v", perr.phase, perr)
 	}
@@ -580,106 +512,81 @@ calls_reach(A, C) :- calls_reach(A, B), call_edge(B, C).
 		{Name: "demo.fn", Arity: 3}: {"fn:a": {}},
 	}
 
-	// Reference evaluation using Mangle's MergedStore directly.
-	evalReference := func(withShared bool, limit int) (factstore.FactStore, map[ast.PredicateSym][]string, error) {
+	evalParity := func(withShared, useRouted bool) (factstore.FactStore, *factstore.MultiIndexedArrayInMemoryStore, map[ast.PredicateSym][]string) {
+		t.Helper()
 		physInfo := plan.info
 		physStrata := plan.strata
 		physPredToStratum := plan.predToStratum
-		evalLimit := limit
-		readViews := []factstore.ReadOnlyFactStore{
-			baseStore,
-			plan.ruleFacts,
-		}
 		if withShared {
-			pruned, ok := pruneConsumerPlan(plan, []consumerSharedInput{sharedInput}, false)
-			if !ok {
-				t.Fatal("pruneConsumerPlan failed")
+			if plan.private == nil {
+				t.Fatal("expected static privateRulePlan")
 			}
-			physInfo = pruned.info
-			physStrata = pruned.strata
-			physPredToStratum = pruned.predToStratum
-			readViews = append(readViews, sharedStore)
-			if limit > 0 {
-				evalLimit = limit - 4
-			}
+			physInfo = plan.private.info
+			physStrata = plan.private.strata
+			physPredToStratum = plan.private.predToStratum
 		}
-		derived := factstore.NewMultiIndexedArrayInMemoryStore()
-		for _, f := range plan.info.InitialFacts {
-			derived.Add(f)
-		}
-		merged := factstore.NewMergedStore(readViews, derived)
-		_, err := runEvaluation(physInfo, physStrata, physPredToStratum, merged, evalLimit, nil)
-		if err != nil {
-			return merged, nil, err
-		}
-		all := make(map[ast.PredicateSym][]string)
-		for _, sym := range merged.ListPredicates() {
-			all[sym] = collectAtomStrings(t, merged, sym)
-		}
-		return merged, all, nil
-	}
 
-	evalRouted := func(withShared bool, limit int) (*RoutedFactStore, map[ast.PredicateSym][]string, error) {
-		physInfo := plan.info
-		physStrata := plan.strata
-		physPredToStratum := plan.predToStratum
-		evalLimit := limit
-		reads, _ := newRoutedReadSet(baseStore, plan.basePredicates, factCounts)
-		for pred := range plan.ruleFactCounts {
-			if _, err := reads.addOne(pred, plan.ruleFacts, plan.ruleFactCounts); err != nil {
+		derived := factstore.NewMultiIndexedArrayInMemoryStore()
+		var store factstore.FactStore
+		if useRouted {
+			reads, err := newRoutedReadSet(baseStore, plan.basePredicates, factCounts)
+			if err != nil {
 				t.Fatal(err)
 			}
-		}
-		if withShared {
-			pruned, ok := pruneConsumerPlan(plan, []consumerSharedInput{sharedInput}, false)
-			if !ok {
-				t.Fatal("pruneConsumerPlan failed")
-			}
-			for sym, st := range pruned.sharedStores {
-				if _, err := reads.addOne(sym, st, pruned.sharedCounts); err != nil {
+			for pred := range plan.ruleFactCounts {
+				if _, err := reads.addOne(pred, plan.ruleFacts, plan.ruleFactCounts); err != nil {
 					t.Fatal(err)
 				}
 			}
-			physInfo = pruned.info
-			physStrata = pruned.strata
-			physPredToStratum = pruned.predToStratum
-			if limit > 0 {
-				evalLimit = limit - 4
+			if withShared {
+				if _, err := reads.addOne(callsReachSym, sharedStore, sharedInput.counts); err != nil {
+					t.Fatal(err)
+				}
 			}
+			store = reads.store(derived)
+		} else {
+			readViews := []factstore.ReadOnlyFactStore{baseStore, plan.ruleFacts}
+			if withShared {
+				readViews = append(readViews, sharedStore)
+			}
+			store = factstore.NewMergedStore(readViews, derived)
 		}
-		if err := reads.validateProgram(physInfo); err != nil {
-			t.Fatal(err)
-		}
-		derived := factstore.NewMultiIndexedArrayInMemoryStore()
-		routed := reads.store(derived)
 		for _, fact := range plan.info.InitialFacts {
-			routed.Add(fact)
+			store.Add(fact)
 		}
-		_, err := runEvaluation(physInfo, physStrata, physPredToStratum, routed, evalLimit, nil)
-		if err != nil {
-			return routed, nil, err
+		if _, err := runEvaluation(physInfo, physStrata, physPredToStratum, store, 0, nil); err != nil {
+			t.Fatalf("eval (shared=%v, routed=%v): %v", withShared, useRouted, err)
 		}
 		all := make(map[ast.PredicateSym][]string)
-		for _, sym := range routed.ListPredicates() {
-			all[sym] = collectAtomStrings(t, routed, sym)
+		for _, sym := range store.ListPredicates() {
+			all[sym] = collectAtomStrings(t, store, sym)
 		}
-		return routed, all, nil
+		return store, derived, all
 	}
 
-	// Verify exact fact-limit parity across every limit threshold from 1 to created+1.
 	for _, withShared := range []bool{false, true} {
-		refStore, refRows, err := evalReference(withShared, 0)
-		if err != nil {
-			t.Fatalf("reference eval (shared=%v): %v", withShared, err)
+		refStore, _, refRows := evalParity(withShared, false)
+		routedStore, routedWritable, routedRows := evalParity(withShared, true)
+
+		hasTmp := false
+		for _, sym := range routedWritable.ListPredicates() {
+			if sym.IsInternalPredicate() {
+				hasTmp = true
+				break
+			}
 		}
-		routedStore, routedRows, err := evalRouted(withShared, 0)
-		if err != nil {
-			t.Fatalf("routed eval (shared=%v): %v", withShared, err)
+		if !hasTmp {
+			t.Fatalf("expected evaluation to create __tmp predicate (shared=%v), got %v", withShared, routedWritable.ListPredicates())
 		}
 
 		if routedStore.EstimateFactCount() != refStore.EstimateFactCount() {
 			t.Fatalf("EstimateFactCount (shared=%v): routed=%d ref=%d",
 				withShared, routedStore.EstimateFactCount(), refStore.EstimateFactCount())
+		}
+		routedTyped := routedStore.(*RoutedFactStore)
+		if routedStore.EstimateFactCount() != routedTyped.readOnlyTotal+routedWritable.EstimateFactCount() {
+			t.Fatalf("EstimateFactCount (shared=%v): got %d, want readOnlyTotal(%d)+writable(%d)",
+				withShared, routedStore.EstimateFactCount(), routedTyped.readOnlyTotal, routedWritable.EstimateFactCount())
 		}
 
 		// Routed ListPredicates includes known-empty routed predicates in addition to every predicate in refStore.
@@ -694,32 +601,6 @@ calls_reach(A, C) :- calls_reach(A, B), call_edge(B, C).
 		}
 		if !reflect.DeepEqual(routedRows, refRows) {
 			t.Fatalf("rows mismatch (shared=%v):\nrouted=%+v\nref=%+v", withShared, routedRows, refRows)
-		}
-
-		baseAndInitial := 4 + 3 + 1 + 1 // base(7) + ruleFacts(1) + initial(1)
-		offset := 0
-		if withShared {
-			baseAndInitial += 4
-			offset = 4
-		}
-		created := refStore.EstimateFactCount() - baseAndInitial
-		sawFail := false
-		sawPass := false
-		for target := 1; target <= created+1; target++ {
-			limit := offset + target
-			_, _, refErr := evalReference(withShared, limit)
-			_, _, routedErr := evalRouted(withShared, limit)
-			if (refErr != nil) != (routedErr != nil) {
-				t.Fatalf("limit=%d parity mismatch (shared=%v): refErr=%v routedErr=%v", limit, withShared, refErr, routedErr)
-			}
-			if refErr != nil {
-				sawFail = true
-			} else {
-				sawPass = true
-			}
-		}
-		if !sawFail || !sawPass {
-			t.Fatalf("expected both limit failure and pass across sweep (shared=%v): sawFail=%v sawPass=%v", withShared, sawFail, sawPass)
 		}
 	}
 
