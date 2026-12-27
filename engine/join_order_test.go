@@ -1369,6 +1369,24 @@ func TestJoinOrderVirtualTieBreaks(t *testing.T) {
 			counts:    map[ast.PredicateSym]int{{Symbol: "root", Arity: 1}: 1},
 			wantOrder: []string{"root(A)", "reach(B,A)", "reach(A,C)"},
 		},
+		{
+			name: "unconnected_ground_virtual_membership_after_ordinary_ground_filter",
+			prog: `
+				Decl edge(A, B) descr [extensional()].
+				Decl root(A) descr [extensional()].
+				Decl exported(A) descr [extensional()].
+				Decl reach(A, B).
+				reach(A, B) :- edge(A, B).
+				reach(A, C) :- edge(A, B), reach(B, C).
+				Decl out(A).
+				out(A) :- root(A), exported("a"), reach("a", "b").
+			`,
+			counts: map[ast.PredicateSym]int{
+				{Symbol: "root", Arity: 1}:     2,
+				{Symbol: "exported", Arity: 1}: 500,
+			},
+			wantOrder: []string{"root(A)", `exported("a")`, `reach("a","b")`},
+		},
 	}
 
 	for _, tc := range cases {
