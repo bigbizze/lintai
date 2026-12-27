@@ -268,7 +268,7 @@ func buildCatalogGraph(sources []parse.SourceUnit, schemaDecls map[ast.Predicate
 		}
 	}
 
-	if defs := recognizeVirtualClosures(empty, prototypeVirtualClosures); len(defs) > 0 {
+	if defs := recognizeVirtualClosures(empty, catalogVirtualClosures); len(defs) > 0 {
 		empty.virtualClosures = defs
 		for _, def := range defs {
 			orig := empty.units[def.unitID]

@@ -125,23 +125,21 @@ type Session struct {
 
 // testHooks are in-package synchronization points for tests.
 type testHooks struct {
-	beforeCollect             func()
-	beforeEvaluation          func()
-	beforeSharedEvaluation    func(id string) error
-	onUnitStoreReleased       func(id string)
-	afterDispatch             func()
-	beforeWrite               func()
-	disableJoinReorder        bool
-	disableSharedPrelude      bool
-	enableVirtualReachability bool
-	onVirtualAttempt          func(virtualAttemptEvent)
+	beforeCollect              func()
+	beforeEvaluation           func()
+	beforeSharedEvaluation     func(id string) error
+	onUnitStoreReleased        func(id string)
+	afterDispatch              func()
+	beforeWrite                func()
+	disableJoinReorder         bool
+	disableSharedPrelude       bool
+	disableVirtualReachability bool
+	onVirtualAttempt           func(virtualAttemptEvent)
+	onVirtualProof             func(ruleID string, stats virtualProofStats)
 }
 
-func virtualReachabilityEnabled(hooks testHooks, explain bool) bool {
-	if explain || hooks.disableSharedPrelude {
-		return false
-	}
-	return hooks.enableVirtualReachability
+func virtualReachabilityEnabled(hooks testHooks) bool {
+	return !hooks.disableSharedPrelude && !hooks.disableVirtualReachability
 }
 
 // Open binds each producer's validated description once. On success, the
@@ -522,7 +520,7 @@ func (e *Session) analyzeWithEvidence(ctx context.Context, mode observe.Mode, st
 			run.complete = false
 		}
 	}
-	prepareRulePlans(ruleCatalog, producerCatalog, virtualReachabilityEnabled(e.hooks, config.Explain))
+	prepareRulePlans(ruleCatalog, producerCatalog, virtualReachabilityEnabled(e.hooks))
 	jobs, requested := ruleRelationDemand(ruleCatalog)
 	if recorder != nil {
 		recorder.report.PrepareUS = durationUSPtr(time.Since(prepareStart))
@@ -660,6 +658,7 @@ type ruleOutcome struct {
 	assertions  map[string]assertionSchema
 	// configFindings counts the rows of configuration predicates.
 	configFindings int
+	proofStats     virtualProofStats
 }
 
 type executionEvidence struct {
@@ -896,8 +895,11 @@ func runPreparedRule(ctx context.Context, rule *ruleRecord, assembled composedFa
 	outcome = ruleOutcome{ruleID: rule.metadata.ID}
 	violations, perr := rule.plan.evaluate(assembled.base, assembled.factCounts, assembled.anchors, assembled.reportable, evalOptions{
 		ctx: ctx, ruleID: rule.metadata.ID, factLimit: options.FactLimit, explain: options.Explain, beforeEvaluation: hooks.beforeEvaluation,
-		onVirtualAttempt: hooks.onVirtualAttempt, timing: jobTiming, disableJoinReorder: hooks.disableJoinReorder, shared: sharedInputs,
+		onVirtualAttempt: hooks.onVirtualAttempt, proofStats: &outcome.proofStats, timing: jobTiming, disableJoinReorder: hooks.disableJoinReorder, shared: sharedInputs,
 	})
+	if options.Explain && hooks.onVirtualProof != nil {
+		hooks.onVirtualProof(rule.metadata.ID, outcome.proofStats)
+	}
 	if perr != nil {
 		outcome.diagnostics = []diagnostics.Diagnostic{errorDiagnostic(rule.metadata.ID, perr.phase, rule.metadata.Version, "", nil, perr.Error())}
 		return outcome

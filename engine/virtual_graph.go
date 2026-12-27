@@ -16,10 +16,13 @@ import (
 
 var errVirtualStop = errors.New("virtual stop")
 
-// virtualAbortPanic aborts synchronous evaluation or proof search immediately
-// when a virtual lookup hits the fact limit, context cancellation, or an
-// internal error, because Mangle v0.7.0 ignores GetFacts errors in positive
-// premises.
+const partialGraphProofBudgetMarker = "[partial: graph proof budget exceeded]"
+
+var errProofBudgetExceeded = errors.New("graph proof budget exceeded")
+
+// virtualAbortPanic aborts synchronous evaluation immediately when a virtual
+// lookup hits the fact limit, context cancellation, or an internal error,
+// because Mangle v0.7.0 ignores GetFacts errors in positive premises.
 type virtualAbortPanic struct {
 	err error
 }
@@ -27,6 +30,20 @@ type virtualAbortPanic struct {
 func (p virtualAbortPanic) Error() string {
 	if p.err == nil {
 		return "virtual graph abort"
+	}
+	return p.err.Error()
+}
+
+// virtualProofAbortPanic aborts provenance proof search immediately when a
+// virtual proof lookup hits the proof budget, context cancellation, or an
+// internal error, including from boolean Contains.
+type virtualProofAbortPanic struct {
+	err error
+}
+
+func (p virtualProofAbortPanic) Error() string {
+	if p.err == nil {
+		return "virtual graph proof abort"
 	}
 	return p.err.Error()
 }
@@ -440,6 +457,72 @@ func (b *virtualAttemptBudget) tryCharge() error {
 	return nil
 }
 
+type virtualProofBudget struct {
+	limit        int
+	memoPairs    int
+	bufferedRows int
+}
+
+func newVirtualProofBudget(limit int) *virtualProofBudget {
+	return &virtualProofBudget{limit: limit}
+}
+
+func (b *virtualProofBudget) MemoPairs() int {
+	if b == nil {
+		return 0
+	}
+	return b.memoPairs
+}
+
+func (b *virtualProofBudget) BufferedRows() int {
+	if b == nil {
+		return 0
+	}
+	return b.bufferedRows
+}
+
+func (b *virtualProofBudget) tryChargeMemo() error {
+	if b == nil {
+		return nil
+	}
+	nextMemo, ok := addIntChecked(b.memoPairs, 1)
+	if !ok {
+		return errProofBudgetExceeded
+	}
+	total, ok := addIntChecked(nextMemo, b.bufferedRows)
+	if !ok || total > b.limit {
+		return errProofBudgetExceeded
+	}
+	b.memoPairs = nextMemo
+	return nil
+}
+
+func (b *virtualProofBudget) tryReserveBuffered(n int) error {
+	if b == nil || n <= 0 {
+		return nil
+	}
+	nextBuf, ok := addIntChecked(b.bufferedRows, n)
+	if !ok {
+		return errProofBudgetExceeded
+	}
+	total, ok := addIntChecked(b.memoPairs, nextBuf)
+	if !ok || total > b.limit {
+		return errProofBudgetExceeded
+	}
+	b.bufferedRows = nextBuf
+	return nil
+}
+
+func (b *virtualProofBudget) releaseBuffered(n int) {
+	if b == nil || n <= 0 {
+		return
+	}
+	b.bufferedRows -= n
+	if b.bufferedRows < 0 {
+		b.bufferedRows = 0
+	}
+}
+
 type virtualGraphCounters struct {
 	Membership     int64
 	Forward        int64
@@ -457,11 +540,13 @@ type virtualGraphViewConfig struct {
 	graph        *virtualGraph
 	orientation  virtualClosureOrientation
 	budget       *virtualAttemptBudget
+	proofBudget  *virtualProofBudget
+	proofMode    bool
 	abortOnError bool
 }
 
-// virtualGraphView is a per-attempt, single-goroutine memoized ReadOnlyFactStore
-// over an immutable virtualGraph.
+// virtualGraphView is a per-attempt or per-rule proof, single-goroutine
+// memoized ReadOnlyFactStore over an immutable virtualGraph.
 type virtualGraphView struct {
 	ctx          context.Context
 	done         <-chan struct{}
@@ -469,11 +554,14 @@ type virtualGraphView struct {
 	graph        *virtualGraph
 	orientation  virtualClosureOrientation
 	budget       *virtualAttemptBudget
+	proofBudget  *virtualProofBudget
+	proofMode    bool
 	abortOnError bool
 
 	pairs           map[uint64]struct{}
 	forwardComplete map[uint32][]uint32
 	reverseComplete map[uint32][]uint32
+	proofSources    []uint32
 	bitsetPool      [][]uint64
 	counters        virtualGraphCounters
 }
@@ -492,8 +580,14 @@ func newVirtualGraphView(cfg virtualGraphViewConfig) *virtualGraphView {
 		graph:        cfg.graph,
 		orientation:  cfg.orientation,
 		budget:       cfg.budget,
+		proofBudget:  cfg.proofBudget,
+		proofMode:    cfg.proofMode,
 		abortOnError: cfg.abortOnError,
 	}
+}
+
+func (v *virtualGraphView) isExplanationOrdered(pred ast.PredicateSym) bool {
+	return v.proofMode && pred == v.pred
 }
 
 func (v *virtualGraphView) Counters() virtualGraphCounters {
@@ -571,6 +665,9 @@ func packPair(src, dst uint32) uint64 {
 
 func (v *virtualGraphView) fail(err error) error {
 	if v.abortOnError {
+		if v.proofMode {
+			panic(virtualProofAbortPanic{err: err})
+		}
 		panic(virtualAbortPanic{err: err})
 	}
 	return err
@@ -593,8 +690,20 @@ func (v *virtualGraphView) recordPair(srcID, dstID uint32) error {
 	if _, exists := v.pairs[key]; exists {
 		return nil
 	}
-	if err := v.budget.tryCharge(); err != nil {
-		return err
+	if v.proofMode {
+		if err := v.proofBudget.tryChargeMemo(); err != nil {
+			if ctxErr := checkContextDone(v.ctx, v.done); ctxErr != nil {
+				return ctxErr
+			}
+			return err
+		}
+	} else {
+		if err := v.budget.tryCharge(); err != nil {
+			if ctxErr := checkContextDone(v.ctx, v.done); ctxErr != nil {
+				return ctxErr
+			}
+			return err
+		}
 	}
 	if v.pairs == nil {
 		v.pairs = make(map[uint64]struct{})
@@ -649,9 +758,14 @@ func (v *virtualGraphView) checkMembership(srcID, dstID uint32, cb func(ast.Atom
 		return cb(v.makeAtom(srcID, dstID))
 	}
 
-	outDeg := v.graph.outDegree(srcID)
-	inDeg := v.graph.inDegree(dstID)
-	useReverse := inDeg < outDeg || (inDeg == outDeg && v.orientation == virtualRightRecursive)
+	var useReverse bool
+	if v.proofMode {
+		useReverse = v.orientation == virtualRightRecursive
+	} else {
+		outDeg := v.graph.outDegree(srcID)
+		inDeg := v.graph.inDegree(dstID)
+		useReverse = inDeg < outDeg || (inDeg == outDeg && v.orientation == virtualRightRecursive)
+	}
 	rootID := srcID
 	if useReverse {
 		rootID = dstID
@@ -694,6 +808,9 @@ func (v *virtualGraphView) lookupUnbound(sameVar bool, cb func(ast.Atom) error) 
 	if !v.graph.hasAnyEdge() {
 		return nil
 	}
+	if v.proofMode {
+		return v.lookupUnboundProof(sameVar, cb)
+	}
 	for _, srcID := range v.graph.sources {
 		if err := checkContextDone(v.ctx, v.done); err != nil {
 			return v.fail(err)
@@ -714,6 +831,103 @@ func (v *virtualGraphView) lookupUnbound(sameVar bool, cb func(ast.Atom) error) 
 	return nil
 }
 
+func (v *virtualGraphView) ensureProofSources() []uint32 {
+	if v.proofSources != nil {
+		return v.proofSources
+	}
+	sorted := slices.Clone(v.graph.sources)
+	slices.SortFunc(sorted, func(a, b uint32) int {
+		ka := v.graph.terms[a].String() + ","
+		kb := v.graph.terms[b].String() + ","
+		if c := strings.Compare(ka, kb); c != 0 {
+			return c
+		}
+		return compareBaseTerms(v.graph.terms[a], v.graph.terms[b])
+	})
+	v.proofSources = sorted
+	return sorted
+}
+
+func (v *virtualGraphView) lookupUnboundProof(sameVar bool, cb func(ast.Atom) error) error {
+	sorted := v.ensureProofSources()
+	for start := 0; start < len(sorted); {
+		if err := checkContextDone(v.ctx, v.done); err != nil {
+			return v.fail(err)
+		}
+		prefix := v.graph.terms[sorted[start]].String() + ","
+		end := start + 1
+		for end < len(sorted) && strings.HasPrefix(v.graph.terms[sorted[end]].String()+",", prefix) {
+			end++
+		}
+		if end == start+1 {
+			srcID := sorted[start]
+			if sameVar {
+				if v.graph.inDegree(srcID) > 0 {
+					if err := v.checkMembership(srcID, srcID, cb); err != nil {
+						return err
+					}
+				}
+			} else {
+				if err := v.scanFrom(srcID, false, cb); err != nil {
+					return err
+				}
+			}
+		} else {
+			if err := v.streamUnboundProofGroup(sorted[start:end], sameVar, cb); err != nil {
+				return err
+			}
+		}
+		start = end
+	}
+	return nil
+}
+
+func (v *virtualGraphView) streamUnboundProofGroup(group []uint32, sameVar bool, cb func(ast.Atom) error) error {
+	var buf []ast.Atom
+	reserved := 0
+	defer func() {
+		v.proofBudget.releaseBuffered(reserved)
+	}()
+	collect := func(atom ast.Atom) error {
+		if err := checkContextDone(v.ctx, v.done); err != nil {
+			return v.fail(err)
+		}
+		if err := v.proofBudget.tryReserveBuffered(1); err != nil {
+			return v.fail(err)
+		}
+		reserved++
+		buf = append(buf, atom)
+		return nil
+	}
+	for _, srcID := range group {
+		if err := checkContextDone(v.ctx, v.done); err != nil {
+			return v.fail(err)
+		}
+		if sameVar {
+			if v.graph.inDegree(srcID) == 0 {
+				continue
+			}
+			if err := v.checkMembership(srcID, srcID, collect); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := v.scanFrom(srcID, false, collect); err != nil {
+			return err
+		}
+	}
+	slices.SortFunc(buf, compareExplanationAtoms)
+	for _, atom := range buf {
+		if err := checkContextDone(v.ctx, v.done); err != nil {
+			return v.fail(err)
+		}
+		if err := cb(atom); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (v *virtualGraphView) scanFrom(rootID uint32, reverse bool, cb func(ast.Atom) error) error {
 	cache := v.forwardComplete
 	if reverse {
@@ -721,25 +935,38 @@ func (v *virtualGraphView) scanFrom(rootID uint32, reverse bool, cb func(ast.Ato
 	}
 	if cached, ok := cache[rootID]; ok {
 		v.counters.CacheHits++
-		for _, otherID := range cached {
-			if err := checkContextDone(v.ctx, v.done); err != nil {
-				return v.fail(err)
-			}
-			srcID, dstID := rootID, otherID
-			if reverse {
-				srcID, dstID = otherID, rootID
-			}
-			if err := cb(v.makeAtom(srcID, dstID)); err != nil {
-				return err
-			}
+		return v.streamCached(rootID, reverse, cached, cb)
+	}
+	if v.proofMode {
+		if _, internalErr := v.traverse(rootID, reverse, false, nil); internalErr != nil {
+			return v.fail(internalErr)
 		}
-		return nil
+		if reverse {
+			return v.streamCached(rootID, true, v.reverseComplete[rootID], cb)
+		}
+		return v.streamCached(rootID, false, v.forwardComplete[rootID], cb)
 	}
 	cbErr, internalErr := v.traverse(rootID, reverse, true, cb)
 	if internalErr != nil {
 		return v.fail(internalErr)
 	}
 	return cbErr
+}
+
+func (v *virtualGraphView) streamCached(rootID uint32, reverse bool, cached []uint32, cb func(ast.Atom) error) error {
+	for _, otherID := range cached {
+		if err := checkContextDone(v.ctx, v.done); err != nil {
+			return v.fail(err)
+		}
+		srcID, dstID := rootID, otherID
+		if reverse {
+			srcID, dstID = otherID, rootID
+		}
+		if err := cb(v.makeAtom(srcID, dstID)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (v *virtualGraphView) acquireBitset() []uint64 {
@@ -772,7 +999,12 @@ func (v *virtualGraphView) traverse(rootID uint32, reverse bool, emit bool, cb f
 		if reverse {
 			neighbors = v.graph.revNeighbors(curr)
 		}
-		for _, next := range neighbors {
+		for i, next := range neighbors {
+			if i&4095 == 0 {
+				if err := checkContextDone(v.ctx, v.done); err != nil {
+					return nil, err
+				}
+			}
 			v.counters.EdgesInspected++
 			word := next >> 6
 			mask := uint64(1) << (next & 63)
@@ -797,6 +1029,15 @@ func (v *virtualGraphView) traverse(rootID uint32, reverse bool, emit bool, cb f
 				}
 			}
 		}
+	}
+
+	if v.proofMode && len(found) > 1 {
+		slices.SortFunc(found, func(a, b uint32) int {
+			if reverse {
+				return compareExplanationAtoms(v.makeAtom(a, rootID), v.makeAtom(b, rootID))
+			}
+			return compareExplanationAtoms(v.makeAtom(rootID, a), v.makeAtom(rootID, b))
+		})
 	}
 
 	cache := &v.forwardComplete

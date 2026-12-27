@@ -21,10 +21,25 @@ type virtualClosureDef struct {
 	orientation virtualClosureOrientation
 }
 
-var prototypeVirtualClosures = []virtualClosureSpec{
+var catalogVirtualClosures = []virtualClosureSpec{
+	{
+		symbol: ast.PredicateSym{Symbol: "ts.imports_reach", Arity: 2},
+		edges:  []ast.PredicateSym{{Symbol: "ts.module_imports", Arity: 2}},
+	},
 	{
 		symbol: ast.PredicateSym{Symbol: "ts.calls_reach", Arity: 2},
 		edges:  []ast.PredicateSym{{Symbol: "ts.calls", Arity: 2}},
+	},
+	{
+		symbol: ast.PredicateSym{Symbol: "ts.calls_or_refs_reach", Arity: 2},
+		edges: []ast.PredicateSym{
+			{Symbol: "ts.calls", Arity: 2},
+			{Symbol: "ts.references", Arity: 2},
+		},
+	},
+	{
+		symbol: ast.PredicateSym{Symbol: "ts.type_contains", Arity: 2},
+		edges:  []ast.PredicateSym{{Symbol: "ts.type_child", Arity: 2}},
 	},
 }
 

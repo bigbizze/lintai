@@ -175,6 +175,7 @@ func TestSharedPreludeCallAndImportClosuresInWorkerPool(t *testing.T) {
 	for _, workers := range []int{1, 4} {
 		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
 			session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: workers}, typescript.New())
+			session.hooks.disableVirtualReachability = true
 			var mu sync.Mutex
 			sharedOrder := make([]string, 0)
 			sharedCounts := make(map[string]int)
@@ -421,6 +422,7 @@ export default rule("budget.independent")
 	// First confirm the exact catalog SCC sizes: ts.calls/2 = 3, ts.calls_reach/2 = 6 => K = 9.
 	var probe *TimingReport
 	probeSession := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 2}, typescript.New())
+	probeSession.hooks.disableVirtualReachability = true
 	if _, err := probeSession.Check(WithTimingSink(context.Background(), func(r TimingReport) { probe = &r })); err != nil {
 		t.Fatal(err)
 	}
@@ -437,6 +439,7 @@ export default rule("budget.independent")
 	// budget.independent derives 1 <= 9 => PASSES.
 	t.Run("limit_equals_shared_rows", func(t *testing.T) {
 		session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 2, FactLimit: K}, typescript.New())
+		session.hooks.disableVirtualReachability = true
 		var rep *TimingReport
 		res, err := session.Check(WithTimingSink(context.Background(), func(r TimingReport) { rep = &r }))
 		if err != nil {
@@ -478,6 +481,7 @@ export default rule("budget.independent")
 	// budget.two-extra derives 9 + 2 = 11 > 10 => FAILS cumulative post-check.
 	t.Run("limit_allows_one_extra_row", func(t *testing.T) {
 		session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 2, FactLimit: K + 1}, typescript.New())
+		session.hooks.disableVirtualReachability = true
 		var rep *TimingReport
 		res, err := session.Check(WithTimingSink(context.Background(), func(r TimingReport) { rep = &r }))
 		if err != nil {
@@ -515,6 +519,7 @@ export default rule("budget.independent")
 	// and consumers fail immediately in pre-private short-circuit (catalogRows 9 > 8).
 	t.Run("limit_below_cumulative_catalog_rows", func(t *testing.T) {
 		session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 2, FactLimit: K - 1}, typescript.New())
+		session.hooks.disableVirtualReachability = true
 		var evalRuns atomic.Int64
 		session.hooks.beforeEvaluation = func() {
 			evalRuns.Add(1)
@@ -544,6 +549,7 @@ export default rule("budget.independent")
 	// partial store discarded, consumers fail without running private clauses.
 	t.Run("limit_below_single_unit_rows", func(t *testing.T) {
 		session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 2, FactLimit: 5}, typescript.New())
+		session.hooks.disableVirtualReachability = true
 		var rep *TimingReport
 		res, err := session.Check(WithTimingSink(context.Background(), func(r TimingReport) { rep = &r }))
 		if err != nil {
@@ -577,11 +583,13 @@ export default rule("budget.independent")
 		}
 		for _, limit := range []int{5, 8, 9, 10, 11} {
 			s1 := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: limit, Rule: onlyOneConsumer}, typescript.New())
+			s1.hooks.disableVirtualReachability = true
 			r1, err := s1.Check(context.Background())
 			if err != nil {
 				t.Fatal(err)
 			}
 			s3 := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 4, FactLimit: limit}, typescript.New())
+			s3.hooks.disableVirtualReachability = true
 			r3, err := s3.Check(context.Background())
 			if err != nil {
 				t.Fatal(err)
