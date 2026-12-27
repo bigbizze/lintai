@@ -218,7 +218,6 @@ export function typeReaches(options: TypeReachesOptions): Fragment {
 		out,
 		direction: "backward",
 		includeSeed: true,
-		keepSeed: false,
 		carry,
 		nodeColumn: "Type",
 	});

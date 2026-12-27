@@ -146,9 +146,8 @@ export type PropagationSpec = {
 	readonly out: string;
 	readonly direction: "forward" | "backward";
 	readonly includeSeed: boolean;
-	readonly keepSeed: boolean;
+	readonly keepSeed?: boolean;
 	readonly carry: readonly string[];
-	readonly seedColumn?: string;
 	readonly nodeColumn?: string;
 };
 
@@ -159,21 +158,20 @@ export function buildPropagation(spec: PropagationSpec): Fragment {
 		out,
 		direction,
 		includeSeed,
-		keepSeed,
+		keepSeed = false,
 		carry,
-		seedColumn = "Root",
 		nodeColumn = "Node",
 	} = spec;
 	const clauseVars = carry.map((_, index) => `V${index + 1}`);
-	const declArgs = keepSeed ? [seedColumn, nodeColumn, ...carry] : [nodeColumn, ...carry];
+	const declArgs = keepSeed ? ["Root", nodeColumn, ...carry] : [nodeColumn, ...carry];
 	const outArgs = (node: string) =>
 		(keepSeed ? ["R", node, ...clauseVars] : [node, ...clauseVars]).join(", ");
-	const seedArgs = (node: string) => [node, ...clauseVars].join(", ");
+	const seedArgs = ["R", ...clauseVars].join(", ");
 	const edgeAtom = (from: string, to: string) =>
 		direction === "forward" ? `${edge}(${from}, ${to})` : `${edge}(${to}, ${from})`;
 	const baseClause = includeSeed
-		? `${out}(${outArgs("R")}) :- ${seed}(${seedArgs("R")}).`
-		: `${out}(${outArgs("Next")}) :- ${seed}(${seedArgs("R")}), ${edgeAtom("R", "Next")}.`;
+		? `${out}(${outArgs("R")}) :- ${seed}(${seedArgs}).`
+		: `${out}(${outArgs("Next")}) :- ${seed}(${seedArgs}), ${edgeAtom("R", "Next")}.`;
 	const recClause = `${out}(${outArgs("Next")}) :- ${out}(${outArgs("Curr")}), ${edgeAtom("Curr", "Next")}.`;
 	return fragment([`Decl ${out}(${declArgs.join(", ")}).`, baseClause, recClause]);
 }
@@ -225,7 +223,6 @@ export function reachesTarget(options: ReachesTargetOptions): Fragment {
 		out,
 		direction: "backward",
 		includeSeed,
-		keepSeed: false,
 		carry,
 	});
 }
