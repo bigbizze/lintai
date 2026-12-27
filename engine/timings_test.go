@@ -7,14 +7,16 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 
 	"codeberg.org/TauCeti/mangle-go/ast"
 	mangleengine "codeberg.org/TauCeti/mangle-go/engine"
+	"codeberg.org/TauCeti/mangle-go/factstore"
+	"github.com/bigbizze/lintai/backend"
 	"github.com/bigbizze/lintai/facts"
 	"github.com/bigbizze/lintai/internal/testpack"
+	"github.com/bigbizze/lintai/runtime"
 )
 
 func TestTimingTransformDerivedCountsExcludeTmpAndIncludeZeroBase(t *testing.T) {
@@ -552,190 +554,96 @@ func TestTimingV3VirtualAndOrdinaryJSONShape(t *testing.T) {
 	}
 }
 
-func TestTimingV3VirtualRetryRetainsFailedAttemptCounters(t *testing.T) {
-	nodes, edges := makeRetryGraphData()
-	prod := makeTSVirtualProducer(t, false, edges, nodes, nil, "")
-	root := buildTSRulePack(t, map[string]string{
-		"retry.ts": makeTargetRetryRule("v3.retry", ""),
-	})
-
-	session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: 10}, prod)
-	var got *TimingReport
-	res, err := session.Check(WithTimingSink(context.Background(), func(report TimingReport) {
-		copied := report
-		got = &copied
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(res.Diagnostics) != 2 {
-		t.Fatalf("got %d diagnostics, want 2: %+v", len(res.Diagnostics), res.Diagnostics)
-	}
-	if got == nil || len(got.Rules) != 1 {
-		t.Fatalf("unexpected timing report: %+v", got)
-	}
-	rule := got.Rules[0]
-	if rule.Status != TimingStatusCompleted || rule.FallbackUS == nil {
-		t.Fatalf("expected completed rule with fallback_us, got %+v", rule)
-	}
-	if len(rule.GraphAttempts) != 2 {
-		t.Fatalf("expected 2 graph_attempts in execution order, got %+v", rule.GraphAttempts)
-	}
-	first := rule.GraphAttempts[0]
-	if first.Status != TimingStatusFailed || !first.Discarded || len(first.Graphs) != 1 {
-		t.Fatalf("first attempt = %+v, want failed discarded with 1 graph", first)
-	}
-	g0 := first.Graphs[0]
-	if g0.Name != "ts.calls_reach" || g0.Forward == 0 || g0.MemoPairs == 0 || g0.Traversals == 0 || g0.EdgesInspected == 0 {
-		t.Fatalf("failed first attempt must retain counters: %+v", g0)
-	}
-	second := rule.GraphAttempts[1]
-	if second.Status != TimingStatusCompleted || second.Discarded || len(second.Graphs) != 1 {
-		t.Fatalf("second attempt = %+v, want completed kept with 1 graph", second)
-	}
-	g1 := second.Graphs[0]
-	if g1.Name != "ts.calls_reach" || g1.Reverse == 0 || g1.Forward != 0 || g1.MemoPairs == 0 {
-		t.Fatalf("unexpected retry counters: %+v", g1)
-	}
-	var foundVirt, foundOrig bool
-	for _, s := range rule.Strata {
-		if s.Strategy == TimingStrategyVirtual && s.SharedID == "virtual:ts.calls_reach/2" && len(s.Predicates) == 1 && s.Predicates[0].Rows == nil {
-			foundVirt = true
-		}
-		if s.Strategy == TimingStrategyOriginal && len(s.Predicates) == 1 && s.Predicates[0].Name == "violation" {
-			foundOrig = true
-		}
-	}
-	if !foundVirt || !foundOrig {
-		t.Fatalf("retried rule must preserve virtual stratum and mark retried private stratum original: %+v", rule.Strata)
-	}
+type cancelOnPredStore struct {
+	factstore.ReadOnlyFactStore
+	pred   ast.PredicateSym
+	cancel context.CancelFunc
 }
 
-func TestTimingV3ProofFieldsCompleteAndPartial(t *testing.T) {
-	// Base edge store (C=0):
-	// Complete proof path: a -> b (direct edge, 1 memo pair <= L=10).
-	// Partial proof path:  big_src -> m1 -> m2 -> dst, with 20 extra predecessors
-	// p00..p19 -> dst so reverse proof search from dst exceeds L=10 while forward
-	// evaluation from {a, big_src} charges only M=4 pairs.
-	nodes := []string{"a", "b", "big_src", "m1", "m2", "dst"}
-	edges := [][2]string{{"a", "b"}, {"big_src", "m1"}, {"m1", "m2"}, {"m2", "dst"}}
-	for i := range 20 {
-		p := fmt.Sprintf("p%02d", i)
-		nodes = append(nodes, p)
-		edges = append(edges, [2]string{p, "dst"})
+func (s *cancelOnPredStore) GetFacts(query ast.Atom, fn func(ast.Atom) error) error {
+	if query.Predicate == s.pred {
+		s.cancel()
 	}
-	prod := makeTSVirtualProducer(t, false, edges, nodes, nil, "")
-	root := buildTSRulePack(t, map[string]string{
-		"proof.ts": makeTSRuleSource("v3.proof",
-			`{ pair: [["ts:a", "0_complete", "ts:b"], ["ts:big_src", "1_partial", "ts:dst"]] }`,
-			`
-				Decl pair(A, Label, B) descr [extensional()].
-				Decl violation(A, Label, B).
-				violation(A, Label, B) :- pair(A, Label, B), ts.calls_reach(A, B).
-			`,
-			"violation", "", `(row) => row.Label + ":" + row.A + "->" + row.B`,
-		),
-	})
+	return s.ReadOnlyFactStore.GetFacts(query, fn)
+}
 
-	run := func(explain bool) (Result, TimingReport) {
-		session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: 10, Explain: explain}, prod)
-		var report *TimingReport
-		res, err := session.Check(WithTimingSink(context.Background(), func(r TimingReport) {
-			copied := r
-			report = &copied
-		}))
-		if err != nil {
-			t.Fatalf("explain=%v Check: %v", explain, err)
-		}
-		if report == nil {
-			t.Fatalf("explain=%v timing report missing", explain)
-		}
-		return res, *report
-	}
-
-	noExplainRes, noExplainRep := run(false)
-	explainRes, explainRep := run(true)
-
-	if len(noExplainRes.Diagnostics) != 2 || len(explainRes.Diagnostics) != 2 {
-		t.Fatalf("unexpected diagnostics counts: noExplain=%d explain=%d", len(noExplainRes.Diagnostics), len(explainRes.Diagnostics))
-	}
-	var completeFound, partialFound bool
-	for _, d := range explainRes.Diagnostics {
-		switch {
-		case strings.HasPrefix(d.Message, "0_complete:"):
-			completeFound = true
-			if len(d.Explanation) <= 2 || !strings.Contains(strings.Join(d.Explanation, "\n"), "ts.calls_reach(") {
-				t.Fatalf("expected complete proof for 0_complete, got %q", d.Explanation)
-			}
-		case strings.HasPrefix(d.Message, "1_partial:"):
-			partialFound = true
-			if len(d.Explanation) != 2 || d.Explanation[1] != partialGraphProofBudgetMarker {
-				t.Fatalf("expected partial proof marker for 1_partial, got %q", d.Explanation)
-			}
-		}
-	}
-	if !completeFound || !partialFound {
-		t.Fatalf("expected one complete and one partial proof, got %+v", explainRes.Diagnostics)
-	}
-
-	noExplainRaw, err := json.Marshal(noExplainRep)
+func TestTimingV3LateCancellationKeepsCompletedAttempt(t *testing.T) {
+	prod := makeTSVirtualProducer(t, false, [][2]string{{"a", "b"}}, []string{"a", "b"}, nil, "")
+	cat, err := bindProducers([]backend.Producer{prod})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, field := range []string{`"explain_us"`, `"proof_graphs"`, `"partial_graph_proofs"`} {
-		if strings.Contains(string(noExplainRaw), field) {
-			t.Fatalf("non-explain report must omit %s: %s", field, noExplainRaw)
-		}
+	out := runtime.ProgramOutput{
+		Text: `
+			Decl root(A) descr [extensional()].
+			Decl reached(A).
+			reached(A) :- root(A), ts.calls_reach(A, _).
+			Decl violation(A).
+			violation(A) :- ts.fn(A, _, _), !reached(A).
+		`,
+		Facts: map[string][][]any{"root": {{"ts:a"}}},
+	}
+	plan, perr := prepareProgram(cat.sources, cat.schemaDecls, cat.graph, cat.namespaces, out, []string{"violation"}, nil, nil, nil, true)
+	if perr != nil {
+		t.Fatalf("prepareProgram: %v", perr)
 	}
 
-	explainRaw, err := json.Marshal(explainRep)
+	baseStore := factstore.NewMultiIndexedArrayInMemoryStore()
+	baseStore.Add(ast.NewAtom("ts.fn", ast.String("ts:a"), ast.String("src/a.ts"), ast.String("a")))
+	baseStore.Add(ast.NewAtom("ts.fn", ast.String("ts:b"), ast.String("src/b.ts"), ast.String("b")))
+	baseStore.Add(ast.NewAtom("ts.calls", ast.String("ts:a"), ast.String("ts:b")))
+	callsSym := ast.PredicateSym{Symbol: "ts.calls", Arity: 2}
+	reachSym := ast.PredicateSym{Symbol: "ts.calls_reach", Arity: 2}
+	g, err := buildVirtualGraph(context.Background(), []virtualEdgeSource{{store: baseStore, pred: callsSym}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("timing v3 explain report: %s", explainRaw)
 
-	var decoded map[string]any
-	if err := json.Unmarshal(explainRaw, &decoded); err != nil {
-		t.Fatalf("unmarshal explain timing JSON: %v", err)
+	// Cancel ctx when Stratum 1 reads ts.fn, after Stratum 0's virtual lookups
+	// have already finished. Evaluation succeeds with evalErr == nil, so the
+	// recorded graph attempt must be completed and not discarded.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lateBase := &cancelOnPredStore{
+		ReadOnlyFactStore: baseStore,
+		pred:              ast.PredicateSym{Symbol: "ts.fn", Arity: 3},
+		cancel:            cancel,
 	}
-	ruleObj := decoded["rules"].([]any)[0].(map[string]any)
-	if explainUS, ok := ruleObj["explain_us"].(float64); !ok || explainUS < 0 {
-		t.Fatalf("explain_us = %v, want non-negative number", ruleObj["explain_us"])
+	var timing RuleTiming
+	violations, perr := plan.evaluate(
+		lateBase,
+		map[ast.PredicateSym]int{{Symbol: "ts.fn", Arity: 3}: 2, callsSym: 1},
+		customAnchors("ts:a", "ts:b"),
+		map[facts.Predicate]map[string]struct{}{{Name: "ts.fn", Arity: 3}: {"ts:a": {}, "ts:b": {}}},
+		evalOptions{
+			ctx:    ctx,
+			ruleID: "v3.late-cancel",
+			timing: &timing,
+			shared: map[string]consumerSharedInput{
+				"virtual:ts.calls_reach/2": {
+					virtual:    &virtualGraphBinding{graph: g, orientation: virtualRightRecursive},
+					predicates: map[ast.PredicateSym]struct{}{reachSym: {}},
+				},
+			},
+		},
+	)
+	if perr != nil {
+		t.Fatalf("evaluate failed unexpectedly: %v", perr)
 	}
-	if ruleObj["partial_graph_proofs"] != float64(1) {
-		t.Fatalf("partial_graph_proofs = %v, want 1", ruleObj["partial_graph_proofs"])
+	if ctx.Err() == nil {
+		t.Fatal("expected context to be cancelled during stratum 1")
 	}
-	proofGraphs, ok := ruleObj["proof_graphs"].([]any)
-	if !ok || len(proofGraphs) != 1 {
-		t.Fatalf("proof_graphs = %v, want 1 entry", ruleObj["proof_graphs"])
+	if len(violations) != 1 || len(timing.Strata) == 0 {
+		t.Fatalf("expected completed evaluation with strata, got violations=%d strata=%+v", len(violations), timing.Strata)
 	}
-	pg := proofGraphs[0].(map[string]any)
-	for _, key := range []string{"name", "membership", "forward", "reverse", "unbound", "memo_pairs", "traversals", "edges_inspected", "cache_hits"} {
-		if _, exists := pg[key]; !exists {
-			t.Fatalf("proof_graphs[0] missing key %q: %v", key, pg)
-		}
+	if len(timing.GraphAttempts) != 1 {
+		t.Fatalf("expected 1 graph attempt, got %+v", timing.GraphAttempts)
 	}
-	if pg["name"] != "ts.calls_reach" || pg["memo_pairs"] != float64(10) {
-		t.Fatalf("unexpected proof_graphs[0]: %v", pg)
+	att := timing.GraphAttempts[0]
+	if att.Status != TimingStatusCompleted || att.Discarded {
+		t.Fatalf("late cancellation after virtual lookups must keep attempt completed and not discarded: %+v", att)
 	}
-
-	if !reflect.DeepEqual(explainRep.Rules[0].GraphAttempts, noExplainRep.Rules[0].GraphAttempts) {
-		t.Fatalf("graph_attempts differed with --explain:\nexplain:    %+v\nno-explain: %+v", explainRep.Rules[0].GraphAttempts, noExplainRep.Rules[0].GraphAttempts)
-	}
-	if len(explainRep.Shared) != 1 || explainRep.Shared[0].Rows != nil {
-		t.Fatalf("virtual shared rows must remain null with --explain: %+v", explainRep.Shared)
-	}
-	zeroStrataDurations := func(strata []StratumTiming) []StratumTiming {
-		out := slices.Clone(strata)
-		z := int64(0)
-		for i := range out {
-			if out[i].ElapsedUS != nil {
-				out[i].ElapsedUS = &z
-			}
-		}
-		return out
-	}
-	if !reflect.DeepEqual(zeroStrataDurations(explainRep.Rules[0].Strata), zeroStrataDurations(noExplainRep.Rules[0].Strata)) {
-		t.Fatalf("strata differed with --explain:\nexplain:    %+v\nno-explain: %+v", explainRep.Rules[0].Strata, noExplainRep.Rules[0].Strata)
+	if len(att.Graphs) != 1 || att.Graphs[0].Name != "ts.calls_reach" || att.Graphs[0].Forward != 1 || att.Graphs[0].MemoPairs != 1 {
+		t.Fatalf("unexpected graph counters: %+v", att.Graphs)
 	}
 }

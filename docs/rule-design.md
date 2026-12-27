@@ -97,16 +97,11 @@ Anti-patterns:
 
 Mangle evaluates rules bottom-up. When a rule defines its own unrestricted binary transitive closure (such as a custom `scoped_reach(A, B)` or `public_child` closure over an unfiltered edge relation), the engine materializes every reachable pair across the whole graph before later clauses filter the result.
 
-The four TypeScript catalog closures (`ts.imports_reach`, `ts.calls_reach`, `ts.calls_or_refs_reach`, and `ts.type_contains`) are different for bounded lookups. When every use of one of these closures in a rule has a safe endpoint binding and no downstream order-sensitive reduction blocks it, lintai answers lookups on demand over a shared adjacency graph instead of computing all pairs.
-
-All-pairs materialization still happens in two cases:
-
-- **Private closures.** Any rule-defined unrestricted binary closure materializes every reachable pair.
-- **Unbound or ineligible catalog uses.** A rule that scans a catalog closure with both endpoints unbound, places a barrier (such as `lintai.glob`) before the binder, reports the closure directly, or feeds it into an order-sensitive reduction (such as `fn:collect`) keeps shared materialization and computes all pairs.
+Bounded lookups of the four virtual TypeScript catalog closures do not compute all pairs; lintai answers them on demand over a shared adjacency graph. See [Execution model and caveats](api.md#execution-model-and-caveats) for the four closures and the rules that keep shared materialization (such as unbound scans, barriers before the binder, direct reporting, or order-sensitive reductions).
 
 On a workspace with `N` nodes in the type or call graph, a materialized closure can store up to `N * N` rows, even if the rule only checks a small set of entrypoints or targets. Expanded workspace types make the type graph dense, so all-pairs closures over `ts.type_child` or a custom `public_child` relation are a common source of high CPU time and memory use.
 
-Even when a bounded lookup of a catalog closure runs virtually, propagating a property or reason needs far fewer rows than keeping all `(source, target)` endpoint pairs. Propagating a property stores at most one row per reachable node (and carried column) rather than every endpoint pair, and it also supports custom filtered edges such as `ts.type_child_public`.
+Even when a bounded lookup runs virtually, propagating a property or reason needs far fewer rows than keeping all `(source, target)` endpoint pairs (at most one row per reachable node and carried column), and it supports custom filtered edges such as `ts.type_child_public`.
 
 Replace an all-pairs-then-filter pattern with one of two one-sided forms:
 
@@ -177,7 +172,7 @@ When you write a non-recursive clause, you can rely on these ordering rules:
 
 - lintai reorders the positive atoms of a non-recursive clause. It never changes results.
 - It does not move atoms across an external predicate such as `lintai.glob`, an equality that calls a function, an aggregate or a transform.
-- Base relations, `facts()` relations, and every demanded materialized eligible catalog relation (such as `ts.calls`, `ts.site_in_fn`, `ts.module_imports`, and any catalog closure that kept shared materialization) are materialized before consumer rules plan their private clauses, so all of them are sized relations. Rule-local derived relations, ineligible prelude relations, and virtual catalog closures (`ts.imports_reach`, `ts.calls_reach`, `ts.calls_or_refs_reach`, and `ts.type_contains` when selected for virtual evaluation) have unknown cardinality.
+- Base relations, `facts()` relations, and every demanded materialized eligible catalog relation (such as `ts.calls`, `ts.site_in_fn`, `ts.module_imports`, and any catalog closure that kept shared materialization) are materialized before consumer rules plan their private clauses, so all of them are sized relations. Rule-local derived relations, ineligible prelude relations, and virtual catalog closures (see [Execution model and caveats](api.md#execution-model-and-caveats)) have unknown cardinality.
 - For a virtual catalog closure, the planner prefers a connected ordinary atom that binds an endpoint before an unbound graph scan, even when the closure is written first. When costs tie, it prefers a membership check (both endpoints bound) over a one-bound traversal.
 - Otherwise, if the first atom is an unsized rule-local derived relation, the clause starts there. There are two exceptions: an empty sized relation or a 0-arity relation still moves to the front, and when the order from that start joins a sized relation and later a sized relation with at most one tenth of its estimated cost (row count, divided by 10 per constant argument), the clause starts from the smaller one.
 - If the first atom is a sized relation (a base relation, a `facts()` relation, or a materialized catalog relation), the clause starts from the smallest sized relation in the clause.

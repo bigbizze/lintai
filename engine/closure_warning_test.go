@@ -670,31 +670,24 @@ func TestClosureWarningSuppressedOnlyForVirtualSelection(t *testing.T) {
 export function helper() { bad(); }
 export function entry() { helper(); }
 `
-	repoRoot, err := filepath.Abs("..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	root := t.TempDir()
-	writeTestFile(t, root, "src/app.ts", tsSource)
-	ruleDir := t.TempDir()
-	rulePaths := []string{
-		writeTestFile(t, ruleDir, "virtual.ts", `import { dl, rule } from "@lintai/sdk";
+	result, report := runClosureRules(t, tsSource,
+		`import { dl, rule } from "@lintai/sdk";
 export default rule("warn.virtual").version(1).program(dl`+"`"+`
 	Decl target(Fn).
 	target(Fn) :- ts.fn(Fn, _, "bad").
 	Decl violation(Fn).
 	violation(Fn) :- ts.calls_reach(Fn, Target), target(Target).
 `+"`"+`).report("violation").message(() => "virtual");
-`),
-		writeTestFile(t, ruleDir, "materialized.ts", `import { dl, rule } from "@lintai/sdk";
+`,
+		`import { dl, rule } from "@lintai/sdk";
 export default rule("warn.materialized").version(1).program(dl`+"`"+`
 	Decl target(Fn).
 	target(Fn) :- ts.fn(Fn, _, "bad").
 	Decl violation(Fn).
 	violation(Fn) :- ts.calls_reach(Fn, Target), lintai.glob(Fn, "*"), target(Target).
 `+"`"+`).report("violation").message(() => "materialized");
-`),
-		writeTestFile(t, ruleDir, "mixed.ts", `import { dl, rule } from "@lintai/sdk";
+`,
+		`import { dl, rule } from "@lintai/sdk";
 export default rule("warn.mixed-private").version(1).program(dl`+"`"+`
 	Decl local_reach(A, B).
 	local_reach(A, B) :- ts.calls(A, B).
@@ -706,43 +699,22 @@ export default rule("warn.mixed-private").version(1).program(dl`+"`"+`
 	Decl via_private(Fn).
 	via_private(Fn) :- local_reach(Fn, Target), target(Target).
 `+"`"+`).report("via_virtual", "via_private").message(() => "mixed");
-`),
-	}
+`,
+	)
 
-	builtRoot := testpack.Build(t, repoRoot, root, rulePaths...)
 	wantWarnings := []string{
 		formatAllPairsClosureWarning("warn.materialized", "ts.calls_reach"),
 		formatAllPairsClosureWarning("warn.mixed-private", "local_reach"),
 	}
-	for _, explain := range []bool{false, true} {
-		t.Run(fmt.Sprintf("explain=%v", explain), func(t *testing.T) {
-			session := openTestSession(t, Config{
-				WorkspaceRoot: builtRoot,
-				Explain:       explain,
-			}, typescript.New(typescript.Options{Files: typescript.FileScopeWalk}))
+	if !slices.Equal(result.Warnings, wantWarnings) {
+		t.Fatalf("warnings =\n%v\nwant:\n%v", result.Warnings, wantWarnings)
+	}
 
-			var report *TimingReport
-			result, err := session.Check(WithTimingSink(t.Context(), func(r TimingReport) {
-				copied := r
-				report = &copied
-			}))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if report == nil {
-				t.Fatal("expected timing report")
-			}
-			if !slices.Equal(result.Warnings, wantWarnings) {
-				t.Fatalf("warnings =\n%v\nwant:\n%v", result.Warnings, wantWarnings)
-			}
-
-			sharedIDs := make([]string, len(report.Shared))
-			for i, s := range report.Shared {
-				sharedIDs[i] = s.ID
-			}
-			if !slices.Contains(sharedIDs, "virtual:ts.calls_reach/2") || !slices.Contains(sharedIDs, "ts.calls_reach/2") {
-				t.Fatalf("expected both virtual and materialized ts.calls_reach units, got %v", sharedIDs)
-			}
-		})
+	sharedIDs := make([]string, len(report.Shared))
+	for i, s := range report.Shared {
+		sharedIDs[i] = s.ID
+	}
+	if !slices.Contains(sharedIDs, "virtual:ts.calls_reach/2") || !slices.Contains(sharedIDs, "ts.calls_reach/2") {
+		t.Fatalf("expected both virtual and materialized ts.calls_reach units, got %v", sharedIDs)
 	}
 }

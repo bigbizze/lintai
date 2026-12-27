@@ -335,13 +335,12 @@ type catalogUnitRun struct {
 	done        chan struct{}
 
 	// Written once by this unit's goroutine before close(done).
-	status        string
-	rootCauseID   string
-	rootCauseErr  error
-	counts        map[ast.PredicateSym]int
-	elapsed       *time.Duration
-	edges         *int
-	buildDuration *time.Duration
+	status       string
+	rootCauseID  string
+	rootCauseErr error
+	counts       map[ast.PredicateSym]int
+	elapsed      *time.Duration
+	edges        int
 
 	// Store lifetime guarded by storeMu.
 	storeMu        sync.Mutex
@@ -419,7 +418,6 @@ type consumerSharedInput struct {
 
 type plannedStratumMeta struct {
 	shared       bool
-	virtual      bool
 	sharedUnitID string
 	recursive    bool
 	predicates   []ast.PredicateSym // sorted non-internal predicates when shared == true
@@ -534,7 +532,6 @@ func buildPrivateRulePlan(
 	for origIdx, nodeset := range strata {
 		sharedCount := 0
 		sharedUnitID := ""
-		isVirtual := false
 		recursive := len(nodeset) > 1
 		for sym := range nodeset {
 			u, isShared := predToUnit[sym]
@@ -544,7 +541,6 @@ func buildPrivateRulePlan(
 			sharedCount++
 			if sharedUnitID == "" {
 				sharedUnitID = u.id
-				isVirtual = u.virtualDef != nil
 			} else if sharedUnitID != u.id {
 				return nil, failPhase("program_analysis", "stratum mixes distinct catalog units %s and %s", sharedUnitID, u.id)
 			}
@@ -576,7 +572,6 @@ func buildPrivateRulePlan(
 		slices.SortFunc(preds, comparePredicateSym)
 		stratumLayout[origIdx] = plannedStratumMeta{
 			shared:       true,
-			virtual:      isVirtual,
 			sharedUnitID: sharedUnitID,
 			recursive:    recursive,
 			predicates:   preds,
@@ -822,11 +817,8 @@ func runCatalogUnit(
 			return
 		}
 		d := time.Since(start)
-		edges := graph.edgeCount
-		buildDur := graph.buildDuration
 		run.elapsed = &d
-		run.edges = &edges
-		run.buildDuration = &buildDur
+		run.edges = graph.edgeCount
 		run.status = TimingStatusCompleted
 		run.publishGraph(graph)
 		return

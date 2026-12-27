@@ -729,9 +729,7 @@ Caveats:
 
 ## 16. Reachability without a closure
 
-A bounded lookup of the four TypeScript catalog closures (`ts.calls_reach`, `ts.calls_or_refs_reach`, `ts.imports_reach`, and `ts.type_contains`) runs virtually on demand instead of computing all pairs. An unbound use of one of those closures, or any private all-pairs closure you write yourself, still stores up to O(nodes^2) pairs on a large workspace.
-
-Even when a bounded lookup runs virtually, propagating a property or reason needs far fewer rows than keeping all endpoint pairs. Do not write a private all-pairs closure and filter it afterward:
+Bounded lookups of the virtual TypeScript catalog closures run on demand rather than computing all pairs, while unbound uses and private all-pairs closures still store up to O(nodes^2) pairs (see [Execution model and caveats](api.md#execution-model-and-caveats)). Even with virtual lookups, propagating a property needs far fewer rows than keeping all endpoint pairs. Do not write a private all-pairs closure and filter it afterward:
 
 ```
 Decl my_reach(A, B).
@@ -750,7 +748,7 @@ reaches_target(Fn) :- my_target(Fn).
 reaches_target(Fn) :- ts.calls(Fn, Callee), reaches_target(Callee).
 ```
 
-Propagating a property stores at most one row per node (and carried reason), instead of keeping every `(Fn, Callee)` endpoint pair. The second form also includes `Fn` when `Fn` is a target. To exclude that case, require one edge first, as in section 1: `ts.calls(Fn, Callee), reaches_target(Callee)`. Use `reachesFrom` or `reachesTarget` from `@lintai/sdk` to generate forward or backward propagation over any binary edge, and `typeReaches` from `@lintai/sdk/ts` for TypeScript types. Use an all-pairs closure only when the rule genuinely needs both endpoints unrestricted. The prelude predicates `owner_reaches_ambient`, `owner_reaches_ambient_strict`, `owner_reaches_unresolved`, `module_reaches_ambient`, and `type_reaches_incomplete` use the backward form.
+The second form also includes `Fn` when `Fn` is a target; require one edge first (`ts.calls(Fn, Callee), reaches_target(Callee)`) to exclude 0-step hits. Use `reachesFrom`, `reachesTarget`, or `typeReaches` for propagation, and see [Performance: avoid all-pairs closures](rule-design.md#performance-avoid-all-pairs-closures) for guidance. The prelude predicates `owner_reaches_ambient`, `owner_reaches_ambient_strict`, `owner_reaches_unresolved`, `module_reaches_ambient`, and `type_reaches_incomplete` use this backward form.
 
 ## 17. Public API types do not expose infrastructure types
 
@@ -2390,4 +2388,4 @@ Read it as follows:
 - `ts.calls_reach` used `"strategy": "virtual"` with `"rows": null` and `"shared_id": "virtual:ts.calls_reach/2"`. Its shared graph build (`"edges": 15003` and `"build_us"`) is in `shared[]`.
 - In `graph_attempts`, the rule ran 680 forward lookups and 672 traversals, memoizing 168,697 pairs and inspecting 826,697 edges to derive 1 `violation` row. The rule's own stratum took 677 ms with join reordering (`reordered`).
 
-Many `memo_pairs` or a large materialized stratum for a small result usually means the rule searches from a broad side or computes an all-pairs closure. Lintai prints a one-sided closure warning on stderr for private binary closures and for catalog closures that keep shared materialization (the warning is suppressed for closures selected for virtual evaluation). Even when a bounded lookup runs virtually, propagating a property backward from a small target set needs far fewer rows than searching all `(caller, callee)` pairs from hundreds of roots. Seed the recursion from the small side with `reachesFrom` or `reachesTarget` as shown in [Performance: avoid all-pairs closures](rule-design.md#performance-avoid-all-pairs-closures). For a type closure, use `typeReaches` from `@lintai/sdk/ts`. If a rule fails with a fact-limit error, check `fallback_us` and `graph_attempts`: when `fallback_us` is present, the reordered attempt exceeded `--fact-limit` and the rule retried in written order. With `--explain`, `explain_us`, `proof_graphs`, and `partial_graph_proofs` report proof work separately. See [Timing report](api.md#timing-report) for every field.
+Many `memo_pairs` or a large materialized stratum for a small result usually means the rule searches from a broad side or computes an all-pairs closure. Seed the recursion from the small side with `reachesFrom`, `reachesTarget`, or `typeReaches` as shown in [Performance: avoid all-pairs closures](rule-design.md#performance-avoid-all-pairs-closures). On fact-limit failures check `fallback_us` and `graph_attempts`, and with `--explain` check `explain_us`, `proof_graphs`, and `partial_graph_proofs`; see [Timing report](api.md#timing-report) for every field.

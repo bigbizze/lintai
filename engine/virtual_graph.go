@@ -8,7 +8,6 @@ import (
 	"math"
 	"slices"
 	"strings"
-	"time"
 
 	"codeberg.org/TauCeti/mangle-go/ast"
 	"codeberg.org/TauCeti/mangle-go/factstore"
@@ -54,19 +53,17 @@ type rawEdge struct {
 // run and closure from one or more completed binary edge stores. It is safe
 // for concurrent read-only use without locking.
 type virtualGraph struct {
-	terms         []ast.BaseTerm
-	index         map[uint64][]uint32
-	fwdOffsets    []uint32
-	fwdTargets    []uint32
-	revOffsets    []uint32
-	revSources    []uint32
-	sources       []uint32
-	edgeCount     int
-	buildDuration time.Duration
+	terms      []ast.BaseTerm
+	index      map[uint64][]uint32
+	fwdOffsets []uint32
+	fwdTargets []uint32
+	revOffsets []uint32
+	revSources []uint32
+	sources    []uint32
+	edgeCount  int
 }
 
 func buildVirtualGraph(ctx context.Context, sources []virtualEdgeSource) (*virtualGraph, error) {
-	start := time.Now()
 	var done <-chan struct{}
 	if ctx != nil {
 		done = ctx.Done()
@@ -136,9 +133,7 @@ func buildVirtualGraph(ctx context.Context, sources []virtualEdgeSource) (*virtu
 
 	vertexCount := len(tempTerms)
 	if vertexCount == 0 || len(rawEdges) == 0 {
-		return &virtualGraph{
-			buildDuration: time.Since(start),
-		}, nil
+		return &virtualGraph{}, nil
 	}
 
 	order := make([]uint32, vertexCount)
@@ -230,15 +225,14 @@ func buildVirtualGraph(ctx context.Context, sources []virtualEdgeSource) (*virtu
 	}
 
 	return &virtualGraph{
-		terms:         terms,
-		index:         index,
-		fwdOffsets:    fwdOffsets,
-		fwdTargets:    fwdTargets,
-		revOffsets:    revOffsets,
-		revSources:    revSources,
-		sources:       sourceVertices,
-		edgeCount:     len(rawEdges),
-		buildDuration: time.Since(start),
+		terms:      terms,
+		index:      index,
+		fwdOffsets: fwdOffsets,
+		fwdTargets: fwdTargets,
+		revOffsets: revOffsets,
+		revSources: revSources,
+		sources:    sourceVertices,
+		edgeCount:  len(rawEdges),
 	}, nil
 }
 
