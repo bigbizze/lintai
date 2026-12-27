@@ -68,6 +68,8 @@ type violation struct {
 }
 
 type evalOptions struct {
+	// ctx stops the fact-limit retry after cancellation. Nil means no cancellation.
+	ctx       context.Context
 	factLimit int
 	explain   bool
 	// beforeEvaluation is an in-package synchronization point for tests. It is
@@ -496,6 +498,7 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 		}
 
 		evalRes, evaluationErr := evalStratifiedWithRetry(stratifiedEvalParams{
+			ctx:                options.ctx,
 			info:               physInfo,
 			strata:             physStrata,
 			predToStratum:      physPredToStratum,

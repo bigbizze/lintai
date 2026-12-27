@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"reflect"
@@ -1248,6 +1249,26 @@ export default rule("limit.cycle").version(1)
 		}
 		if !strings.Contains(string(raw), `"fallback_us":`) {
 			t.Fatalf("expected fallback_us in JSON: %s", raw)
+		}
+	})
+
+	t.Run("cancelled_check_does_not_retry", func(t *testing.T) {
+		session := openTestSession(t, Config{WorkspaceRoot: skewRoot, RuleWorkers: 1, FactLimit: 25}, newCatalogFixtureProducer(skewItems))
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		session.hooks.beforeEvaluation = cancel
+		var report *TimingReport
+		_, err := session.Check(WithTimingSink(ctx, func(r TimingReport) {
+			report = &r
+		}))
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if report == nil || len(report.Rules) != 1 {
+			t.Fatalf("unexpected timing report: %+v", report)
+		}
+		if rt := report.Rules[0]; rt.EvaluationUS == nil || rt.FallbackUS != nil {
+			t.Fatalf("expected one evaluation and no retry after cancellation, got %+v", rt)
 		}
 	})
 

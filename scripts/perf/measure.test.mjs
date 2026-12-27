@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -276,6 +284,82 @@ test("generateWorkload creates small and many-small-catalog-helper workloads and
 		assert.match(toml, /helper-type-casts\.ts/);
 		assert.equal(existsSync(path.join(helpersDir, "src/api/a00.ts")), true);
 		assert.equal(existsSync(path.join(helpersDir, "rules/helper-calls-or-refs.ts")), true);
+	} finally {
+		rmSync(tmpRoot, { recursive: true, force: true });
+	}
+});
+
+test("generate.mjs rejects an empty output directory without deleting files", () => {
+	const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "lintai-perf-empty-"));
+	try {
+		const sentinels = ["src/sentinel", "rules/sentinel"].map((name) => path.join(tmpRoot, name));
+		for (const sentinel of sentinels) {
+			mkdirSync(path.dirname(sentinel));
+			writeFileSync(sentinel, "");
+		}
+		const script = fileURLToPath(new URL("../../testdata/perf/generate.mjs", import.meta.url));
+		for (const outDir of ["", " "]) {
+			const res = spawnSync(process.execPath, [script, outDir, "--workload", "small"], {
+				cwd: tmpRoot,
+				encoding: "utf8",
+			});
+			assert.notEqual(res.status, 0);
+			assert.match(res.stderr, /non-empty output directory/);
+			for (const sentinel of sentinels) assert.equal(existsSync(sentinel), true);
+		}
+	} finally {
+		rmSync(tmpRoot, { recursive: true, force: true });
+	}
+});
+
+test("measure.mjs alternates binaries, excludes warmups, and rejects different stdout", () => {
+	const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "lintai-perf-compare-"));
+	try {
+		const script = fileURLToPath(new URL("./measure.mjs", import.meta.url));
+		const callLog = path.join(tmpRoot, "calls.log");
+		const fakeBinary = (name, stdout) => {
+			const file = path.join(tmpRoot, name);
+			writeFileSync(file, `#!/bin/sh\necho ${name} >> "$CALL_LOG"\necho ${stdout}\n`, {
+				mode: 0o755,
+			});
+			return file;
+		};
+		const compare = (baseline, candidate, outDir) =>
+			spawnSync(
+				process.execPath,
+				[
+					script,
+					...["--baseline-bin", baseline, "--candidate-bin", candidate, "--out-dir", outDir],
+					...["--work-dir", path.join(tmpRoot, "work"), "--workload", "small"],
+					...["--pairs", "3", "--warmups", "1"],
+				],
+				{ encoding: "utf8", env: { ...process.env, CALL_LOG: callLog } },
+			);
+
+		const baseline = fakeBinary("baseline", "same");
+		const outDir = path.join(tmpRoot, "out");
+		const ok = compare(baseline, fakeBinary("candidate", "same"), outDir);
+		assert.equal(ok.status, 0, ok.stderr);
+		assert.deepEqual(readFileSync(callLog, "utf8").trim().split("\n"), [
+			...["baseline", "candidate"],
+			...["baseline", "candidate"],
+			...["candidate", "baseline"],
+			...["baseline", "candidate"],
+		]);
+		const { comparison } = JSON.parse(readFileSync(path.join(outDir, "raw-results.json"), "utf8"));
+		assert.equal(comparison.warmups.length, 1);
+		assert.equal(comparison.pairs.length, 3);
+		assert.equal(comparison.summary_baseline.n, 3);
+		for (const pair of comparison.pairs) {
+			assert.equal(path.basename(pair.baseline.binary), "baseline");
+			assert.equal(path.basename(pair.candidate.binary), "candidate");
+		}
+
+		const badOutDir = path.join(tmpRoot, "bad-out");
+		const mismatch = compare(baseline, fakeBinary("different", "other"), badOutDir);
+		assert.notEqual(mismatch.status, 0);
+		assert.match(mismatch.stderr, /Output mismatch/);
+		assert.equal(existsSync(path.join(badOutDir, "raw-results.json")), false);
 	} finally {
 		rmSync(tmpRoot, { recursive: true, force: true });
 	}

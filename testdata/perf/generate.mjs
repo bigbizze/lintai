@@ -636,6 +636,9 @@ export function normalizeWorkload(name = DEFAULT_WORKLOAD) {
 
 export function generateWorkload(outDir, workloadName = DEFAULT_WORKLOAD) {
 	const canonical = normalizeWorkload(workloadName);
+	if (typeof outDir !== "string" || outDir.trim() === "") {
+		throw new Error("A non-empty output directory is required");
+	}
 	const outRoot = path.resolve(outDir);
 	WORKLOAD_GENERATORS.get(canonical)(outRoot);
 	return { workload: canonical, outRoot };

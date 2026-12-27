@@ -1,7 +1,14 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import {
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	readdirSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -38,7 +45,7 @@ function formatUsage() {
 }
 
 function parseIntArg(flag, raw, min = 1) {
-	const val = raw === "" ? Number.NaN : Number(raw);
+	const val = raw.trim() === "" ? Number.NaN : Number(raw);
 	if (!Number.isInteger(val) || val < min) {
 		throw new Error(`${flag} must be an integer >= ${min}; got "${raw}"`);
 	}
@@ -252,7 +259,9 @@ export function computeDeltas(pairs) {
 		cpu_s_pct: summarizePctDelta(pairs, "cpu_s"),
 		max_rss_bytes_pct: summarizePctDelta(pairs, "max_rss_bytes"),
 		max_rss_mib_delta: summarizeDeltaSeries(
-			pairs.map(({ baseline, candidate }) => (candidate.max_rss_bytes - baseline.max_rss_bytes) / MIB),
+			pairs.map(
+				({ baseline, candidate }) => (candidate.max_rss_bytes - baseline.max_rss_bytes) / MIB,
+			),
 			1,
 		),
 	};
