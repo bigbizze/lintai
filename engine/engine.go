@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"codeberg.org/TauCeti/mangle-go/factstore"
 	"github.com/bigbizze/lintai/backend"
 	"github.com/bigbizze/lintai/diagnostics"
 	"github.com/bigbizze/lintai/facts"
@@ -127,6 +128,7 @@ type testHooks struct {
 	beforeCollect          func()
 	beforeEvaluation       func()
 	beforeSharedEvaluation func(id string) error
+	onUnitStoreReleased    func(id string)
 	afterDispatch          func()
 	beforeWrite            func()
 	disableJoinReorder     bool
@@ -682,28 +684,15 @@ func dispatchRuleJobs(ctx context.Context, jobs []*ruleRecord, producers produce
 		return nil, ctx.Err()
 	}
 
-	shared := planSharedEvaluations(jobs, producers, hooks)
+	shared := planSharedEvaluations(jobs, producers, options.Explain, hooks)
 	var jobTimings []RuleTiming
 	var sharedTimings []SharedTiming
 	if recorder != nil {
 		jobTimings = recorder.report.Rules
-		if len(shared.jobs) > 0 {
-			recorder.initShared(shared.jobs)
+		if len(shared.units) > 0 {
+			recorder.initShared(shared.units)
 			sharedTimings = recorder.report.Shared
 		}
-	}
-
-	// Enqueue shared jobs before consumer rules to prevent worker-pool
-	// deadlock, including with RuleWorkers == 1.
-	workQueue := make([]poolWorkItem, 0, len(shared.jobs)+len(jobs))
-	for i := range shared.jobs {
-		workQueue = append(workQueue, poolWorkItem{sharedIndex: i, ruleIndex: -1})
-	}
-	for _, idx := range shared.independentRules {
-		workQueue = append(workQueue, poolWorkItem{sharedIndex: -1, ruleIndex: idx})
-	}
-	for _, idx := range shared.consumerRules {
-		workQueue = append(workQueue, poolWorkItem{sharedIndex: -1, ruleIndex: idx})
 	}
 
 	workers := options.RuleWorkers
@@ -711,6 +700,45 @@ func dispatchRuleJobs(ctx context.Context, jobs []*ruleRecord, producers produce
 		workers = goruntime.GOMAXPROCS(0)
 		if workers < 1 {
 			workers = 1
+		}
+	}
+
+	workQueue := make([]poolWorkItem, 0, len(shared.units)+len(jobs))
+	if workers == 1 {
+		// One worker runs the queue in order. Interleaving each consumer directly
+		// after the last unit it holds releases that store before the next unit runs.
+		unitPos := make(map[*catalogUnitRun]int, len(shared.units))
+		for i, run := range shared.units {
+			unitPos[run] = i
+		}
+		consumersAfter := make([][]int, len(shared.units))
+		for _, idx := range shared.consumerRules {
+			last := 0
+			for _, dep := range shared.consumerPlans[idx].heldDeps {
+				last = max(last, unitPos[dep])
+			}
+			consumersAfter[last] = append(consumersAfter[last], idx)
+		}
+		for i := range shared.units {
+			workQueue = append(workQueue, poolWorkItem{sharedIndex: i, ruleIndex: -1})
+			for _, idx := range consumersAfter[i] {
+				workQueue = append(workQueue, poolWorkItem{sharedIndex: -1, ruleIndex: idx})
+			}
+		}
+		for _, idx := range shared.independentRules {
+			workQueue = append(workQueue, poolWorkItem{sharedIndex: -1, ruleIndex: idx})
+		}
+	} else {
+		// Enqueue catalog SCC units in topological order (tie-broken by unitID),
+		// followed by independent rules, then consumer rules.
+		for i := range shared.units {
+			workQueue = append(workQueue, poolWorkItem{sharedIndex: i, ruleIndex: -1})
+		}
+		for _, idx := range shared.independentRules {
+			workQueue = append(workQueue, poolWorkItem{sharedIndex: -1, ruleIndex: idx})
+		}
+		for _, idx := range shared.consumerRules {
+			workQueue = append(workQueue, poolWorkItem{sharedIndex: -1, ruleIndex: idx})
 		}
 	}
 	if workers > len(workQueue) {
@@ -731,7 +759,7 @@ func dispatchRuleJobs(ctx context.Context, jobs []*ruleRecord, producers produce
 					if sharedTimings != nil {
 						timing = &sharedTimings[item.sharedIndex]
 					}
-					runSharedJob(ctx, shared.jobs[item.sharedIndex], assembled, options, hooks, timing)
+					runCatalogUnit(ctx, shared.units[item.sharedIndex], assembled, options, hooks, timing)
 					continue
 				}
 				index := item.ruleIndex
@@ -740,19 +768,42 @@ func dispatchRuleJobs(ctx context.Context, jobs []*ruleRecord, producers produce
 				if jobTimings != nil {
 					jobTiming = &jobTimings[index]
 				}
-				var sharedInputs []consumerSharedInput
-				if deps := shared.consumerDeps[index]; len(deps) > 0 {
-					inputs, cancelled := awaitSharedInputs(ctx, deps)
-					if cancelled {
-						continue
+				func() {
+					cp, isConsumer := shared.consumerPlans[index]
+					if isConsumer {
+						defer func() {
+							for _, dep := range cp.heldDeps {
+								dep.releaseUser()
+							}
+						}()
 					}
-					sharedInputs = inputs
-				}
-				outcomes[index] = runPreparedRule(rule, assembled, options, hooks, jobTiming, sharedInputs)
-				rule.release()
+					defer rule.release()
+
+					var sharedInputs []consumerSharedInput
+					if isConsumer {
+						inputs, failedErr, cancelled := awaitConsumerInputs(ctx, cp)
+						if cancelled {
+							return
+						}
+						if failedErr != nil {
+							if jobTiming != nil {
+								jobTiming.Status = TimingStatusFailed
+								jobTiming.ElapsedUS = durationUSPtr(0)
+							}
+							outcomes[index] = ruleOutcome{
+								ruleID:      rule.metadata.ID,
+								diagnostics: []diagnostics.Diagnostic{errorDiagnostic(rule.metadata.ID, "evaluation", rule.metadata.Version, "", nil, failedErr.Error())},
+							}
+							return
+						}
+						sharedInputs = inputs
+					}
+					outcomes[index] = runPreparedRule(rule, assembled, options, hooks, jobTiming, sharedInputs)
+				}()
 			}
 		}()
 	}
+	dispatched := 0
 dispatch:
 	for _, item := range workQueue {
 		if err := ctx.Err(); err != nil {
@@ -762,6 +813,7 @@ dispatch:
 		case <-ctx.Done():
 			break dispatch
 		case workChan <- item:
+			dispatched++
 		}
 	}
 	close(workChan)
@@ -769,6 +821,23 @@ dispatch:
 		hooks.afterDispatch()
 	}
 	group.Wait()
+	for _, item := range workQueue[dispatched:] {
+		if item.sharedIndex >= 0 {
+			run := shared.units[item.sharedIndex]
+			for _, dep := range run.deps {
+				dep.releaseUser()
+			}
+			close(run.done)
+			continue
+		}
+		idx := item.ruleIndex
+		jobs[idx].release()
+		if cp, ok := shared.consumerPlans[idx]; ok {
+			for _, dep := range cp.heldDeps {
+				dep.releaseUser()
+			}
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		for _, rule := range jobs {
 			rule.release()
@@ -778,34 +847,30 @@ dispatch:
 	return outcomes, nil
 }
 
-func awaitSharedInputs(ctx context.Context, deps []*sharedJob) ([]consumerSharedInput, bool) {
-	failed := false
-	for _, sj := range deps {
-		select {
-		case <-sj.done:
-		case <-ctx.Done():
-			return nil, true
-		}
-		if ctx.Err() != nil {
-			return nil, true
-		}
-		if sj.err != nil || sj.result == nil {
-			failed = true
-		}
+func awaitConsumerInputs(ctx context.Context, cp consumerRulePlan) ([]consumerSharedInput, error, bool) {
+	_, minFailErr, cancelled := awaitCatalogDeps(ctx, cp.heldDeps)
+	if cancelled {
+		return nil, nil, true
 	}
-	if failed {
-		return nil, false
+	if minFailErr != nil {
+		return nil, minFailErr, false
 	}
-	inputs := make([]consumerSharedInput, 0, len(deps))
-	for _, sj := range deps {
+	inputs := make([]consumerSharedInput, 0, len(cp.transitiveDeps))
+	loadAll := len(cp.heldDeps) == len(cp.transitiveDeps)
+	for _, u := range cp.transitiveDeps {
+		var store factstore.ReadOnlyFactStore
+		if loadAll || slices.Contains(cp.heldDeps, u) {
+			store = u.loadStore()
+		}
 		inputs = append(inputs, consumerSharedInput{
-			id:         sj.id,
-			store:      sj.result.store,
-			predicates: sj.info.IdbPredicates,
-			counts:     sj.result.counts,
+			id:         u.unit.id,
+			store:      store,
+			predicates: u.unit.predSet,
+			counts:     u.counts,
+			recursive:  u.unit.recursive,
 		})
 	}
-	return inputs, false
+	return inputs, nil, false
 }
 
 func runPreparedRule(rule *ruleRecord, assembled composedFacts, options Config, hooks testHooks, jobTiming *RuleTiming, sharedInputs []consumerSharedInput) (outcome ruleOutcome) {

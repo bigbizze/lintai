@@ -223,7 +223,7 @@ func TestDeclarationMapReusesFilesAndSharedMap(t *testing.T) {
 	fs.mu.Lock()
 	fs.reads = make(map[string]int) // Count recovery, after program construction.
 	fs.mu.Unlock()
-	e := &extractor{workspaceRoot: root, host: host, program: program, declarations: make(map[string]*DeclarationFact), operations: semanticOperations{sourceRecovery: true}}
+	e := &extractor{workspaceRoot: root, host: host, program: program, declarations: make(map[string]*DeclarationFact), demand: DemandSourceRecovery}
 	firstDeclaration := first.Statements.Nodes[0]
 	if _, _, ok := e.collectDeclarationMetadata(firstDeclaration, nil, firstDeclaration.Name().Text(), false); !ok || e.declarationMaps != nil {
 		t.Fatal("declaration metadata registration performed map recovery")

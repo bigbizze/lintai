@@ -6,16 +6,18 @@ import (
 	"slices"
 	"time"
 
+	mangleanalysis "codeberg.org/TauCeti/mangle-go/analysis"
 	"codeberg.org/TauCeti/mangle-go/ast"
 	mangleengine "codeberg.org/TauCeti/mangle-go/engine"
 	"codeberg.org/TauCeti/mangle-go/factstore"
 )
 
 const (
-	TimingReportVersion = 1
+	TimingReportVersion = 2
 
 	TimingStatusCompleted = "completed"
 	TimingStatusFailed    = "failed"
+	TimingStatusSkipped   = "skipped"
 	TimingStatusCancelled = "cancelled"
 
 	TimingStrategyOriginal  = "original"
@@ -62,11 +64,13 @@ type StratumTiming struct {
 	ElapsedUS  *int64            `json:"elapsed_us"`
 	Strategy   string            `json:"strategy"`
 	SharedID   string            `json:"shared_id,omitempty"`
+	Recursive  bool              `json:"recursive"`
 }
 
-// SharedTiming records a shared producer-prelude computation.
+// SharedTiming records a shared catalog SCC computation.
 type SharedTiming struct {
 	ID         string            `json:"id"`
+	Status     string            `json:"status"`
 	Predicates []PredicateTiming `json:"predicates"`
 	Consumers  []string          `json:"consumers"`
 	Rows       int               `json:"rows"`
@@ -125,11 +129,11 @@ func (r *timingRecorder) initJobs(jobs []*ruleRecord) {
 	}
 }
 
-func (r *timingRecorder) initShared(jobs []*sharedJob) {
-	r.report.Shared = make([]SharedTiming, len(jobs))
-	for i, job := range jobs {
-		preds := make([]PredicateTiming, 0, len(job.info.IdbPredicates))
-		for sym := range job.info.IdbPredicates {
+func (r *timingRecorder) initShared(units []*catalogUnitRun) {
+	r.report.Shared = make([]SharedTiming, len(units))
+	for i, run := range units {
+		preds := make([]PredicateTiming, 0, len(run.unit.preds))
+		for _, sym := range run.unit.preds {
 			if sym.IsInternalPredicate() {
 				continue
 			}
@@ -139,12 +143,13 @@ func (r *timingRecorder) initShared(jobs []*sharedJob) {
 			})
 		}
 		sortPredicateTimings(preds)
-		consumers := slices.Clone(job.consumerIDs)
+		consumers := slices.Clone(run.consumerIDs)
 		if consumers == nil {
 			consumers = []string{}
 		}
 		r.report.Shared[i] = SharedTiming{
-			ID:         job.id,
+			ID:         run.unit.id,
+			Status:     TimingStatusCancelled,
 			Predicates: preds,
 			Consumers:  consumers,
 		}
@@ -179,8 +184,28 @@ func sortPredicateTimings(items []PredicateTiming) {
 	})
 }
 
-func buildMergedStrataTimings(meta []mergedStratumMeta, stats mangleengine.Stats, counts map[ast.PredicateSym]int, reorderedStrata map[int]bool) []StratumTiming {
-	localStrata := buildStrataTimings(stats, counts, reorderedStrata)
+func computeRecursiveStrata(info *mangleanalysis.ProgramInfo, strata []mangleanalysis.Nodeset, predToStratum map[ast.PredicateSym]int) map[int]bool {
+	rec := make(map[int]bool)
+	for idx, nodeset := range strata {
+		if len(nodeset) > 1 {
+			rec[idx] = true
+		}
+	}
+	if info == nil {
+		return rec
+	}
+	for _, clause := range info.Rules {
+		if isRecursiveClause(clause, predToStratum) {
+			if s, ok := predToStratum[clause.Head.Predicate]; ok {
+				rec[s] = true
+			}
+		}
+	}
+	return rec
+}
+
+func buildMergedStrataTimings(meta []mergedStratumMeta, stats mangleengine.Stats, counts map[ast.PredicateSym]int, reorderedStrata map[int]bool, recursiveStrata map[int]bool) []StratumTiming {
+	localStrata := buildStrataTimings(stats, counts, reorderedStrata, recursiveStrata)
 	strata := make([]StratumTiming, 0, len(meta))
 	for _, entry := range meta {
 		if entry.shared {
@@ -193,6 +218,7 @@ func buildMergedStrataTimings(meta []mergedStratumMeta, stats mangleengine.Stats
 				ElapsedUS:  nil,
 				Strategy:   TimingStrategyShared,
 				SharedID:   entry.sharedID,
+				Recursive:  entry.recursive,
 			})
 			continue
 		}
@@ -203,7 +229,7 @@ func buildMergedStrataTimings(meta []mergedStratumMeta, stats mangleengine.Stats
 	return strata
 }
 
-func buildStrataTimings(stats mangleengine.Stats, counts map[ast.PredicateSym]int, reorderedStrata map[int]bool) []StratumTiming {
+func buildStrataTimings(stats mangleengine.Stats, counts map[ast.PredicateSym]int, reorderedStrata map[int]bool, recursiveStrata map[int]bool) []StratumTiming {
 	strata := make([]StratumTiming, 0, len(stats.Strata))
 	for i, syms := range stats.Strata {
 		predicates := make([]PredicateTiming, 0, len(syms))
@@ -230,6 +256,7 @@ func buildStrataTimings(stats mangleengine.Stats, counts map[ast.PredicateSym]in
 			Predicates: predicates,
 			ElapsedUS:  elapsed,
 			Strategy:   strategy,
+			Recursive:  recursiveStrata[i],
 		})
 	}
 	return strata

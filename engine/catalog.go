@@ -51,6 +51,7 @@ type producerCatalog struct {
 	schemaDecls map[ast.PredicateSym]ast.Decl
 	namespaces  []string
 	identity    string
+	graph       *catalogGraph
 }
 
 // An interface holding a nil producer or generation pointer is non-nil.
@@ -138,7 +139,7 @@ func bindProducers(producers []backend.Producer) (producerCatalog, error) {
 	}
 	return producerCatalog{
 		entries: entries, sources: sourceUnits, schemaDecls: schemaDecls, namespaces: namespaces,
-		identity: identity,
+		identity: identity, graph: getOrBuildCatalogGraph(sourceUnits, schemaDecls, identity),
 	}, nil
 }
 

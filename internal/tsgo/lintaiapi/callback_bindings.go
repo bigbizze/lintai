@@ -284,12 +284,12 @@ func (e *extractor) recordParameterEscape(source callSource, value *ast.Node, si
 // recordArgumentBindings classifies each fixed runtime parameter slot of the
 // call edge target. Function arguments are registered as pending and bound
 // when walkFacts records their fn_ref.
-func (e *extractor) recordArgumentBindings(source callSource, node *ast.Node, site string, target *functionDescriptor) {
+func (e *extractor) recordArgumentBindings(source callSource, node *ast.Node, site string, target *functionDescriptor, fileState *fileWalkState) {
 	if target.node == nil || !(ast.IsCallExpression(node) || ast.IsNewExpression(node)) {
 		return
 	}
-	if e.operations.visits != nil {
-		e.operations.visits.argumentBindings++
+	if e.programState.visits != nil {
+		e.programState.visits.argumentBindings++
 	}
 	arguments := node.Arguments()
 	spread := slices.IndexFunc(arguments, ast.IsSpreadElement)
@@ -307,7 +307,7 @@ func (e *extractor) recordArgumentBindings(source callSource, node *ast.Node, si
 			continue
 		}
 		if position >= len(arguments) {
-			if e.operations.argumentBindings {
+			if e.demand.has(DemandArgumentBindings) {
 				e.argumentNone = append(e.argumentNone, ArgumentNone{Site: site, Index: position})
 			}
 			continue
@@ -315,7 +315,7 @@ func (e *extractor) recordArgumentBindings(source callSource, node *ast.Node, si
 		value := ast.SkipOuterExpressions(arguments[position], ast.OEKAll)
 		// Neither an absent value nor a parameter has a certain function
 		// target, so function bindings alone can skip these checks.
-		if e.operations.argumentBindings {
+		if e.demand.has(DemandArgumentBindings) {
 			if e.absentValue(value) {
 				e.argumentNone = append(e.argumentNone, ArgumentNone{Site: site, Index: position})
 				continue
@@ -325,14 +325,14 @@ func (e *extractor) recordArgumentBindings(source callSource, node *ast.Node, si
 				continue
 			}
 		}
-		if !e.operations.argumentFunctions {
+		if !e.demand.has(DemandArgumentFunctions) {
 			continue
 		}
 		if ast.IsFunctionExpressionOrArrowFunction(value) || ast.IsIdentifier(value) || ast.IsPropertyAccessExpression(value) {
-			if e.pendingArguments == nil {
-				e.pendingArguments = make(map[*ast.Node]argumentSlot)
+			if fileState.pendingArguments == nil {
+				fileState.pendingArguments = make(map[*ast.Node]argumentSlot)
 			}
-			e.pendingArguments[value] = argumentSlot{site: site, index: position}
+			fileState.pendingArguments[value] = argumentSlot{site: site, index: position}
 		}
 	}
 }

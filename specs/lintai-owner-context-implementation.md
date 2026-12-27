@@ -682,7 +682,7 @@ Keep documented rule source exactly equal to the fixture source checked by `cmd/
 
 Amend the active contracts in `specs/lintai-refactor-implementation-r6.md`: ownership/populations, ordinary versus correspondence declarations/locations/adjustments, calls, signatures, source links, validation cases and base/helper appendices. In particular, its old shared endpoint population is being changed by this work. Mark compiled-JavaScript retention as held work, not completed by metadata consolidation.
 
-Supersede contradictory active instructions in `specs/relation-examples-and-docs-cleanup.md` and `todo/semantic-call-provenance.md`. Update the current coverage report/inventory in `docs/followups`; preserve explicitly historical measurements as historical.
+Supersede contradictory active instructions in `specs/archive/relation-examples-and-docs-cleanup.md` and `todo/semantic-call-provenance.md`. Update the current coverage report/inventory in `docs/followups`; preserve explicitly historical measurements as historical.
 
 Add `docs/followups/multi-config-analysis.md` containing the following future-work record:
 

@@ -133,16 +133,26 @@ func buildFixture(repoRoot, workspace string) error {
 	if err := os.CopyFS(workspace, os.DirFS(fixture)); err != nil {
 		return err
 	}
-	sdk, err := os.ReadFile(filepath.Join(repoRoot, "packages", "sdk", "src", "index.ts"))
+	sdkDir := filepath.Join(workspace, "node_modules", "@lintai", "sdk")
+	if err := os.MkdirAll(sdkDir, 0o755); err != nil {
+		return err
+	}
+	sdkSources, err := os.ReadDir(filepath.Join(repoRoot, "packages", "sdk", "src"))
 	if err != nil {
 		return err
 	}
-	sdkPath := filepath.Join(workspace, "node_modules", "@lintai", "sdk", "index.ts")
-	if err := os.MkdirAll(filepath.Dir(sdkPath), 0o755); err != nil {
-		return err
-	}
-	if err := os.WriteFile(sdkPath, sdk, 0o644); err != nil {
-		return err
+	for _, entry := range sdkSources {
+		name := entry.Name()
+		if entry.IsDir() || filepath.Ext(name) != ".ts" || strings.HasSuffix(name, ".test.ts") {
+			continue
+		}
+		source, err := os.ReadFile(filepath.Join(repoRoot, "packages", "sdk", "src", name))
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(sdkDir, name), source, 0o644); err != nil {
+			return err
+		}
 	}
 	config := "[rules]\nentries = [\"lintai-rules/external-boundary.ts\"]\n"
 	if err := os.WriteFile(filepath.Join(workspace, "lintai.toml"), []byte(config), 0o644); err != nil {
