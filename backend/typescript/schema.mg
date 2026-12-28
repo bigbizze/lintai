@@ -1016,6 +1016,21 @@ Decl type_param_name(Type, Name)
     arg(Name, "Name")
   ].
 
+Decl type_index(Type, KeyType, ValueType)
+  descr [
+    extensional(),
+    doc("Index signature key and value types of an expanded object."),
+    arg(Type, "Type"),
+    arg_role(Type, "entity"),
+    arg_report_support(Type, "optional"),
+    arg(KeyType, "KeyType"),
+    arg_role(KeyType, "entity"),
+    arg_report_support(KeyType, "optional"),
+    arg(ValueType, "ValueType"),
+    arg_role(ValueType, "entity"),
+    arg_report_support(ValueType, "optional")
+  ].
+
 Decl type_prop(Type, Name, PropertyType)
   descr [
     extensional(),

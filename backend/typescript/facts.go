@@ -540,6 +540,9 @@ func (b *projection) typeFacts(item lintaiapi.TypeFact) error {
 	if item.ParamName != "" {
 		b.output.Add(b.relations["type_param_name"], id, str(item.ParamName))
 	}
+	for _, idx := range item.Indexes {
+		b.output.Add(b.relations["type_index"], id, str(idx.Key), str(idx.Value))
+	}
 	for _, prop := range item.Props {
 		b.output.Add(b.relations["type_prop"], id, str(prop.Name), str(prop.Type))
 		if prop.Optional {

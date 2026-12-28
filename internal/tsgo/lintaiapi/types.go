@@ -93,6 +93,11 @@ type TypeProp struct {
 	Visibility string
 }
 
+// TypeIndex links a represented index signature to its key and value types.
+type TypeIndex struct {
+	Key, Value string
+}
+
 // TypeFact is one type entity. Its ID is derived from the canonical key of
 // the type, so the same type has the same ID in every config group and in
 // every run. The fields that refer to other types hold their IDs.
@@ -113,6 +118,7 @@ type TypeFact struct {
 	Literal    *TypeLiteral
 	ParamName  string
 	Props      []TypeProp
+	Indexes    []TypeIndex
 	SigParams  []string
 	SigMarks   []string
 	SigReturns string
@@ -231,11 +237,14 @@ func (e *extractor) typeDisplay(t *checker.Type, enclosing *ast.Node) string {
 }
 
 func (s *typeShape) children() []*checker.Type {
-	result := make([]*checker.Type, 0, len(s.args)+len(s.members)+len(s.props)+len(s.sigParams)+1)
+	result := make([]*checker.Type, 0, len(s.args)+len(s.members)+len(s.props)+2*len(s.indexInfos)+len(s.sigParams)+1)
 	result = append(result, s.args...)
 	result = append(result, s.members...)
 	for _, prop := range s.props {
 		result = append(result, prop.t)
+	}
+	for _, info := range s.indexInfos {
+		result = append(result, info.KeyType(), info.ValueType())
 	}
 	if s.kind == TypeKindFunction {
 		result = append(result, s.sigParams...)
@@ -293,6 +302,16 @@ func (e *extractor) newTypeFact(t *checker.Type, id string, display string) *Typ
 	for _, prop := range shape.props {
 		fact.Props = append(fact.Props, TypeProp{Name: prop.name, Type: e.typeID(prop.t), Optional: prop.optional, Readonly: prop.readonly, Visibility: prop.visibility})
 	}
+	for _, info := range shape.indexInfos {
+		fact.Indexes = append(fact.Indexes, TypeIndex{Key: e.typeID(info.KeyType()), Value: e.typeID(info.ValueType())})
+	}
+	slices.SortFunc(fact.Indexes, func(a, b TypeIndex) int {
+		if a.Key != b.Key {
+			return strings.Compare(a.Key, b.Key)
+		}
+		return strings.Compare(a.Value, b.Value)
+	})
+	fact.Indexes = slices.Compact(fact.Indexes)
 	if shape.kind == TypeKindFunction {
 		for _, param := range shape.sigParams {
 			fact.SigParams = append(fact.SigParams, e.typeID(param))
@@ -842,7 +861,7 @@ func (e *extractor) anonymousObjectShape(shape *typeShape, t *checker.Type) {
 	shape.callSigs = calls
 	shape.ctorSigs = constructs
 	shape.indexInfos = indexInfos
-	if len(calls) > 0 || len(constructs) > 0 || len(indexInfos) > 0 {
+	if len(calls) > 0 || len(constructs) > 0 {
 		shape.incomplete = append(shape.incomplete, IncompleteSignatures)
 	}
 }
@@ -906,9 +925,9 @@ func (e *extractor) classOrInterfaceShape(shape *typeShape, t *checker.Type, tar
 	case methods:
 		shape.incomplete = append(shape.incomplete, IncompleteMethodsOmitted)
 	}
+	shape.indexInfos = e.checker.GetIndexInfosOfType(t)
 	if len(e.checker.GetSignaturesOfType(t, checker.SignatureKindCall)) > 0 ||
-		len(e.checker.GetSignaturesOfType(t, checker.SignatureKindConstruct)) > 0 ||
-		len(e.checker.GetIndexInfosOfType(t)) > 0 {
+		len(e.checker.GetSignaturesOfType(t, checker.SignatureKindConstruct)) > 0 {
 		shape.incomplete = append(shape.incomplete, IncompleteSignatures)
 	}
 }

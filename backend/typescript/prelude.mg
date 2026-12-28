@@ -102,6 +102,8 @@ module_calls_package(File, Pkg) :- site(Site, File), external_call(Site, /packag
 Decl type_child(Type, Child).
 type_child(T, C) :- type_arg(T, _, C).
 type_child(T, C) :- type_member(T, C).
+type_child(T, C) :- type_index(T, C, _).
+type_child(T, C) :- type_index(T, _, C).
 type_child(T, C) :- type_prop(T, _, C).
 type_child(T, C) :- type_sig_param(T, _, C).
 type_child(T, C) :- type_sig_returns(T, C).
@@ -110,6 +112,8 @@ type_prop_hidden(T, N) :- type_prop_visibility(T, N, _).
 Decl type_child_public(Type, Child).
 type_child_public(T, C) :- type_arg(T, _, C).
 type_child_public(T, C) :- type_member(T, C).
+type_child_public(T, C) :- type_index(T, C, _).
+type_child_public(T, C) :- type_index(T, _, C).
 type_child_public(T, C) :- type_prop(T, N, C), !type_prop_hidden(T, N).
 type_child_public(T, C) :- type_sig_param(T, _, C).
 type_child_public(T, C) :- type_sig_returns(T, C).
