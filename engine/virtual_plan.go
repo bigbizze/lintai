@@ -107,7 +107,7 @@ func recognizeOneVirtualClosure(
 	}
 
 	unit := graph.predToUnit[sym]
-	if unit == nil || unit.info == nil {
+	if unit == nil {
 		return 0, false
 	}
 	if _, hasDep := dependedOn[unit.id]; hasDep {
@@ -135,7 +135,7 @@ func recognizeOneVirtualClosure(
 	var dir virtualClosureOrientation
 
 	for _, clause := range unit.info.Rules {
-		if clause.Head.Predicate != sym || clause.Transform != nil || clause.HeadTime != nil || len(clause.Head.Args) != 2 {
+		if len(clause.Head.Args) != 2 {
 			return 0, false
 		}
 		h0, ok0 := nonWildcardVar(clause.Head.Args[0])
@@ -147,7 +147,7 @@ func recognizeOneVirtualClosure(
 		switch len(clause.Premises) {
 		case 1:
 			edgeAtom, ok := clause.Premises[0].(ast.Atom)
-			if !ok || len(edgeAtom.Args) != 2 {
+			if !ok {
 				return 0, false
 			}
 			if _, expected := edgeSet[edgeAtom.Predicate]; !expected {
@@ -166,7 +166,7 @@ func recognizeOneVirtualClosure(
 		case 2:
 			p0, okP0 := clause.Premises[0].(ast.Atom)
 			p1, okP1 := clause.Premises[1].(ast.Atom)
-			if !okP0 || !okP1 || len(p0.Args) != 2 || len(p1.Args) != 2 {
+			if !okP0 || !okP1 {
 				return 0, false
 			}
 			var recAtom, edgeAtom ast.Atom
@@ -212,10 +212,6 @@ func recognizeOneVirtualClosure(
 		default:
 			return 0, false
 		}
-	}
-
-	if !hasDir || len(baseSeen) != len(edgeSet) || len(recSeen) != len(edgeSet) {
-		return 0, false
 	}
 
 	return dir, true
@@ -434,8 +430,8 @@ func checkPremisesWrittenOrder(
 }
 
 // endpointBinding records the first premise that binds an endpoint and, when it
-// is known, the estimated number of rows of that premise after its constant
-// arguments filter it.
+// is known, the estimated number of rows of that premise after its constant and
+// already bound arguments filter it.
 type endpointBinding struct {
 	premise int
 	rows    int64
@@ -445,8 +441,8 @@ type endpointBinding struct {
 // planMembershipSearch chooses, for each virtual closure, the endpoint that
 // membership lookups search from. One search from the endpoint with fewer
 // distinct values can answer every row of a rule, while a choice made per lookup
-// can start one search per row. Closures whose uses disagree or have no
-// preference keep membershipByDegree.
+// can start one search per row. Closures whose uses disagree, or for which no
+// use has a preference, keep membershipByDegree.
 func planMembershipSearch(
 	info *mangleanalysis.ProgramInfo,
 	virtualPreds map[ast.PredicateSym]struct{},
@@ -472,22 +468,33 @@ func planMembershipSearch(
 					choices[atom.Predicate] = choice
 				}
 			}
+			count, known := knownCounts[atom.Predicate]
+			if positive && known && count == 0 {
+				// Evaluation never reaches the premises after an empty relation.
+				break
+			}
+			boundArgs := 0
+			for _, arg := range atom.Args {
+				if isEndpointBound(arg, bound) {
+					boundArgs++
+				}
+			}
+			binding := endpointBinding{premise: idx, rows: estimateScaledCost(count, boundArgs), known: known}
+			if equality, ok := premise.(ast.Eq); ok {
+				if left, leftBound := bindingOf(equality.Left, bindings); leftBound {
+					binding = left
+				} else if right, rightBound := bindingOf(equality.Right, bindings); rightBound {
+					binding = right
+				}
+			}
 			if positive && isOrdinaryRelationalAtom(atom, info) {
 				addAtomBoundVars(atom, bound)
 			} else {
 				advanceBoundThroughBarrier(premise, info, bound)
 			}
-			count, known := knownCounts[atom.Predicate]
-			constants := 0
-			for _, arg := range atom.Args {
-				if _, isConstant := arg.(ast.Constant); isConstant {
-					constants++
-				}
-			}
-			rows := estimateScaledCost(count, constants)
 			for variable := range bound {
 				if _, seen := bindings[variable]; !seen {
-					bindings[variable] = endpointBinding{premise: idx, rows: rows, known: known}
+					bindings[variable] = binding
 				}
 			}
 		}
@@ -516,11 +523,21 @@ func chooseMembershipSearch(atom ast.Atom, bindings map[ast.Variable]endpointBin
 }
 
 // bindingOf ranks a constant before every variable: it has one value and is
-// bound before the first premise.
+// bound before the first premise. An expression is bound with the last of its
+// variables, and its number of values is unknown.
 func bindingOf(term ast.BaseTerm, bindings map[ast.Variable]endpointBinding) (endpointBinding, bool) {
 	if variable, ok := term.(ast.Variable); ok {
 		binding, found := bindings[variable]
 		return binding, found
 	}
-	return endpointBinding{premise: -1, known: true}, true
+	binding := endpointBinding{premise: -1, known: true}
+	for _, variable := range termNonWildcardVars(term) {
+		operand, found := bindings[variable]
+		if !found {
+			return endpointBinding{}, false
+		}
+		binding.premise = max(binding.premise, operand.premise)
+		binding.known = false
+	}
+	return binding, true
 }

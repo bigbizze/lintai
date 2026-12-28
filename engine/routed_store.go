@@ -211,21 +211,13 @@ func (r routedReadSet) storeWithReadOverlay(writable factstore.FactStore, overla
 			store.readOverlay[pred] = src
 		}
 	}
-	var missing ast.PredicateSym
-	hasMissing := false
 	for pred, rel := range r.readOnly {
 		if rel.store != nil {
 			continue
 		}
 		if _, bound := store.readOverlay[pred]; !bound {
-			if !hasMissing || comparePredicateSym(pred, missing) < 0 {
-				missing = pred
-				hasMissing = true
-			}
+			return nil, fmt.Errorf("virtual predicate %s has no bound view", pred)
 		}
-	}
-	if hasMissing {
-		return nil, fmt.Errorf("virtual predicate %s has no bound view", missing)
 	}
 	return store, nil
 }

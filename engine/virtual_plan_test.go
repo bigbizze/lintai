@@ -414,6 +414,7 @@ func TestPlanMembershipSearch(t *testing.T) {
 		{Symbol: "node", Arity: 1}: 100,
 		{Symbol: "pair", Arity: 2}: 5,
 		{Symbol: "kind", Arity: 2}: 200,
+		{Symbol: "none", Arity: 1}: 0,
 	}
 	cases := []struct {
 		name string
@@ -426,18 +427,31 @@ func TestPlanMembershipSearch(t *testing.T) {
 		{"unknown_count_uses_earlier_premise", `out(B) :- derived(A), node(B), !reach(A, B).`, membershipFromSource},
 		{"constant_target_beats_known_source", `out(A) :- root(A), reach(A, "x").`, membershipFromTarget},
 		{"constant_filter_reduces_estimate", `out(A) :- node(A), kind(B, "x"), !reach(A, B).`, membershipFromTarget},
+		{"bound_variable_reduces_estimate", `out(A) :- root(S), kind(S, B), node(A), !reach(A, B).`, membershipFromTarget},
+		{"expression_is_bound_with_its_variables", `out(A) :- root(A), derived(B), reach(A, fn:string:concat(B, "x")).`, membershipFromSource},
+		{"equality_with_constant", `out(B) :- node(B), A = "r", !reach(A, B).`, membershipFromSource},
+		{"equality_keeps_estimate_of_other_side", `out(B) :- node(B), root(A), X = A, !reach(X, B).`, membershipFromSource},
 		{"both_from_one_premise_uses_degree", `out(A) :- pair(A, B), reach(A, B).`, membershipByDegree},
 		{"conflicting_uses_use_degree", `
 			out(B) :- root(A), node(B), !reach(A, B).
 			out(A) :- root(B), node(A), !reach(A, B).
 			out(B) :- root(A), node(B), reach(A, B).
 		`, membershipByDegree},
+		{"use_without_preference_does_not_vote", `
+			out(A) :- pair(A, B), reach(A, B).
+			out(B) :- root(A), node(B), !reach(A, B).
+		`, membershipFromSource},
+		{"use_after_empty_relation_does_not_vote", `
+			out(B) :- root(A), node(B), !reach(A, B).
+			out(A) :- none(S), root(B), node(A), !reach(A, B).
+		`, membershipFromSource},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			info, _, _ := analyzeSnippet(t, `
 				Decl root(A) descr [extensional()].
 				Decl node(A) descr [extensional()].
+				Decl none(A) descr [extensional()].
 				Decl pair(A, B) descr [extensional()].
 				Decl kind(A, K) descr [extensional()].
 				Decl reach(A, B) descr [extensional()].

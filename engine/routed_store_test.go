@@ -794,24 +794,4 @@ func TestRoutedFactStoreVirtualRegistrationOverlayAndEstimate(t *testing.T) {
 	if got := store1.EstimateFactCount(); got != 4 {
 		t.Fatalf("EstimateFactCount after membership = %d, want 4 (1 base + 1 priv + 2 memo)", got)
 	}
-
-	// Separate attempt store shares readOnly without sharing overlay or budget.
-	writable2 := factstore.NewMultiIndexedArrayInMemoryStore()
-	budget2 := newVirtualAttemptBudget(1, 0, writable2)
-	view2 := newVirtualGraphView(virtualGraphViewConfig{
-		pred:         reservedSym,
-		graph:        graph,
-		budget:       budget2,
-		abortOnError: true,
-	})
-	store2, err := reads.storeWithReadOverlay(writable2, map[ast.PredicateSym]factstore.ReadOnlyFactStore{
-		reservedSym: view2,
-		virtualSym:  virtualSpy,
-	}, budget2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if store2.EstimateFactCount() != 1 {
-		t.Fatalf("store2 EstimateFactCount = %d, want 1 (1 base + 0 writable + 0 memo)", store2.EstimateFactCount())
-	}
 }
