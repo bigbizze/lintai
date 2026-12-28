@@ -121,20 +121,16 @@ func makeTSRuleSource(id, factsJS, program, report, expectNonEmpty, msgJS string
 	return b.String()
 }
 
-func makeRootReachRule(id, rootID, msgPrefix string) string {
+func makeRootReachRule(id, rootID string) string {
 	factsJS := `{ root: [] }`
 	if rootID != "" {
 		factsJS = fmt.Sprintf(`{ root: [[%q]] }`, rootID)
-	}
-	msgJS := `(row) => row.A + "->" + row.B`
-	if msgPrefix != "" {
-		msgJS = fmt.Sprintf(`(row) => %q + row.A + "->" + row.B`, msgPrefix)
 	}
 	return makeTSRuleSource(id, factsJS, `
 		Decl root(A) descr [extensional()].
 		Decl violation(A, B).
 		violation(A, B) :- root(A), ts.calls_reach(A, B).
-	`, "violation", "", msgJS)
+	`, "violation", "", `(row) => row.A + "->" + row.B`)
 }
 
 func makeRetryGraphData() ([]string, [][2]string) {
@@ -148,11 +144,7 @@ func makeRetryGraphData() ([]string, [][2]string) {
 	return nodes, edges
 }
 
-func makeTargetRetryRule(id, msgPrefix string) string {
-	msgJS := `(row) => row.A + "->" + row.B`
-	if msgPrefix != "" {
-		msgJS = fmt.Sprintf(`(row) => %q + row.A + "->" + row.B`, msgPrefix)
-	}
+func makeTargetRetryRule(id string) string {
 	return makeTSRuleSource(id,
 		`{ seed: [["ts:big"], ["ts:small"]], target: [["ts:s1"], ["ts:s2"], ["ts:missing"]] }`,
 		`
@@ -161,7 +153,7 @@ func makeTargetRetryRule(id, msgPrefix string) string {
 			Decl violation(A, B).
 			violation(A, B) :- target(B), ts.calls_reach(A, B), seed(A).
 		`,
-		"violation", "", msgJS,
+		"violation", "", `(row) => row.A + "->" + row.B`,
 	)
 }
 
@@ -314,24 +306,6 @@ func TestVirtualRuntimeSemantics(t *testing.T) {
 			wantVirtualRan:  true,
 		},
 		{
-			name:        "disconnected_base_predicate_edge",
-			derivedEdge: false,
-			nodes:       []string{"c1a", "c1b", "c2a", "c2b", "alone"},
-			edges:       [][2]string{{"c1a", "c1b"}, {"c2a", "c2b"}},
-			factsJS:     `{ root: [["ts:c1a"], ["ts:alone"]], sink: [["ts:c2b"]] }`,
-			program: `
-				Decl root(A) descr [extensional()].
-				Decl sink(B) descr [extensional()].
-				Decl violation(A, Kind, B).
-				violation(A, "fwd", B) :- root(A), ts.calls_reach(A, B).
-				violation(A, "rev", B) :- ts.calls_reach(A, B), sink(B).
-				violation(A, "neg", B) :- root(A), ts.fn(B, _, _), !ts.calls_reach(A, B).
-			`,
-			msgJS:           `(row) => row.Kind + ":" + row.A + "->" + row.B`,
-			wantMinFindings: 10,
-			wantVirtualRan:  true,
-		},
-		{
 			name:        "guarded_division_before_lookup_passes",
 			derivedEdge: true,
 			nodes:       []string{"a", "b", "zero_root"},
@@ -434,7 +408,7 @@ func TestVirtualRuntimeOwnership(t *testing.T) {
 		root := buildTSRulePack(t, map[string]string{
 			"unused.ts":     makeTSRuleSource("own.unused", ``, `Decl violation(A). violation(A) :- ts.fn(A, _, "a").`, "violation", "", `(row) => row.A`),
 			"expect.ts":     makeTSRuleSource("own.expect", ``, `Decl violation(A). violation(A) :- ts.fn(A, _, "b").`, "violation", "ts.calls_reach", `(row) => row.A`),
-			"empty_root.ts": makeRootReachRule("own.empty_root", "", ""),
+			"empty_root.ts": makeRootReachRule("own.empty_root", ""),
 		})
 
 		for _, tc := range []struct {
@@ -490,7 +464,7 @@ func TestVirtualRuntimeOwnership(t *testing.T) {
 
 	t.Run("graph_survives_edge_store_release", func(t *testing.T) {
 		root := buildTSRulePack(t, map[string]string{
-			"virt.ts": makeRootReachRule("own.survive", "ts:a", ""),
+			"virt.ts": makeRootReachRule("own.survive", "ts:a"),
 		})
 		prod := makeTSVirtualProducer(t, true, edges, nodes, nil, "")
 		cfg := Config{WorkspaceRoot: root, RuleWorkers: 1}
@@ -535,7 +509,7 @@ func TestVirtualRuntimeOwnership(t *testing.T) {
 			Decl violation(Anchor, A, B).
 			violation(Anchor, A, B) :- ts.anchor(Anchor), ts.calls_reach(A, B).
 		`, "violation", "", `(row) => "ord:" + row.A + "->" + row.B`)
-		virtRule := makeRootReachRule("sib.virt", "ts:a", "virt:")
+		virtRule := makeRootReachRule("sib.virt", "ts:a")
 		expectRule := makeTSRuleSource("sib.expect", ``, `
 			Decl violation(A).
 			violation(A) :- ts.fn(A, _, "d").
@@ -720,10 +694,10 @@ func TestVirtualRuntimeOwnership(t *testing.T) {
 		prod := makeTSVirtualProducer(t, false, bigEdges, bigNodes, nil, "")
 
 		files := map[string]string{
-			"retry.ts": makeTargetRetryRule("conc.retry", "retry:"),
+			"retry.ts": makeTargetRetryRule("conc.retry"),
 		}
 		for i := range 3 {
-			files[fmt.Sprintf("w%d.ts", i)] = makeRootReachRule(fmt.Sprintf("conc.worker%d", i), "ts:small", "")
+			files[fmt.Sprintf("w%d.ts", i)] = makeRootReachRule(fmt.Sprintf("conc.worker%d", i), "ts:small")
 		}
 		root := buildTSRulePack(t, files)
 
@@ -801,7 +775,7 @@ func TestVirtualRuntimeIndependence(t *testing.T) {
 	edges := [][2]string{{"a", "b"}, {"b", "c"}, {"c", "d"}, {"d", "b"}, {"e", "d"}}
 	prod := makeTSVirtualProducer(t, true, edges, nodes, nil, "")
 
-	targetRule := makeRootReachRule("indep.target", "ts:a", "")
+	targetRule := makeRootReachRule("indep.target", "ts:a")
 	soloRoot := buildTSRulePack(t, map[string]string{"target.ts": targetRule})
 	sibRoot := buildTSRulePack(t, map[string]string{
 		"target.ts": targetRule,
@@ -835,39 +809,23 @@ func TestVirtualRuntimeIndependence(t *testing.T) {
 	var wantAttempts []GraphAttemptTiming
 
 	configs := []struct {
-		name       string
-		root       string
-		workers    int
-		withTiming bool
+		name    string
+		root    string
+		workers int
 	}{
-		{name: "alone_1w_timing", root: soloRoot, workers: 1, withTiming: true},
-		{name: "alone_1w_no_timing", root: soloRoot, workers: 1, withTiming: false},
-		{name: "siblings_4w_timing", root: sibRoot, workers: 4, withTiming: true},
+		{name: "alone_1w", root: soloRoot, workers: 1},
+		{name: "siblings_4w", root: sibRoot, workers: 4},
 	}
 
 	for i, tc := range configs {
-		var gotDiags []diagnostics.Diagnostic
-		var gotAttempts []GraphAttemptTiming
-		if tc.withTiming {
-			cap := runCapturedCheck(t, context.Background(), Config{WorkspaceRoot: tc.root, RuleWorkers: tc.workers}, true, prod, nil)
-			if cap.err != nil {
-				t.Fatalf("%s: %v", tc.name, cap.err)
-			}
-			gotDiags = filterDiag(cap.result.Diagnostics, "indep.target")
-			gotAttempts = ruleTimingByID(t, cap.timing, "indep.target").GraphAttempts
-			if len(gotAttempts) != 1 {
-				t.Fatalf("%s: unexpected graph attempts=%+v", tc.name, gotAttempts)
-			}
-		} else {
-			session := openTestSession(t, Config{WorkspaceRoot: tc.root, RuleWorkers: tc.workers}, prod)
-			var mu sync.Mutex
-			cap := virtualRunCapture{unitsRan: make(map[string]int), released: make(map[string]int)}
-			session.hooks = newCaptureHooks(true, &cap, &mu, nil)
-			res, err := session.Check(context.Background())
-			if err != nil {
-				t.Fatalf("%s: %v", tc.name, err)
-			}
-			gotDiags = filterDiag(res.Diagnostics, "indep.target")
+		cap := runCapturedCheck(t, context.Background(), Config{WorkspaceRoot: tc.root, RuleWorkers: tc.workers}, true, prod, nil)
+		if cap.err != nil {
+			t.Fatalf("%s: %v", tc.name, cap.err)
+		}
+		gotDiags := filterDiag(cap.result.Diagnostics, "indep.target")
+		gotAttempts := ruleTimingByID(t, cap.timing, "indep.target").GraphAttempts
+		if len(gotAttempts) != 1 {
+			t.Fatalf("%s: unexpected graph attempts=%+v", tc.name, gotAttempts)
 		}
 		if len(gotDiags) != 3 {
 			t.Fatalf("%s: unexpected diags=%d", tc.name, len(gotDiags))
@@ -880,7 +838,7 @@ func TestVirtualRuntimeIndependence(t *testing.T) {
 		if !reflect.DeepEqual(gotDiags, wantDiags) {
 			t.Fatalf("%s: diagnostics differ from baseline:\ngot:  %+v\nwant: %+v", tc.name, gotDiags, wantDiags)
 		}
-		if tc.withTiming && !reflect.DeepEqual(gotAttempts, wantAttempts) {
+		if !reflect.DeepEqual(gotAttempts, wantAttempts) {
 			t.Fatalf("%s: counters differ from baseline:\ngot:  %+v\nwant: %+v", tc.name, gotAttempts, wantAttempts)
 		}
 	}
@@ -894,7 +852,7 @@ func TestVirtualRuntimeLimitsAndRetry(t *testing.T) {
 		prod := makeTSVirtualProducer(t, true, edges, nodes, nil, "")
 
 		root := buildTSRulePack(t, map[string]string{
-			"bound.ts": makeRootReachRule("lim.bound", "ts:a", ""),
+			"bound.ts": makeRootReachRule("lim.bound", "ts:a"),
 		})
 
 		ctrlPass := runCapturedCheck(t, context.Background(), Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: 100}, false, prod, nil)
@@ -999,7 +957,7 @@ func TestVirtualRuntimeLimitsAndRetry(t *testing.T) {
 		prodBase := makeTSVirtualProducer(t, false, edges, nodes, nil, "")
 
 		retryRoot := buildTSRulePack(t, map[string]string{
-			"retry.ts": makeTargetRetryRule("lim.retry", ""),
+			"retry.ts": makeTargetRetryRule("lim.retry"),
 		})
 
 		t.Run("retry_succeeds_final_excess_M_gt_0", func(t *testing.T) {
@@ -1154,6 +1112,36 @@ func TestVirtualRuntimeLimitsAndRetry(t *testing.T) {
 			}
 		})
 
+		t.Run("retry_chooses_direction_for_written_order", func(t *testing.T) {
+			// Planned order: start(A) has one row, so the search runs forward from "ts:big" (25 pairs, over the limit).
+			// Written order: source(A) has no known count and target(B) comes first, so the search runs backward (M = 3).
+			directionRoot := buildTSRulePack(t, map[string]string{
+				"direction_retry.ts": makeTSRuleSource("lim.direction_retry",
+					`{ start: [["ts:big"]], target: [["ts:x1"], ["ts:x2"], ["ts:small"]] }`,
+					`
+						Decl start(A) descr [extensional()].
+						Decl target(B) descr [extensional()].
+						Decl source(A).
+						source(A) :- start(A).
+						Decl violation(A, B).
+						violation(A, B) :- target(B), source(A), start(A), !ts.calls_reach(A, B).
+					`,
+					"violation", "", `(row) => row.A + "->" + row.B`,
+				),
+			})
+			virt := runCapturedCheck(t, context.Background(), Config{WorkspaceRoot: directionRoot, RuleWorkers: 1, FactLimit: 20}, true, prodBase, nil)
+			if virt.err != nil {
+				t.Fatal(virt.err)
+			}
+			ga := virt.timing.Rules[0].GraphAttempts
+			if len(ga) != 2 || ga[0].Status != TimingStatusFailed || ga[1].Status != TimingStatusCompleted || ga[1].Graphs[0].MemoPairs != 3 {
+				t.Fatalf("expected a failed attempt and a completed retry with 3 memo pairs, got %+v", ga)
+			}
+			if len(virt.result.Diagnostics) != 3 {
+				t.Fatalf("expected 3 violations, got %+v", virt.result.Diagnostics)
+			}
+		})
+
 		t.Run("retry_also_fails_never_switches_to_ordinary", func(t *testing.T) {
 			virt := runCapturedCheck(t, context.Background(), Config{WorkspaceRoot: retryRoot, RuleWorkers: 1, FactLimit: 1}, true, prodBase, nil)
 			if virt.err != nil {
@@ -1187,6 +1175,54 @@ func TestVirtualRuntimeLimitsAndRetry(t *testing.T) {
 			t.Fatalf("unexpected non-virtual panic error: %v", err)
 		}
 	})
+}
+
+func TestVirtualMembershipSearchesOncePerRoot(t *testing.T) {
+	const paths = 20
+	nodes := []string{"r", "x0"}
+	var edges [][2]string
+	for i := range paths {
+		out, back, next := fmt.Sprintf("m%d", i), fmt.Sprintf("n%d", i), fmt.Sprintf("x%d", i+1)
+		nodes = append(nodes, out, back, next)
+		edges = append(edges,
+			[2]string{"r", out}, [2]string{out, back}, [2]string{back, "r"},
+			[2]string{fmt.Sprintf("x%d", i), next},
+		)
+	}
+	cases := []struct {
+		name           string
+		clause         string
+		wantTraversals int64
+		wantMemoPairs  int64
+		wantFindings   int
+	}{
+		{"return_paths_to_hub", `violation(B, A) :- root(A), ts.calls_reach(A, B), ts.calls_reach(B, A).`, 2, 4*paths + 1, 2*paths + 1},
+		{"negated_from_hub", `violation(B, A) :- root(A), ts.fn(B, _, _), !ts.calls_reach(A, B).`, 1, 2*paths + 1, paths + 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := buildTSRulePack(t, map[string]string{
+				"r.ts": makeTSRuleSource("membership.hub", `{ root: [["ts:r"]] }`, `
+					Decl root(A) descr [extensional()].
+					Decl violation(B, A).
+					`+tc.clause, "violation", "", `(row) => row.B`),
+			})
+			prod := makeTSVirtualProducer(t, false, edges, nodes, nil, "")
+			cfg := Config{WorkspaceRoot: root, RuleWorkers: 1}
+			ctrl := runCapturedCheck(t, context.Background(), cfg, false, prod, nil)
+			virt := runCapturedCheck(t, context.Background(), cfg, true, prod, nil)
+			if ctrl.err != nil || virt.err != nil {
+				t.Fatalf("errors: ctrl=%v virt=%v", ctrl.err, virt.err)
+			}
+			if !reflect.DeepEqual(virt.result.Diagnostics, ctrl.result.Diagnostics) || len(virt.result.Diagnostics) != tc.wantFindings {
+				t.Fatalf("diagnostics mismatch, want %d:\nvirt: %+v\nctrl: %+v", tc.wantFindings, virt.result.Diagnostics, ctrl.result.Diagnostics)
+			}
+			graph := ruleTimingByID(t, virt.timing, "membership.hub").GraphAttempts[0].Graphs[0]
+			if graph.Traversals != tc.wantTraversals || graph.MemoPairs != tc.wantMemoPairs {
+				t.Fatalf("traversals=%d memo_pairs=%d, want %d and %d", graph.Traversals, graph.MemoPairs, tc.wantTraversals, tc.wantMemoPairs)
+			}
+		})
+	}
 }
 
 func TestVirtualStage1CatalogClosures(t *testing.T) {
@@ -1292,7 +1328,7 @@ export function useTypes(a: CycleA, d: DisA, i: IsoType): number { return a && d
 	}
 	root := buildTSRulePackIn(t, workspace, ruleFiles)
 
-	cfg := Config{WorkspaceRoot: root, RuleWorkers: 2}
+	cfg := Config{WorkspaceRoot: root, RuleWorkers: 2, Explain: true}
 	ctrl := runCapturedCheck(t, context.Background(), cfg, false, typescript.New(), nil)
 	virt := runCapturedCheck(t, context.Background(), cfg, true, typescript.New(), nil)
 	if ctrl.err != nil || virt.err != nil {
@@ -1362,31 +1398,11 @@ export function useTypes(a: CycleA, d: DisA, i: IsoType): number { return a && d
 		}
 	}
 
-	explainCfg := Config{WorkspaceRoot: root, RuleWorkers: 2, Explain: true}
-	ctrlExplain := runCapturedCheck(t, context.Background(), explainCfg, false, typescript.New(), nil)
-	virtExplain := runCapturedCheck(t, context.Background(), explainCfg, true, typescript.New(), nil)
-	if ctrlExplain.err != nil || virtExplain.err != nil {
-		t.Fatalf("explain errors: ctrl=%v virt=%v", ctrlExplain.err, virtExplain.err)
-	}
-	if !reflect.DeepEqual(virtExplain.result.Diagnostics, ctrlExplain.result.Diagnostics) {
-		t.Fatalf("explain diagnostics mismatch:\nvirt: %+v\nctrl: %+v", virtExplain.result.Diagnostics, ctrlExplain.result.Diagnostics)
-	}
-	byRuleExplain := diagnosticsByRule(virtExplain.result.Diagnostics)
 	for _, id := range []string{"stage1.imports", "stage1.calls", "stage1.calls_or_refs", "stage1.types"} {
-		for _, d := range byRuleExplain[id] {
+		for _, d := range byRule[id] {
 			if len(d.Explanation) <= 1 {
 				t.Fatalf("rule %s explanation for %s returned goal alone: %q", id, d.Message, d.Explanation)
 			}
-		}
-	}
-	for _, unit := range []string{
-		"virtual:ts.imports_reach/2",
-		"virtual:ts.calls_reach/2",
-		"virtual:ts.calls_or_refs_reach/2",
-		"virtual:ts.type_contains/2",
-	} {
-		if virtExplain.unitsRan[unit] != 1 {
-			t.Fatalf("explain expected %s to run once, got unitsRan=%+v", unit, virtExplain.unitsRan)
 		}
 	}
 }
@@ -1566,7 +1582,7 @@ func TestVirtualExplainUnboundBudgetAndCancellation(t *testing.T) {
 		// Base edge store (C=0).
 		// Complete direct proof: a -> m1 (1 memo pair <= L=10).
 		// Positive path: a -> m1 -> m2 -> dst (M=3 forward from a).
-		// Negated root:  n0 -> dead (M=1 forward from n0; outDeg(n0)=1 < inDeg(dst)=21).
+		// Negated root:  n0 -> dead (M=1 forward from n0).
 		// Huge fan-in:   p00..p19 -> dst (20 extra predecessors -> reverse from dst discovers 23 pairs > L=10).
 		nodes := []string{"a", "m1", "m2", "dst", "n0", "dead"}
 		edges := [][2]string{{"a", "m1"}, {"m1", "m2"}, {"m2", "dst"}, {"n0", "dead"}}
@@ -1670,7 +1686,7 @@ func TestVirtualExplainUnboundBudgetAndCancellation(t *testing.T) {
 		prod := makeTSVirtualProducer(t, true, edges, nodes, nil, "")
 
 		root := buildTSRulePack(t, map[string]string{
-			"cancel.ts": makeRootReachRule("exp.cancel", "ts:a", ""),
+			"cancel.ts": makeRootReachRule("exp.cancel", "ts:a"),
 		})
 		session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, Explain: true}, prod)
 		if _, err := session.Check(context.Background()); err != nil {

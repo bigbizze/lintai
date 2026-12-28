@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"cmp"
+
 	mangleanalysis "codeberg.org/TauCeti/mangle-go/analysis"
 	"codeberg.org/TauCeti/mangle-go/ast"
 	"codeberg.org/TauCeti/mangle-go/builtin"
@@ -71,31 +73,15 @@ var orderIndependentReducers = map[string]struct{}{
 }
 
 func recognizeVirtualClosures(graph *catalogGraph, specs []virtualClosureSpec) map[ast.PredicateSym]virtualClosureOrientation {
-	if graph == nil || len(graph.units) == 0 || len(specs) == 0 {
-		return nil
-	}
-
 	dependedOn := make(map[string]struct{})
 	for _, u := range graph.units {
-		if u == nil {
-			continue
-		}
 		for _, depID := range u.unitDeps {
-			if depID != u.id {
-				dependedOn[depID] = struct{}{}
-			}
+			dependedOn[depID] = struct{}{}
 		}
 	}
 
 	orientations := make(map[ast.PredicateSym]virtualClosureOrientation)
-	seenSpec := make(map[ast.PredicateSym]struct{}, len(specs))
-
 	for _, spec := range specs {
-		if _, dup := seenSpec[spec.symbol]; dup {
-			continue
-		}
-		seenSpec[spec.symbol] = struct{}{}
-
 		dir, ok := recognizeOneVirtualClosure(graph, dependedOn, spec)
 		if !ok {
 			continue
@@ -115,23 +101,13 @@ func recognizeOneVirtualClosure(
 	spec virtualClosureSpec,
 ) (virtualClosureOrientation, bool) {
 	sym := spec.symbol
-	if sym.Arity != 2 || len(spec.edges) == 0 {
-		return 0, false
-	}
-
 	edgeSet := make(map[ast.PredicateSym]struct{}, len(spec.edges))
 	for _, edge := range spec.edges {
-		if edge.Arity != 2 || edge == sym {
-			return 0, false
-		}
-		if _, dup := edgeSet[edge]; dup {
-			return 0, false
-		}
 		edgeSet[edge] = struct{}{}
 	}
 
 	unit := graph.predToUnit[sym]
-	if unit == nil || unit.info == nil {
+	if unit == nil {
 		return 0, false
 	}
 	if _, hasDep := dependedOn[unit.id]; hasDep {
@@ -159,7 +135,7 @@ func recognizeOneVirtualClosure(
 	var dir virtualClosureOrientation
 
 	for _, clause := range unit.info.Rules {
-		if clause.Head.Predicate != sym || clause.Transform != nil || clause.HeadTime != nil || len(clause.Head.Args) != 2 {
+		if len(clause.Head.Args) != 2 {
 			return 0, false
 		}
 		h0, ok0 := nonWildcardVar(clause.Head.Args[0])
@@ -171,7 +147,7 @@ func recognizeOneVirtualClosure(
 		switch len(clause.Premises) {
 		case 1:
 			edgeAtom, ok := clause.Premises[0].(ast.Atom)
-			if !ok || len(edgeAtom.Args) != 2 {
+			if !ok {
 				return 0, false
 			}
 			if _, expected := edgeSet[edgeAtom.Predicate]; !expected {
@@ -190,7 +166,7 @@ func recognizeOneVirtualClosure(
 		case 2:
 			p0, okP0 := clause.Premises[0].(ast.Atom)
 			p1, okP1 := clause.Premises[1].(ast.Atom)
-			if !okP0 || !okP1 || len(p0.Args) != 2 || len(p1.Args) != 2 {
+			if !okP0 || !okP1 {
 				return 0, false
 			}
 			var recAtom, edgeAtom ast.Atom
@@ -238,10 +214,6 @@ func recognizeOneVirtualClosure(
 		}
 	}
 
-	if !hasDir || len(baseSeen) != len(edgeSet) || len(recSeen) != len(edgeSet) {
-		return 0, false
-	}
-
 	return dir, true
 }
 
@@ -252,10 +224,6 @@ func selectVirtualClosures(
 	expectSyms []ast.PredicateSym,
 	eligible map[ast.PredicateSym]virtualClosureOrientation,
 ) map[ast.PredicateSym]struct{} {
-	if info == nil || len(eligible) == 0 {
-		return nil
-	}
-
 	reported := make(map[ast.PredicateSym]struct{}, len(reportDecls))
 	for _, decl := range reportDecls {
 		reported[decl.DeclaredAtom.Predicate] = struct{}{}
@@ -459,4 +427,117 @@ func checkPremisesWrittenOrder(
 			advanceBoundThroughBarrier(p, info, bound)
 		}
 	}
+}
+
+// endpointBinding records the first premise that binds an endpoint and, when it
+// is known, the estimated number of rows of that premise after its constant and
+// already bound arguments filter it.
+type endpointBinding struct {
+	premise int
+	rows    int64
+	known   bool
+}
+
+// planMembershipSearch chooses, for each virtual closure, the endpoint that
+// membership lookups search from. One search from the endpoint with fewer
+// distinct values can answer every row of a rule, while a choice made per lookup
+// can start one search per row. Closures whose uses disagree, or for which no
+// use has a preference, keep membershipByDegree.
+func planMembershipSearch(
+	info *mangleanalysis.ProgramInfo,
+	virtualPreds map[ast.PredicateSym]struct{},
+	knownCounts map[ast.PredicateSym]int,
+) map[ast.PredicateSym]membershipSearch {
+	choices := make(map[ast.PredicateSym]membershipSearch, len(virtualPreds))
+	for _, clause := range info.Rules {
+		if !clauseReferencesAny(clause, virtualPreds) {
+			continue
+		}
+		bound := make(map[ast.Variable]struct{})
+		bindings := make(map[ast.Variable]endpointBinding)
+		for idx, premise := range clause.Premises {
+			atom, positive := premise.(ast.Atom)
+			if negated, ok := premise.(ast.NegAtom); ok {
+				atom = negated.Atom
+			}
+			if _, isVirtual := virtualPreds[atom.Predicate]; isVirtual {
+				if choice := chooseMembershipSearch(atom, bindings); choice != membershipByDegree {
+					if previous, seen := choices[atom.Predicate]; seen && previous != choice {
+						choice = membershipByDegree
+					}
+					choices[atom.Predicate] = choice
+				}
+			}
+			count, known := knownCounts[atom.Predicate]
+			if positive && known && count == 0 {
+				// Evaluation never reaches the premises after an empty relation.
+				break
+			}
+			boundArgs := 0
+			for _, arg := range atom.Args {
+				if isEndpointBound(arg, bound) {
+					boundArgs++
+				}
+			}
+			binding := endpointBinding{premise: idx, rows: estimateScaledCost(count, boundArgs), known: known}
+			if equality, ok := premise.(ast.Eq); ok {
+				if left, leftBound := bindingOf(equality.Left, bindings); leftBound {
+					binding = left
+				} else if right, rightBound := bindingOf(equality.Right, bindings); rightBound {
+					binding = right
+				}
+			}
+			if positive && isOrdinaryRelationalAtom(atom, info) {
+				addAtomBoundVars(atom, bound)
+			} else {
+				advanceBoundThroughBarrier(premise, info, bound)
+			}
+			for variable := range bound {
+				if _, seen := bindings[variable]; !seen {
+					bindings[variable] = binding
+				}
+			}
+		}
+	}
+	return choices
+}
+
+func chooseMembershipSearch(atom ast.Atom, bindings map[ast.Variable]endpointBinding) membershipSearch {
+	source, sourceBound := bindingOf(atom.Args[0], bindings)
+	target, targetBound := bindingOf(atom.Args[1], bindings)
+	if !sourceBound || !targetBound {
+		return membershipByDegree
+	}
+	order := cmp.Compare(source.premise, target.premise)
+	if source.known && target.known && source.rows != target.rows {
+		order = cmp.Compare(source.rows, target.rows)
+	}
+	switch {
+	case order < 0:
+		return membershipFromSource
+	case order > 0:
+		return membershipFromTarget
+	default:
+		return membershipByDegree
+	}
+}
+
+// bindingOf ranks a constant before every variable: it has one value and is
+// bound before the first premise. An expression is bound with the last of its
+// variables, and its number of values is unknown.
+func bindingOf(term ast.BaseTerm, bindings map[ast.Variable]endpointBinding) (endpointBinding, bool) {
+	if variable, ok := term.(ast.Variable); ok {
+		binding, found := bindings[variable]
+		return binding, found
+	}
+	binding := endpointBinding{premise: -1, known: true}
+	for _, variable := range termNonWildcardVars(term) {
+		operand, found := bindings[variable]
+		if !found {
+			return endpointBinding{}, false
+		}
+		binding.premise = max(binding.premise, operand.premise)
+		binding.known = false
+	}
+	return binding, true
 }

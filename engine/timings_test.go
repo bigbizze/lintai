@@ -418,7 +418,7 @@ func TestTimingV3VirtualAndOrdinaryJSONShape(t *testing.T) {
 			Decl violation(A, B).
 			violation(A, B) :- ts.calls(A, B).
 		`, "violation", "", `(row) => row.A + "->" + row.B`),
-		"virt.ts": makeRootReachRule("v3.virtual", "ts:a", ""),
+		"virt.ts": makeRootReachRule("v3.virtual", "ts:a"),
 	})
 
 	session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1}, prod)

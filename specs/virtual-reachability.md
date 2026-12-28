@@ -136,10 +136,15 @@ strategies after a traversal error.
 | Neither bound | Iterate distinct sources in stable order and enumerate forward |
 
 For membership, reject a missing outgoing source or incoming target immediately.
-For two runtime constants the store has no clause context. Choose the search
-direction first using the smaller starting degree, breaking ties in favor of
-reverse for right recursion and forward for left recursion, independent of hash
-iteration. Check only that direction's completed search (not the opposite
+The store has no clause context for two runtime constants, so choose the search
+direction per rule and closure from the premise order of the attempt, before its
+first lookup, and again for the written order on a retry. For each use, positive
+or negated, with both endpoints bound, a constant endpoint wins, then the
+endpoint whose binding premise has the smaller known row estimate, then the
+endpoint bound by the earlier premise. A use with no preference does not vote.
+When uses of a closure disagree, or no use has a preference, choose per lookup using the smaller starting degree, breaking
+ties in favor of reverse for right recursion and forward for left recursion.
+Check only that direction's completed search (not the opposite
 direction or the pair memo) before adjacency and traversal, so the set of
 charged pairs depends only on the set of lookups and not on probe order. On a
 direct hit account for the pair once. Test the reverse check in
@@ -189,7 +194,7 @@ ranking in candidate selection before the mixed known/unknown count shortcut
 in `pickNextCandidate`. Consider the connected component of potential binders
 so a selective two-hop binder can win. Prefer cheap ordinary indexed filters
 to uncached graph searches at equal connectivity. Retain stable written-order ties and avoid unrelated cross products.
-In a clause with a graph lookup, treat an atom whose arguments are all constants as fully bound,
+In a premise segment with a positive graph lookup, treat an atom whose arguments are all constants as fully bound,
 so that it runs once before traversals and unrelated scans.
 Do not assume a bound endpoint always makes traversal cheap.
 
