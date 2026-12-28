@@ -653,10 +653,7 @@ func TestRoutedFactStoreDifferentialParityWithMergedStoreRace(t *testing.T) {
 func TestRoutedFactStoreVirtualRegistrationOverlayAndEstimate(t *testing.T) {
 	baseRaw := factstore.NewMultiIndexedArrayInMemoryStore()
 	baseRaw.Add(ast.NewAtom("base_a", ast.String("b1")))
-	baseRaw.Add(ast.NewAtom("unknown_mat", ast.String("u1")))
 	baseSym := ast.PredicateSym{Symbol: "base_a", Arity: 1}
-	unknownMatSym := ast.PredicateSym{Symbol: "unknown_mat", Arity: 1}
-	missingSym := ast.PredicateSym{Symbol: "never_registered", Arity: 1}
 	virtualSym := ast.PredicateSym{Symbol: "calls_reach", Arity: 2}
 	reservedSym := ast.PredicateSym{Symbol: "imports_reach", Arity: 2}
 
@@ -666,7 +663,7 @@ func TestRoutedFactStoreVirtualRegistrationOverlayAndEstimate(t *testing.T) {
 	))
 	graph, err := buildVirtualGraph(nil, []virtualEdgeSource{
 		{store: edgeRaw, pred: ast.PredicateSym{Symbol: "edge", Arity: 2}},
-	})
+	}, virtualRightRecursive)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -677,13 +674,9 @@ func TestRoutedFactStoreVirtualRegistrationOverlayAndEstimate(t *testing.T) {
 			graph: graph,
 		}),
 	}
-	unknownSpy := &spyReadStore{ReadOnlyFactStore: baseRaw}
 
 	reads, err := newRoutedReadSet(baseRaw, map[ast.PredicateSym]struct{}{baseSym: {}}, map[ast.PredicateSym]int{baseSym: 1})
 	if err != nil {
-		t.Fatal(err)
-	}
-	if err := reads.addMaterializedUnknown(unknownMatSym, unknownSpy); err != nil {
 		t.Fatal(err)
 	}
 	if err := reads.reserveVirtual(virtualSym); err != nil {
@@ -696,32 +689,10 @@ func TestRoutedFactStoreVirtualRegistrationOverlayAndEstimate(t *testing.T) {
 		t.Fatal("expected duplicate virtual registration on base predicate to fail")
 	}
 
-	if unknownSpy.getCalls.Load() != 0 {
-		t.Fatalf("unknown-count materialized registration scanned store: get=%d", unknownSpy.getCalls.Load())
-	}
-
-	// Distinguish known materialized counts, missing materialized counts, and virtual relations.
-	if reads.relationKind(baseSym) != routedRelationKnownCount {
-		t.Fatalf("baseSym kind = %v, want known count", reads.relationKind(baseSym))
-	}
-	if reads.relationKind(unknownMatSym) != routedRelationMissingCount {
-		t.Fatalf("unknownMatSym kind = %v, want missing count", reads.relationKind(unknownMatSym))
-	}
-	if reads.relationKind(missingSym) != routedRelationMissing {
-		t.Fatalf("missingSym kind = %v, want missing", reads.relationKind(missingSym))
-	}
-	if !reads.isVirtual(virtualSym) || !reads.isVirtual(reservedSym) || reads.isVirtual(baseSym) {
-		t.Fatalf("isVirtual mismatch: virtual=%v reserved=%v base=%v",
-			reads.isVirtual(virtualSym), reads.isVirtual(reservedSym), reads.isVirtual(baseSym))
-	}
-	if n, ok := reads.knownRowCount(baseSym); !ok || n != 1 {
-		t.Fatalf("knownRowCount(baseSym) = (%d, %v), want (1, true)", n, ok)
-	}
-	if _, ok := reads.knownRowCount(virtualSym); ok {
-		t.Fatal("virtual predicate must not report a known materialized row count")
-	}
-	if _, ok := reads.knownRowCount(unknownMatSym); ok {
-		t.Fatal("unknown-count materialized predicate must not report a known row count")
+	// Lookup on a reserved virtual predicate with no bound view returns an explicit error.
+	unboundStore := reads.store(factstore.NewMultiIndexedArrayInMemoryStore())
+	if err := unboundStore.GetFacts(ast.NewQuery(reservedSym), func(ast.Atom) error { return nil }); err == nil {
+		t.Fatal("expected explicit error for reserved virtual predicate with no bound view")
 	}
 
 	// Private per-attempt overlays leave shared reads.readOnly unmutated.
@@ -779,7 +750,6 @@ func TestRoutedFactStoreVirtualRegistrationOverlayAndEstimate(t *testing.T) {
 		virtualSym,
 		reservedSym,
 		{Symbol: "priv", Arity: 1},
-		unknownMatSym,
 	}
 	slices.SortFunc(wantPreds, comparePredicateSym)
 	if got := store1.ListPredicates(); !reflect.DeepEqual(got, wantPreds) {

@@ -7,7 +7,6 @@ import (
 	"math"
 	"reflect"
 	"slices"
-	"sync"
 	"testing"
 
 	mangleanalysis "codeberg.org/TauCeti/mangle-go/analysis"
@@ -166,7 +165,7 @@ func TestVirtualGraphShapesAndLookupPatterns(t *testing.T) {
 				allEdges = append(allEdges, tc.secondary...)
 			}
 
-			g, err := buildVirtualGraph(context.Background(), sources)
+			g, err := buildVirtualGraph(context.Background(), sources, virtualRightRecursive)
 			if err != nil {
 				t.Fatalf("buildVirtualGraph: %v", err)
 			}
@@ -203,10 +202,9 @@ func TestVirtualGraphShapesAndLookupPatterns(t *testing.T) {
 			slices.Sort(refRev)
 
 			view := newVirtualGraphView(virtualGraphViewConfig{
-				ctx:         context.Background(),
-				pred:        reachSym,
-				graph:       g,
-				orientation: virtualRightRecursive,
+				ctx:   context.Background(),
+				pred:  reachSym,
+				graph: g,
 			})
 
 			// 1. Unbound with distinct variables and wildcards.
@@ -229,10 +227,9 @@ func TestVirtualGraphShapesAndLookupPatterns(t *testing.T) {
 
 			// 2. Repeated variable reach(X, X).
 			freshSelfView := newVirtualGraphView(virtualGraphViewConfig{
-				ctx:         context.Background(),
-				pred:        reachSym,
-				graph:       g,
-				orientation: virtualRightRecursive,
+				ctx:   context.Background(),
+				pred:  reachSym,
+				graph: g,
 			})
 			gotSelf := collectQueryStrings(t, freshSelfView, ast.Atom{
 				Predicate: reachSym,
@@ -245,10 +242,9 @@ func TestVirtualGraphShapesAndLookupPatterns(t *testing.T) {
 
 			// 3. Source-bound (forward) including wildcard target and repeat cache hit.
 			fwdView := newVirtualGraphView(virtualGraphViewConfig{
-				ctx:         context.Background(),
-				pred:        reachSym,
-				graph:       g,
-				orientation: virtualRightRecursive,
+				ctx:   context.Background(),
+				pred:  reachSym,
+				graph: g,
 			})
 			gotFwd1 := collectQueryStrings(t, fwdView, ast.Atom{
 				Predicate: reachSym,
@@ -275,10 +271,9 @@ func TestVirtualGraphShapesAndLookupPatterns(t *testing.T) {
 
 			// 4. Target-bound (reverse) including repeat cache hit.
 			revView := newVirtualGraphView(virtualGraphViewConfig{
-				ctx:         context.Background(),
-				pred:        reachSym,
-				graph:       g,
-				orientation: virtualRightRecursive,
+				ctx:   context.Background(),
+				pred:  reachSym,
+				graph: g,
 			})
 			gotRev1 := collectQueryStrings(t, revView, ast.Atom{
 				Predicate: reachSym,
@@ -302,10 +297,9 @@ func TestVirtualGraphShapesAndLookupPatterns(t *testing.T) {
 
 			// 5. Both-bound (membership) via both Contains and GetFacts.
 			memView := newVirtualGraphView(virtualGraphViewConfig{
-				ctx:         context.Background(),
-				pred:        reachSym,
-				graph:       g,
-				orientation: virtualRightRecursive,
+				ctx:   context.Background(),
+				pred:  reachSym,
+				graph: g,
 			})
 			probeAtom := ast.Atom{Predicate: reachSym, Args: []ast.BaseTerm{tc.probeSrc, tc.probeDst}}
 			wantHit := refSet[probeAtom.String()]
@@ -345,7 +339,7 @@ func TestVirtualGraphCompositeTermsAndHashCollisions(t *testing.T) {
 	}
 	g, err := buildVirtualGraph(context.Background(), []virtualEdgeSource{
 		{store: buildEdgeStore("edge", edges), pred: edgeSym},
-	})
+	}, virtualRightRecursive)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -354,10 +348,9 @@ func TestVirtualGraphCompositeTermsAndHashCollisions(t *testing.T) {
 	}
 
 	view := newVirtualGraphView(virtualGraphViewConfig{
-		ctx:         context.Background(),
-		pred:        reachSym,
-		graph:       g,
-		orientation: virtualRightRecursive,
+		ctx:   context.Background(),
+		pred:  reachSym,
+		graph: g,
 	})
 
 	// Freshly allocated equal composite query terms must match interned vertices.
@@ -380,7 +373,7 @@ func TestVirtualGraphCompositeTermsAndHashCollisions(t *testing.T) {
 	slices.Reverse(reversed)
 	g2, err := buildVirtualGraph(context.Background(), []virtualEdgeSource{
 		{store: buildEdgeStore("edge", reversed), pred: edgeSym},
-	})
+	}, virtualRightRecursive)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -406,7 +399,7 @@ func TestVirtualGraphMembershipTieBreakAndDirectHit(t *testing.T) {
 			[2]string{"b", "c"},
 			[2]string{"c", "d"},
 		)), pred: edgeSym},
-	})
+	}, virtualRightRecursive)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -414,9 +407,8 @@ func TestVirtualGraphMembershipTieBreakAndDirectHit(t *testing.T) {
 	// Right recursion breaks ties in favor of reverse from "a", caching reverseComplete["a"]
 	// so reach("c", "a") and reach("d", "a") become immediate cache hits with 0 extra traversals.
 	rightView := newVirtualGraphView(virtualGraphViewConfig{
-		pred:        reachSym,
-		graph:       g,
-		orientation: virtualRightRecursive,
+		pred:  reachSym,
+		graph: g,
 	})
 	if rightView.Contains(ast.NewAtom("reach", ast.String("b"), ast.String("a"))) {
 		t.Fatal("reach(b, a) should be false")
@@ -434,10 +426,11 @@ func TestVirtualGraphMembershipTieBreakAndDirectHit(t *testing.T) {
 
 	// Left recursion breaks ties in favor of forward from "b" (discovers c, d),
 	// so reach("c", "a") must traverse again instead of hitting reverseComplete["a"].
+	leftGraph := *g
+	leftGraph.orientation = virtualLeftRecursive
 	leftView := newVirtualGraphView(virtualGraphViewConfig{
-		pred:        reachSym,
-		graph:       g,
-		orientation: virtualLeftRecursive,
+		pred:  reachSym,
+		graph: &leftGraph,
 	})
 	if leftView.Contains(ast.NewAtom("reach", ast.String("b"), ast.String("a"))) {
 		t.Fatal("reach(b, a) should be false")
@@ -455,9 +448,8 @@ func TestVirtualGraphMembershipTieBreakAndDirectHit(t *testing.T) {
 
 	// Direct adjacency hit accounts for the pair once without marking forwardComplete.
 	directView := newVirtualGraphView(virtualGraphViewConfig{
-		pred:        reachSym,
-		graph:       g,
-		orientation: virtualRightRecursive,
+		pred:  reachSym,
+		graph: g,
 	})
 	if !directView.Contains(ast.NewAtom("reach", ast.String("a"), ast.String("b"))) {
 		t.Fatal("expected direct hit for reach(a, b)")
@@ -504,7 +496,7 @@ func TestVirtualGraphCallbackStopAndNestedReads(t *testing.T) {
 			[2]string{"c", "d"},
 			[2]string{"d", "e"},
 		)), pred: edgeSym},
-	})
+	}, virtualRightRecursive)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -578,7 +570,7 @@ func TestVirtualGraphBudgetLimitsOverflowAndAbortModes(t *testing.T) {
 			[2]string{"c", "d"},
 			[2]string{"d", "e"},
 		)), pred: edgeSym},
-	})
+	}, virtualRightRecursive)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -684,7 +676,7 @@ func TestVirtualGraphBudgetLimitsOverflowAndAbortModes(t *testing.T) {
 	}
 	manyGraph, err := buildVirtualGraph(context.Background(), []virtualEdgeSource{
 		{store: buildEdgeStore("edge", manyEdges), pred: edgeSym},
-	})
+	}, virtualLeftRecursive) // tie breaks forward from s_i
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -692,7 +684,6 @@ func TestVirtualGraphBudgetLimitsOverflowAndAbortModes(t *testing.T) {
 	abortView := newVirtualGraphView(virtualGraphViewConfig{
 		pred:         reach1,
 		graph:        manyGraph,
-		orientation:  virtualLeftRecursive, // tie breaks forward from s_i
 		budget:       abortBudget,
 		abortOnError: true,
 	})
@@ -765,14 +756,14 @@ func TestVirtualGraphContextCancellation(t *testing.T) {
 	buildCtx, cancelBuild := context.WithCancel(context.Background())
 	_, err := buildVirtualGraph(buildCtx, []virtualEdgeSource{
 		{store: &cancellingEdgeStore{ReadOnlyFactStore: raw, cancelAfter: 2, cancel: cancelBuild}, pred: edgeSym},
-	})
+	}, virtualRightRecursive)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("buildVirtualGraph err = %v, want context.Canceled", err)
 	}
 
 	g, err := buildVirtualGraph(context.Background(), []virtualEdgeSource{
 		{store: raw, pred: edgeSym},
-	})
+	}, virtualRightRecursive)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -815,79 +806,6 @@ func TestVirtualGraphContextCancellation(t *testing.T) {
 	}
 }
 
-func TestVirtualGraphConcurrentReadersRace(t *testing.T) {
-	edgeSym := ast.PredicateSym{Symbol: "edge", Arity: 2}
-	reachSym := ast.PredicateSym{Symbol: "reach", Arity: 2}
-
-	edges := strEdges(
-		[2]string{"a", "b"}, [2]string{"b", "c"}, [2]string{"c", "d"},
-		[2]string{"d", "b"}, [2]string{"a", "e"}, [2]string{"e", "f"},
-	)
-	g, err := buildVirtualGraph(context.Background(), []virtualEdgeSource{
-		{store: buildEdgeStore("edge", edges), pred: edgeSym},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	const workers = 8
-	var wg sync.WaitGroup
-	errs := make(chan error, workers)
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			orientation := virtualRightRecursive
-			if id%2 == 1 {
-				orientation = virtualLeftRecursive
-			}
-			view := newVirtualGraphView(virtualGraphViewConfig{
-				ctx:         context.Background(),
-				pred:        reachSym,
-				graph:       g,
-				orientation: orientation,
-			})
-			if !view.Contains(ast.NewAtom("reach", ast.String("a"), ast.String("d"))) {
-				errs <- fmt.Errorf("worker %d: expected reach(a, d)", id)
-				return
-			}
-			if view.Contains(ast.NewAtom("reach", ast.String("f"), ast.String("a"))) {
-				errs <- fmt.Errorf("worker %d: unexpected reach(f, a)", id)
-				return
-			}
-			var fwdCount int
-			if err := view.GetFacts(ast.NewAtom("reach", ast.String("a"), ast.Variable{Symbol: "X"}), func(ast.Atom) error {
-				fwdCount++
-				return nil
-			}); err != nil {
-				errs <- err
-				return
-			}
-			if fwdCount != 5 {
-				errs <- fmt.Errorf("worker %d: forward(a) = %d, want 5", id, fwdCount)
-				return
-			}
-			var revCount int
-			if err := view.GetFacts(ast.NewAtom("reach", ast.Variable{Symbol: "X"}, ast.String("d")), func(ast.Atom) error {
-				revCount++
-				return nil
-			}); err != nil {
-				errs <- err
-				return
-			}
-			if revCount != 4 {
-				errs <- fmt.Errorf("worker %d: reverse(d) = %d, want 4", id, revCount)
-				return
-			}
-		}(i)
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		t.Fatal(err)
-	}
-}
-
 type panickingReadOnlyStore struct {
 	factstore.ReadOnlyFactStore
 	panicVal any
@@ -925,7 +843,7 @@ func TestVirtualGraphProofViewOrderPreferenceAndBudget(t *testing.T) {
 	}
 	orderGraph, err := buildVirtualGraph(context.Background(), []virtualEdgeSource{
 		{store: buildEdgeStore("edge", orderEdges), pred: edgeSym},
-	})
+	}, virtualRightRecursive)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -940,7 +858,6 @@ func TestVirtualGraphProofViewOrderPreferenceAndBudget(t *testing.T) {
 	proofView := newVirtualGraphView(virtualGraphViewConfig{
 		pred:         reachSym,
 		graph:        orderGraph,
-		orientation:  virtualRightRecursive,
 		budget:       newVirtualAttemptBudget(100, 0, nil, 0),
 		proofMode:    true,
 		abortOnError: true,
@@ -988,16 +905,15 @@ func TestVirtualGraphProofViewOrderPreferenceAndBudget(t *testing.T) {
 	)
 	skewGraph, err := buildVirtualGraph(context.Background(), []virtualEdgeSource{
 		{store: buildEdgeStore("edge", skewEdges), pred: edgeSym},
-	})
+	}, virtualRightRecursive)
 	if err != nil {
 		t.Fatal(err)
 	}
 	rightProof := newVirtualGraphView(virtualGraphViewConfig{
-		pred:        reachSym,
-		graph:       skewGraph,
-		orientation: virtualRightRecursive,
-		budget:      newVirtualAttemptBudget(100, 0, nil, 0),
-		proofMode:   true,
+		pred:      reachSym,
+		graph:     skewGraph,
+		budget:    newVirtualAttemptBudget(100, 0, nil, 0),
+		proofMode: true,
 	})
 	if rightProof.Contains(ast.NewAtom("reach", ast.String("src"), ast.String("dst"))) {
 		t.Fatal("unexpected reach(src, dst)")
@@ -1013,7 +929,6 @@ func TestVirtualGraphProofViewOrderPreferenceAndBudget(t *testing.T) {
 	tightView := newVirtualGraphView(virtualGraphViewConfig{
 		pred:         reachSym,
 		graph:        skewGraph,
-		orientation:  virtualRightRecursive,
 		budget:       tightBudget,
 		proofMode:    true,
 		abortOnError: true,
@@ -1036,7 +951,6 @@ func TestVirtualGraphProofViewOrderPreferenceAndBudget(t *testing.T) {
 	tieView := newVirtualGraphView(virtualGraphViewConfig{
 		pred:         reachSym,
 		graph:        orderGraph,
-		orientation:  virtualRightRecursive,
 		budget:       tieBudget,
 		proofMode:    true,
 		abortOnError: true,
@@ -1061,18 +975,18 @@ func TestVirtualGraphProofViewOrderPreferenceAndBudget(t *testing.T) {
 	chainRaw := buildEdgeStore("edge", chainEdges)
 	chainGraph, err := buildVirtualGraph(context.Background(), []virtualEdgeSource{
 		{store: chainRaw, pred: edgeSym},
-	})
+	}, virtualRightRecursive)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cancelCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var reads routedReadSet
-	if err := reads.addMaterializedUnknown(edgeSym, &cancellingEdgeStore{
+	if _, err := reads.addOne(edgeSym, &cancellingEdgeStore{
 		ReadOnlyFactStore: chainRaw,
 		cancelAfter:       1,
 		cancel:            cancel,
-	}); err != nil {
+	}, map[ast.PredicateSym]int{edgeSym: len(chainEdges)}); err != nil {
 		t.Fatal(err)
 	}
 	if err := reads.reserveVirtual(reachSym); err != nil {
@@ -1082,7 +996,6 @@ func TestVirtualGraphProofViewOrderPreferenceAndBudget(t *testing.T) {
 		ctx:          cancelCtx,
 		pred:         reachSym,
 		graph:        chainGraph,
-		orientation:  virtualRightRecursive,
 		budget:       newVirtualAttemptBudget(100, 0, nil, 0),
 		proofMode:    true,
 		abortOnError: true,

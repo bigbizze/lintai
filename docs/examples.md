@@ -729,7 +729,7 @@ Caveats:
 
 ## 16. Reachability without a closure
 
-Bounded lookups of the virtual TypeScript catalog closures run on demand rather than computing all pairs, while unbound uses and private all-pairs closures still store up to O(nodes^2) pairs (see [Execution model and caveats](api.md#execution-model-and-caveats)). Even with virtual lookups, propagating a property needs far fewer rows than keeping all endpoint pairs. Do not write a private all-pairs closure and filter it afterward:
+Private all-pairs closures and materialized catalog closures store up to O(nodes^2) pairs (see [Execution model and caveats](api.md#execution-model-and-caveats) and [Performance: avoid all-pairs closures](rule-design.md#performance-avoid-all-pairs-closures)). Do not write a private all-pairs closure and filter it afterward:
 
 ```
 Decl my_reach(A, B).
@@ -748,7 +748,7 @@ reaches_target(Fn) :- my_target(Fn).
 reaches_target(Fn) :- ts.calls(Fn, Callee), reaches_target(Callee).
 ```
 
-The second form also includes `Fn` when `Fn` is a target; require one edge first (`ts.calls(Fn, Callee), reaches_target(Callee)`) to exclude 0-step hits. Use `reachesFrom`, `reachesTarget`, or `typeReaches` for propagation, and see [Performance: avoid all-pairs closures](rule-design.md#performance-avoid-all-pairs-closures) for guidance. The prelude predicates `owner_reaches_ambient`, `owner_reaches_ambient_strict`, `owner_reaches_unresolved`, `module_reaches_ambient`, and `type_reaches_incomplete` use this backward form.
+The second form also includes `Fn` when `Fn` is a target; require one edge first (`ts.calls(Fn, Callee), reaches_target(Callee)`) to exclude 0-step hits. See [Performance: avoid all-pairs closures](rule-design.md#performance-avoid-all-pairs-closures) for the SDK propagation helpers. The prelude predicates `owner_reaches_ambient`, `owner_reaches_ambient_strict`, `owner_reaches_unresolved`, `module_reaches_ambient`, and `type_reaches_incomplete` use this backward form.
 
 ## 17. Public API types do not expose infrastructure types
 
@@ -2388,4 +2388,4 @@ Read it as follows:
 - `ts.calls_reach` used `"strategy": "virtual"` with `"rows": null` and `"shared_id": "virtual:ts.calls_reach/2"`. Its shared graph build (`"edges": 15003` and `"build_us"`) is in `shared[]`.
 - In `graph_attempts`, the rule ran 680 forward lookups and 672 traversals, memoizing 168,697 pairs and inspecting 826,697 edges to derive 1 `violation` row. The rule's own stratum took 677 ms with join reordering (`reordered`).
 
-Many `memo_pairs` or a large materialized stratum for a small result usually means the rule searches from a broad side or computes an all-pairs closure. Seed the recursion from the small side with `reachesFrom`, `reachesTarget`, or `typeReaches` as shown in [Performance: avoid all-pairs closures](rule-design.md#performance-avoid-all-pairs-closures). On fact-limit failures check `fallback_us` and `graph_attempts`, and with `--explain` check `explain_us`, `proof_graphs`, and `partial_graph_proofs`; see [Timing report](api.md#timing-report) for every field.
+Many `memo_pairs` or a large materialized stratum for a small result usually means the rule searches from a broad side or computes an all-pairs closure; see [Performance: avoid all-pairs closures](rule-design.md#performance-avoid-all-pairs-closures) for one-sided alternatives. On fact-limit failures check `fallback_us` and `graph_attempts`, and with `--explain` check `explain_us`, `proof_graphs`, and `partial_graph_proofs`; see [Timing report](api.md#timing-report) for every field.

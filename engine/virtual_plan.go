@@ -1,8 +1,6 @@
 package engine
 
 import (
-	"slices"
-
 	mangleanalysis "codeberg.org/TauCeti/mangle-go/analysis"
 	"codeberg.org/TauCeti/mangle-go/ast"
 	"codeberg.org/TauCeti/mangle-go/builtin"
@@ -12,13 +10,6 @@ import (
 type virtualClosureSpec struct {
 	symbol ast.PredicateSym
 	edges  []ast.PredicateSym
-}
-
-type virtualClosureDef struct {
-	symbol      ast.PredicateSym
-	unitID      string
-	edges       []ast.PredicateSym
-	orientation virtualClosureOrientation
 }
 
 var catalogVirtualClosures = []virtualClosureSpec{
@@ -43,35 +34,8 @@ var catalogVirtualClosures = []virtualClosureSpec{
 	},
 }
 
-type virtualLookupKind uint8
-
-const (
-	virtualLookupUnbound virtualLookupKind = iota
-	virtualLookupForward
-	virtualLookupReverse
-	virtualLookupMembership
-)
-
-func classifyVirtualLookup(atom ast.Atom, bound map[ast.Variable]struct{}) virtualLookupKind {
-	if len(atom.Args) != 2 {
-		return virtualLookupUnbound
-	}
-	srcBound := isEndpointBound(atom.Args[0], bound)
-	dstBound := isEndpointBound(atom.Args[1], bound)
-	switch {
-	case srcBound && dstBound:
-		return virtualLookupMembership
-	case srcBound:
-		return virtualLookupForward
-	case dstBound:
-		return virtualLookupReverse
-	default:
-		return virtualLookupUnbound
-	}
-}
-
 func isVirtualLookupBound(atom ast.Atom, bound map[ast.Variable]struct{}) bool {
-	return classifyVirtualLookup(atom, bound) != virtualLookupUnbound
+	return len(atom.Args) == 2 && (isEndpointBound(atom.Args[0], bound) || isEndpointBound(atom.Args[1], bound))
 }
 
 func isEndpointBound(term ast.BaseTerm, bound map[ast.Variable]struct{}) bool {
@@ -106,7 +70,7 @@ var orderIndependentReducers = map[string]struct{}{
 	symbols.TimeMin.Symbol:     {},
 }
 
-func recognizeVirtualClosures(graph *catalogGraph, specs []virtualClosureSpec) map[ast.PredicateSym]virtualClosureDef {
+func recognizeVirtualClosures(graph *catalogGraph, specs []virtualClosureSpec) map[ast.PredicateSym]virtualClosureOrientation {
 	if graph == nil || len(graph.units) == 0 || len(specs) == 0 {
 		return nil
 	}
@@ -123,7 +87,7 @@ func recognizeVirtualClosures(graph *catalogGraph, specs []virtualClosureSpec) m
 		}
 	}
 
-	defs := make(map[ast.PredicateSym]virtualClosureDef)
+	orientations := make(map[ast.PredicateSym]virtualClosureOrientation)
 	seenSpec := make(map[ast.PredicateSym]struct{}, len(specs))
 
 	for _, spec := range specs {
@@ -132,61 +96,61 @@ func recognizeVirtualClosures(graph *catalogGraph, specs []virtualClosureSpec) m
 		}
 		seenSpec[spec.symbol] = struct{}{}
 
-		def, ok := recognizeOneVirtualClosure(graph, dependedOn, spec)
+		dir, ok := recognizeOneVirtualClosure(graph, dependedOn, spec)
 		if !ok {
 			continue
 		}
-		defs[spec.symbol] = def
+		orientations[spec.symbol] = dir
 	}
 
-	if len(defs) == 0 {
+	if len(orientations) == 0 {
 		return nil
 	}
-	return defs
+	return orientations
 }
 
 func recognizeOneVirtualClosure(
 	graph *catalogGraph,
 	dependedOn map[string]struct{},
 	spec virtualClosureSpec,
-) (virtualClosureDef, bool) {
+) (virtualClosureOrientation, bool) {
 	sym := spec.symbol
 	if sym.Arity != 2 || len(spec.edges) == 0 {
-		return virtualClosureDef{}, false
+		return 0, false
 	}
 
 	edgeSet := make(map[ast.PredicateSym]struct{}, len(spec.edges))
 	for _, edge := range spec.edges {
 		if edge.Arity != 2 || edge == sym {
-			return virtualClosureDef{}, false
+			return 0, false
 		}
 		if _, dup := edgeSet[edge]; dup {
-			return virtualClosureDef{}, false
+			return 0, false
 		}
 		edgeSet[edge] = struct{}{}
 	}
 
 	unit := graph.predToUnit[sym]
 	if unit == nil || unit.info == nil {
-		return virtualClosureDef{}, false
+		return 0, false
 	}
 	if _, hasDep := dependedOn[unit.id]; hasDep {
-		return virtualClosureDef{}, false
+		return 0, false
 	}
 	if len(unit.preds) != 1 || unit.preds[0] != sym || !unit.recursive {
-		return virtualClosureDef{}, false
+		return 0, false
 	}
 	if len(unit.info.EdbPredicates) != len(edgeSet) {
-		return virtualClosureDef{}, false
+		return 0, false
 	}
 	for _, edge := range spec.edges {
 		if _, isEDB := unit.info.EdbPredicates[edge]; !isEDB {
-			return virtualClosureDef{}, false
+			return 0, false
 		}
 	}
 
 	if len(unit.info.Rules) != 2*len(spec.edges) {
-		return virtualClosureDef{}, false
+		return 0, false
 	}
 
 	baseSeen := make(map[ast.PredicateSym]bool, len(spec.edges))
@@ -196,30 +160,30 @@ func recognizeOneVirtualClosure(
 
 	for _, clause := range unit.info.Rules {
 		if clause.Head.Predicate != sym || clause.Transform != nil || clause.HeadTime != nil || len(clause.Head.Args) != 2 {
-			return virtualClosureDef{}, false
+			return 0, false
 		}
 		h0, ok0 := nonWildcardVar(clause.Head.Args[0])
 		h1, ok1 := nonWildcardVar(clause.Head.Args[1])
 		if !ok0 || !ok1 || h0 == h1 {
-			return virtualClosureDef{}, false
+			return 0, false
 		}
 
 		switch len(clause.Premises) {
 		case 1:
 			edgeAtom, ok := clause.Premises[0].(ast.Atom)
 			if !ok || len(edgeAtom.Args) != 2 {
-				return virtualClosureDef{}, false
+				return 0, false
 			}
 			if _, expected := edgeSet[edgeAtom.Predicate]; !expected {
-				return virtualClosureDef{}, false
+				return 0, false
 			}
 			e0, okE0 := nonWildcardVar(edgeAtom.Args[0])
 			e1, okE1 := nonWildcardVar(edgeAtom.Args[1])
 			if !okE0 || !okE1 || e0 != h0 || e1 != h1 {
-				return virtualClosureDef{}, false
+				return 0, false
 			}
 			if baseSeen[edgeAtom.Predicate] {
-				return virtualClosureDef{}, false
+				return 0, false
 			}
 			baseSeen[edgeAtom.Predicate] = true
 
@@ -227,7 +191,7 @@ func recognizeOneVirtualClosure(
 			p0, okP0 := clause.Premises[0].(ast.Atom)
 			p1, okP1 := clause.Premises[1].(ast.Atom)
 			if !okP0 || !okP1 || len(p0.Args) != 2 || len(p1.Args) != 2 {
-				return virtualClosureDef{}, false
+				return 0, false
 			}
 			var recAtom, edgeAtom ast.Atom
 			_, p0Edge := edgeSet[p0.Predicate]
@@ -238,7 +202,7 @@ func recognizeOneVirtualClosure(
 			case p1.Predicate == sym && p0Edge:
 				recAtom, edgeAtom = p1, p0
 			default:
-				return virtualClosureDef{}, false
+				return 0, false
 			}
 
 			r0, okR0 := nonWildcardVar(recAtom.Args[0])
@@ -246,7 +210,7 @@ func recognizeOneVirtualClosure(
 			e0, okE0 := nonWildcardVar(edgeAtom.Args[0])
 			e1, okE1 := nonWildcardVar(edgeAtom.Args[1])
 			if !okR0 || !okR1 || !okE0 || !okE1 {
-				return virtualClosureDef{}, false
+				return 0, false
 			}
 
 			var clauseDir virtualClosureOrientation
@@ -256,34 +220,29 @@ func recognizeOneVirtualClosure(
 			case r0 == h0 && r1 == e0 && e1 == h1 && r1 != h0 && r1 != h1:
 				clauseDir = virtualLeftRecursive
 			default:
-				return virtualClosureDef{}, false
+				return 0, false
 			}
 			if !hasDir {
 				dir = clauseDir
 				hasDir = true
 			} else if dir != clauseDir {
-				return virtualClosureDef{}, false
+				return 0, false
 			}
 			if recSeen[edgeAtom.Predicate] {
-				return virtualClosureDef{}, false
+				return 0, false
 			}
 			recSeen[edgeAtom.Predicate] = true
 
 		default:
-			return virtualClosureDef{}, false
+			return 0, false
 		}
 	}
 
 	if !hasDir || len(baseSeen) != len(edgeSet) || len(recSeen) != len(edgeSet) {
-		return virtualClosureDef{}, false
+		return 0, false
 	}
 
-	return virtualClosureDef{
-		symbol:      sym,
-		unitID:      unit.id,
-		edges:       slices.Clone(spec.edges),
-		orientation: dir,
-	}, true
+	return dir, true
 }
 
 func selectVirtualClosures(
@@ -291,7 +250,7 @@ func selectVirtualClosures(
 	predToStratum map[ast.PredicateSym]int,
 	reportDecls []ast.Decl,
 	expectSyms []ast.PredicateSym,
-	eligible map[ast.PredicateSym]virtualClosureDef,
+	eligible map[ast.PredicateSym]virtualClosureOrientation,
 ) map[ast.PredicateSym]struct{} {
 	if info == nil || len(eligible) == 0 {
 		return nil

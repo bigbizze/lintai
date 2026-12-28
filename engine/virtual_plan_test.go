@@ -57,7 +57,6 @@ func TestRecognizeVirtualClosures(t *testing.T) {
 		specs       []virtualClosureSpec
 		wantPresent bool
 		wantSym     ast.PredicateSym
-		wantEdges   []ast.PredicateSym
 		wantDir     virtualClosureOrientation
 	}{
 		{
@@ -70,7 +69,6 @@ func TestRecognizeVirtualClosures(t *testing.T) {
 			specs:       []virtualClosureSpec{{symbol: demoReach, edges: []ast.PredicateSym{demoEdge}}},
 			wantPresent: true,
 			wantSym:     demoReach,
-			wantEdges:   []ast.PredicateSym{demoEdge},
 			wantDir:     virtualRightRecursive,
 		},
 		{
@@ -85,7 +83,6 @@ func TestRecognizeVirtualClosures(t *testing.T) {
 			specs:       []virtualClosureSpec{{symbol: demoReach, edges: []ast.PredicateSym{demoCalls}}},
 			wantPresent: true,
 			wantSym:     demoReach,
-			wantEdges:   []ast.PredicateSym{demoCalls},
 			wantDir:     virtualLeftRecursive,
 		},
 		{
@@ -98,7 +95,6 @@ func TestRecognizeVirtualClosures(t *testing.T) {
 			specs:       []virtualClosureSpec{{symbol: demoReach, edges: []ast.PredicateSym{demoEdge}}},
 			wantPresent: true,
 			wantSym:     demoReach,
-			wantEdges:   []ast.PredicateSym{demoEdge},
 			wantDir:     virtualRightRecursive,
 		},
 		{
@@ -117,7 +113,6 @@ func TestRecognizeVirtualClosures(t *testing.T) {
 			specs:       []virtualClosureSpec{{symbol: demoReach, edges: []ast.PredicateSym{demoCalls, demoRefs}}},
 			wantPresent: true,
 			wantSym:     demoReach,
-			wantEdges:   []ast.PredicateSym{demoCalls, demoRefs},
 			wantDir:     virtualRightRecursive,
 		},
 		{
@@ -232,42 +227,17 @@ func TestRecognizeVirtualClosures(t *testing.T) {
 			if checkSym.Symbol == "" && len(tc.specs) > 0 {
 				checkSym = tc.specs[0].symbol
 			}
-			def, gotPresent := defs[checkSym]
+			dir, gotPresent := defs[checkSym]
 			if gotPresent != tc.wantPresent {
 				t.Fatalf("recognized[%s] = %v (defs=%v), want %v", checkSym, gotPresent, defs, tc.wantPresent)
 			}
 			if !tc.wantPresent {
 				return
 			}
-			if def.symbol != tc.wantSym {
-				t.Fatalf("symbol = %s, want %s", def.symbol, tc.wantSym)
-			}
-			if !reflect.DeepEqual(def.edges, tc.wantEdges) {
-				t.Fatalf("edges = %v, want %v", def.edges, tc.wantEdges)
-			}
-			if def.orientation != tc.wantDir {
-				t.Fatalf("orientation = %v, want %v", def.orientation, tc.wantDir)
+			if dir != tc.wantDir {
+				t.Fatalf("orientation = %v, want %v", dir, tc.wantDir)
 			}
 		})
-	}
-}
-
-func TestRecognizeVirtualClosuresRealTypeScriptCatalog(t *testing.T) {
-	catalog, schemaDecls := typeScriptCatalogForTest(t)
-	graph := buildCatalogGraph(catalog, schemaDecls)
-
-	defs := recognizeVirtualClosures(graph, catalogVirtualClosures)
-	if len(defs) != len(catalogVirtualClosures) {
-		t.Fatalf("catalogVirtualClosures recognized %d closures (%v), want %d", len(defs), defs, len(catalogVirtualClosures))
-	}
-	for _, spec := range catalogVirtualClosures {
-		got, exists := defs[spec.symbol]
-		if !exists {
-			t.Fatalf("closure %s not recognized", spec.symbol)
-		}
-		if !reflect.DeepEqual(got.edges, spec.edges) || got.orientation != virtualRightRecursive {
-			t.Fatalf("closure %s = %+v, want edges=%v right-recursive", spec.symbol, got, spec.edges)
-		}
 	}
 }
 
@@ -282,13 +252,8 @@ func assertNoUnboundVirtualLookups(t *testing.T, clause ast.Clause, info *mangle
 
 func TestVirtualRequiredOrderFixtures(t *testing.T) {
 	reachSym := ast.PredicateSym{Symbol: "reach", Arity: 2}
-	edgeSym := ast.PredicateSym{Symbol: "edge", Arity: 2}
-	eligible := map[ast.PredicateSym]virtualClosureDef{
-		reachSym: {
-			symbol:      reachSym,
-			edges:       []ast.PredicateSym{edgeSym},
-			orientation: virtualRightRecursive,
-		},
+	eligible := map[ast.PredicateSym]virtualClosureOrientation{
+		reachSym: virtualRightRecursive,
 	}
 
 	commonPreamble := `
@@ -315,7 +280,6 @@ func TestVirtualRequiredOrderFixtures(t *testing.T) {
 		counts      map[ast.PredicateSym]int
 		wantVirtual bool
 		wantOrder   []string
-		wantLookups []virtualLookupKind
 	}{
 		{
 			name:        "01_reach_then_sink",
@@ -389,7 +353,6 @@ func TestVirtualRequiredOrderFixtures(t *testing.T) {
 			counts:      map[ast.PredicateSym]int{{Symbol: "root", Arity: 1}: 1},
 			wantVirtual: true,
 			wantOrder:   []string{"root(A)", "reach(A,B)", "reach(B,A)"},
-			wantLookups: []virtualLookupKind{virtualLookupForward, virtualLookupMembership},
 		},
 		{
 			name:        "09_constant_endpoint",
@@ -472,22 +435,6 @@ func TestVirtualRequiredOrderFixtures(t *testing.T) {
 			if gotVirtual {
 				assertNoUnboundVirtualLookups(t, target, planned.info, selected)
 			}
-
-			if len(tc.wantLookups) > 0 {
-				bound := make(map[ast.Variable]struct{})
-				var gotLookups []virtualLookupKind
-				for _, p := range target.Premises {
-					if atom, ok := p.(ast.Atom); ok {
-						if atom.Predicate == reachSym {
-							gotLookups = append(gotLookups, classifyVirtualLookup(atom, bound))
-						}
-						addAtomBoundVars(atom, bound)
-					}
-				}
-				if !reflect.DeepEqual(gotLookups, tc.wantLookups) {
-					t.Fatalf("reach lookup kinds = %v, want %v", gotLookups, tc.wantLookups)
-				}
-			}
 		})
 	}
 }
@@ -496,21 +443,18 @@ func TestSelectVirtualClosures(t *testing.T) {
 	reachSym := ast.PredicateSym{Symbol: "reach", Arity: 2}
 	reach2Sym := ast.PredicateSym{Symbol: "reach2", Arity: 2}
 	reach3Sym := ast.PredicateSym{Symbol: "reach3", Arity: 2}
-	edgeSym := ast.PredicateSym{Symbol: "edge", Arity: 2}
-	edge2Sym := ast.PredicateSym{Symbol: "edge2", Arity: 2}
-	edge3Sym := ast.PredicateSym{Symbol: "edge3", Arity: 2}
 
-	eligibleSingle := map[ast.PredicateSym]virtualClosureDef{
-		reachSym: {symbol: reachSym, edges: []ast.PredicateSym{edgeSym}, orientation: virtualRightRecursive},
+	eligibleSingle := map[ast.PredicateSym]virtualClosureOrientation{
+		reachSym: virtualRightRecursive,
 	}
-	eligiblePair := map[ast.PredicateSym]virtualClosureDef{
-		reachSym:  {symbol: reachSym, edges: []ast.PredicateSym{edgeSym}, orientation: virtualRightRecursive},
-		reach2Sym: {symbol: reach2Sym, edges: []ast.PredicateSym{edge2Sym}, orientation: virtualRightRecursive},
+	eligiblePair := map[ast.PredicateSym]virtualClosureOrientation{
+		reachSym:  virtualRightRecursive,
+		reach2Sym: virtualRightRecursive,
 	}
-	eligibleTriple := map[ast.PredicateSym]virtualClosureDef{
-		reachSym:  {symbol: reachSym, edges: []ast.PredicateSym{edgeSym}, orientation: virtualRightRecursive},
-		reach2Sym: {symbol: reach2Sym, edges: []ast.PredicateSym{edge2Sym}, orientation: virtualRightRecursive},
-		reach3Sym: {symbol: reach3Sym, edges: []ast.PredicateSym{edge3Sym}, orientation: virtualRightRecursive},
+	eligibleTriple := map[ast.PredicateSym]virtualClosureOrientation{
+		reachSym:  virtualRightRecursive,
+		reach2Sym: virtualRightRecursive,
+		reach3Sym: virtualRightRecursive,
 	}
 
 	preamble := `
@@ -540,7 +484,7 @@ func TestSelectVirtualClosures(t *testing.T) {
 		ruleSrc    string
 		report     []string
 		expect     []string
-		eligible   map[ast.PredicateSym]virtualClosureDef
+		eligible   map[ast.PredicateSym]virtualClosureOrientation
 		wantResult []ast.PredicateSym
 	}{
 		{

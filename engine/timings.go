@@ -3,6 +3,7 @@ package engine
 import (
 	"cmp"
 	"context"
+	"errors"
 	"slices"
 	"time"
 
@@ -161,7 +162,7 @@ func (r *timingRecorder) initJobs(jobs []*ruleRecord) {
 func (r *timingRecorder) setShared(units []*catalogUnitRun) {
 	r.report.Shared = make([]SharedTiming, len(units))
 	for i, run := range units {
-		isVirtual := run.unit.virtualDef != nil
+		isVirtual := run.unit.virtual
 		preds := make([]PredicateTiming, 0, len(run.unit.preds))
 		totalRows := 0
 		for _, sym := range run.unit.preds {
@@ -233,18 +234,27 @@ func durationUSPtr(d time.Duration) *int64 {
 	return &us
 }
 
-func newGraphCountersTiming(pred ast.PredicateSym, c virtualGraphCounters) GraphCountersTiming {
-	return GraphCountersTiming{
-		Name:           pred.Symbol,
-		Membership:     c.Membership,
-		Forward:        c.Forward,
-		Reverse:        c.Reverse,
-		Unbound:        c.Unbound,
-		MemoPairs:      c.MemoPairs,
-		Traversals:     c.Traversals,
-		EdgesInspected: c.EdgesInspected,
-		CacheHits:      c.CacheHits,
+func timingStatusForError(err error) string {
+	if err == nil {
+		return TimingStatusCompleted
 	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return TimingStatusCancelled
+	}
+	return TimingStatusFailed
+}
+
+func sortedGraphCounters(views map[ast.PredicateSym]*virtualGraphView) []GraphCountersTiming {
+	preds := make([]ast.PredicateSym, 0, len(views))
+	for pred := range views {
+		preds = append(preds, pred)
+	}
+	slices.SortFunc(preds, comparePredicateSym)
+	graphs := make([]GraphCountersTiming, len(preds))
+	for i, pred := range preds {
+		graphs[i] = views[pred].Counters()
+	}
+	return graphs
 }
 
 func (rt *RuleTiming) setProofStats(explainDuration time.Duration, partialProofs int, proofViews map[ast.PredicateSym]*virtualGraphView) {
@@ -252,16 +262,7 @@ func (rt *RuleTiming) setProofStats(explainDuration time.Duration, partialProofs
 	if len(proofViews) == 0 {
 		return
 	}
-	preds := make([]ast.PredicateSym, 0, len(proofViews))
-	for pred := range proofViews {
-		preds = append(preds, pred)
-	}
-	slices.SortFunc(preds, comparePredicateSym)
-	graphs := make([]GraphCountersTiming, len(preds))
-	for i, pred := range preds {
-		graphs[i] = newGraphCountersTiming(pred, proofViews[pred].Counters())
-	}
-	rt.ProofGraphs = graphs
+	rt.ProofGraphs = sortedGraphCounters(proofViews)
 	rt.PartialGraphProofs = intPtr(partialProofs)
 }
 
@@ -294,20 +295,13 @@ func computeRecursiveStrata(info *mangleanalysis.ProgramInfo, strata []mangleana
 	return rec
 }
 
-func buildMergedStrataTimings(layout []plannedStratumMeta, virtualPreds map[ast.PredicateSym]struct{}, sharedCounts map[ast.PredicateSym]int, stats mangleengine.Stats, counts map[ast.PredicateSym]int, reorderedStrata map[int]bool, recursiveStrata map[int]bool) []StratumTiming {
+func buildMergedStrataTimings(layout []plannedStratumMeta, sharedCounts map[ast.PredicateSym]int, stats mangleengine.Stats, counts map[ast.PredicateSym]int, reorderedStrata map[int]bool, recursiveStrata map[int]bool) []StratumTiming {
 	localStrata := buildStrataTimings(stats, counts, reorderedStrata, recursiveStrata)
 	strata := make([]StratumTiming, 0, len(layout))
 	for _, entry := range layout {
-		if entry.shared {
-			isVirtual := false
-			if len(entry.predicates) > 0 {
-				_, isVirtual = virtualPreds[entry.predicates[0]]
-			}
+		if entry.strategy != "" {
+			isVirtual := entry.strategy == TimingStrategyVirtual
 			preds := make([]PredicateTiming, len(entry.predicates))
-			strategy := TimingStrategyShared
-			if isVirtual {
-				strategy = TimingStrategyVirtual
-			}
 			for i, sym := range entry.predicates {
 				var rows *int
 				if !isVirtual {
@@ -322,7 +316,7 @@ func buildMergedStrataTimings(layout []plannedStratumMeta, virtualPreds map[ast.
 			strata = append(strata, StratumTiming{
 				Predicates: preds,
 				ElapsedUS:  nil,
-				Strategy:   strategy,
+				Strategy:   entry.strategy,
 				SharedID:   entry.sharedUnitID,
 				Recursive:  entry.recursive,
 			})
