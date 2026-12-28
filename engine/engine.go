@@ -125,14 +125,23 @@ type Session struct {
 
 // testHooks are in-package synchronization points for tests.
 type testHooks struct {
-	beforeCollect          func()
-	beforeEvaluation       func()
-	beforeSharedEvaluation func(id string) error
-	onUnitStoreReleased    func(id string)
-	afterDispatch          func()
-	beforeWrite            func()
-	disableJoinReorder     bool
-	disableSharedPrelude   bool
+	beforeCollect             func()
+	beforeEvaluation          func()
+	beforeSharedEvaluation    func(id string) error
+	onUnitStoreReleased       func(id string)
+	afterDispatch             func()
+	beforeWrite               func()
+	disableJoinReorder        bool
+	disableSharedPrelude      bool
+	enableVirtualReachability bool
+	onVirtualAttempt          func(virtualAttemptEvent)
+}
+
+func virtualReachabilityEnabled(hooks testHooks, explain bool) bool {
+	if explain || hooks.disableSharedPrelude {
+		return false
+	}
+	return hooks.enableVirtualReachability
 }
 
 // Open binds each producer's validated description once. On success, the
@@ -513,7 +522,7 @@ func (e *Session) analyzeWithEvidence(ctx context.Context, mode observe.Mode, st
 			run.complete = false
 		}
 	}
-	prepareRulePlans(ruleCatalog, producerCatalog)
+	prepareRulePlans(ruleCatalog, producerCatalog, virtualReachabilityEnabled(e.hooks, config.Explain))
 	jobs, requested := ruleRelationDemand(ruleCatalog)
 	if recorder != nil {
 		recorder.report.PrepareUS = durationUSPtr(time.Since(prepareStart))
@@ -853,11 +862,18 @@ func awaitConsumerInputs(ctx context.Context, cp consumerRulePlan) (map[string]c
 	loadAll := len(cp.heldDeps) == len(cp.transitiveDeps)
 	for _, u := range cp.transitiveDeps {
 		var store factstore.ReadOnlyFactStore
-		if loadAll || slices.Contains(cp.heldDeps, u) {
+		var virtual *virtualGraphBinding
+		if def := u.unit.virtualDef; def != nil {
+			virtual = &virtualGraphBinding{
+				graph:       u.loadGraph(),
+				orientation: def.orientation,
+			}
+		} else if loadAll || slices.Contains(cp.heldDeps, u) {
 			store = u.loadStore()
 		}
 		inputs[u.unit.id] = consumerSharedInput{
 			store:      store,
+			virtual:    virtual,
 			predicates: u.unit.predSet,
 			counts:     u.counts,
 		}
@@ -879,8 +895,8 @@ func runPreparedRule(ctx context.Context, rule *ruleRecord, assembled composedFa
 	}
 	outcome = ruleOutcome{ruleID: rule.metadata.ID}
 	violations, perr := rule.plan.evaluate(assembled.base, assembled.factCounts, assembled.anchors, assembled.reportable, evalOptions{
-		ctx: ctx, factLimit: options.FactLimit, explain: options.Explain, beforeEvaluation: hooks.beforeEvaluation,
-		timing: jobTiming, disableJoinReorder: hooks.disableJoinReorder, shared: sharedInputs,
+		ctx: ctx, ruleID: rule.metadata.ID, factLimit: options.FactLimit, explain: options.Explain, beforeEvaluation: hooks.beforeEvaluation,
+		onVirtualAttempt: hooks.onVirtualAttempt, timing: jobTiming, disableJoinReorder: hooks.disableJoinReorder, shared: sharedInputs,
 	})
 	if perr != nil {
 		outcome.diagnostics = []diagnostics.Diagnostic{errorDiagnostic(rule.metadata.ID, perr.phase, rule.metadata.Version, "", nil, perr.Error())}

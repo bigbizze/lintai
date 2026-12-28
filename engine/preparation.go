@@ -110,7 +110,7 @@ func generateRulePrograms(catalog *ruleCatalog, options Config) {
 	}
 }
 
-func prepareRulePlans(catalog *ruleCatalog, producers producerCatalog) {
+func prepareRulePlans(catalog *ruleCatalog, producers producerCatalog, enableVirtual bool) {
 	for _, rule := range catalog.rules {
 		if rule.disposition != ruleGenerated {
 			continue
@@ -125,7 +125,7 @@ func prepareRulePlans(catalog *ruleCatalog, producers producerCatalog) {
 		var perr *phaseError
 		if plan == nil {
 			plan, perr = prepareProgram(producers.sources, producers.schemaDecls, producers.graph, producers.namespaces,
-				rule.output, metadata.Report, metadata.ReportConfig, metadata.ExpectNonEmpty, metadata.Suppressions)
+				rule.output, metadata.Report, metadata.ReportConfig, metadata.ExpectNonEmpty, metadata.Suppressions, enableVirtual)
 			if perr == nil && keyErr == nil && key != "" {
 				entry.planKey, entry.plan = key, plan
 			}

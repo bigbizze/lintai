@@ -1154,6 +1154,7 @@ func TestPrepareProgramRejectsInvalidSharedStratumSplit(t *testing.T) {
 				nil,
 				nil,
 				nil,
+				false,
 			)
 			if perr == nil {
 				t.Fatalf("expected program_analysis error for %s, got nil", tc.name)

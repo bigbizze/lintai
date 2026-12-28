@@ -24,11 +24,17 @@ type catalogSCCUnit struct {
 	recursive     bool
 	baseDeps      map[ast.PredicateSym]struct{}
 	unitDeps      []string
+	virtualDef    *virtualClosureDef
 }
 
 type catalogGraph struct {
-	units      map[string]*catalogSCCUnit
-	predToUnit map[ast.PredicateSym]*catalogSCCUnit
+	units           map[string]*catalogSCCUnit
+	predToUnit      map[ast.PredicateSym]*catalogSCCUnit
+	virtualClosures map[ast.PredicateSym]virtualClosureDef
+}
+
+func virtualUnitID(ordinaryUnitID string) string {
+	return "virtual:" + ordinaryUnitID
 }
 
 func premisePredicate(premise ast.Term) (ast.PredicateSym, bool) {
@@ -262,6 +268,25 @@ func buildCatalogGraph(sources []parse.SourceUnit, schemaDecls map[ast.Predicate
 		}
 	}
 
+	if defs := recognizeVirtualClosures(empty, prototypeVirtualClosures); len(defs) > 0 {
+		empty.virtualClosures = defs
+		for _, def := range defs {
+			orig := empty.units[def.unitID]
+			defCopy := def
+			vID := virtualUnitID(orig.id)
+			empty.units[vID] = &catalogSCCUnit{
+				id:         vID,
+				preds:      orig.preds,
+				predSet:    orig.predSet,
+				info:       orig.info,
+				recursive:  true,
+				baseDeps:   orig.baseDeps,
+				unitDeps:   orig.unitDeps,
+				virtualDef: &defCopy,
+			}
+		}
+	}
+
 	return empty
 }
 
@@ -319,6 +344,7 @@ type catalogUnitRun struct {
 	// Store lifetime guarded by storeMu.
 	storeMu        sync.Mutex
 	store          factstore.ReadOnlyFactStore
+	graph          *virtualGraph
 	remainingUsers int
 	released       bool
 	onReleased     func(unitID string)
@@ -339,6 +365,21 @@ func (u *catalogUnitRun) loadStore() factstore.ReadOnlyFactStore {
 	return s
 }
 
+func (u *catalogUnitRun) publishGraph(g *virtualGraph) {
+	u.storeMu.Lock()
+	if !u.released {
+		u.graph = g
+	}
+	u.storeMu.Unlock()
+}
+
+func (u *catalogUnitRun) loadGraph() *virtualGraph {
+	u.storeMu.Lock()
+	g := u.graph
+	u.storeMu.Unlock()
+	return g
+}
+
 func (u *catalogUnitRun) releaseUser() {
 	notify := false
 	u.storeMu.Lock()
@@ -346,6 +387,7 @@ func (u *catalogUnitRun) releaseUser() {
 	if u.remainingUsers <= 0 && !u.released {
 		u.released = true
 		u.store = nil
+		u.graph = nil
 		notify = u.onReleased != nil
 	}
 	u.storeMu.Unlock()
@@ -368,6 +410,7 @@ type sharedPlan struct {
 
 type consumerSharedInput struct {
 	store      factstore.ReadOnlyFactStore
+	virtual    *virtualGraphBinding
 	predicates map[ast.PredicateSym]struct{}
 	counts     map[ast.PredicateSym]int
 }
@@ -388,6 +431,7 @@ type privateRulePlan struct {
 	directUnitIDs     []string // sorted
 	transitiveUnitIDs []string // topological order; used for budget & explain
 	sharedPredicates  map[ast.PredicateSym]struct{}
+	virtualPredicates map[ast.PredicateSym]struct{}
 }
 
 func buildPrivateRulePlan(
@@ -395,9 +439,21 @@ func buildPrivateRulePlan(
 	strata []mangleanalysis.Nodeset,
 	expectSyms []ast.PredicateSym,
 	graph *catalogGraph,
+	virtualSyms map[ast.PredicateSym]struct{},
 ) (*privateRulePlan, *phaseError) {
 	if graph == nil || len(graph.units) == 0 || info == nil {
 		return nil, nil
+	}
+
+	unitForPred := func(pred ast.PredicateSym) (*catalogSCCUnit, bool) {
+		u, isShared := graph.predToUnit[pred]
+		if !isShared {
+			return nil, false
+		}
+		if _, isVirt := virtualSyms[pred]; isVirt {
+			return graph.units[virtualUnitID(u.id)], true
+		}
+		return u, true
 	}
 
 	directUnitSet := make(map[string]struct{})
@@ -410,13 +466,13 @@ func buildPrivateRulePlan(
 			if !ok {
 				continue
 			}
-			if u, isShared := graph.predToUnit[pred]; isShared {
+			if u, isShared := unitForPred(pred); isShared {
 				directUnitSet[u.id] = struct{}{}
 			}
 		}
 	}
 	for _, sym := range expectSyms {
-		if u, isShared := graph.predToUnit[sym]; isShared {
+		if u, isShared := unitForPred(sym); isShared {
 			directUnitSet[u.id] = struct{}{}
 		}
 	}
@@ -554,6 +610,7 @@ func buildPrivateRulePlan(
 		directUnitIDs:     directUnitIDs,
 		transitiveUnitIDs: transitiveUnitIDs,
 		sharedPredicates:  sharedPredicates,
+		virtualPredicates: virtualSyms,
 	}, nil
 }
 
@@ -726,6 +783,42 @@ func runCatalogUnit(
 		}
 	}
 	if ctx.Err() != nil {
+		return
+	}
+
+	if def := run.unit.virtualDef; def != nil {
+		depByPred := make(map[ast.PredicateSym]*catalogUnitRun, len(run.deps))
+		for _, dep := range run.deps {
+			for sym := range dep.unit.predSet {
+				depByPred[sym] = dep
+			}
+		}
+		sources := make([]virtualEdgeSource, 0, len(def.edges))
+		for _, edgePred := range def.edges {
+			if dep, ok := depByPred[edgePred]; ok {
+				sources = append(sources, virtualEdgeSource{
+					store: dep.loadStore(),
+					pred:  edgePred,
+				})
+			} else {
+				sources = append(sources, virtualEdgeSource{
+					store: assembled.base,
+					pred:  edgePred,
+				})
+			}
+		}
+		graph, buildErr := buildVirtualGraph(ctx, sources)
+		if ctx.Err() != nil {
+			return
+		}
+		if buildErr != nil {
+			fail(buildErr)
+			return
+		}
+		d := time.Since(start)
+		run.elapsed = &d
+		run.status = TimingStatusCompleted
+		run.publishGraph(graph)
 		return
 	}
 

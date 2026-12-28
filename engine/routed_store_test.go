@@ -86,7 +86,7 @@ func TestPrepareProgramRejectsFunDepsAndMergePredicates(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, perr := prepareProgram(catalog, schemaDecls, nil, []string{"ts"}, runtime.ProgramOutput{Text: tc.text}, []string{"violation"}, nil, nil, nil)
+			_, perr := prepareProgram(catalog, schemaDecls, nil, []string{"ts"}, runtime.ProgramOutput{Text: tc.text}, []string{"violation"}, nil, nil, nil, false)
 			if perr == nil {
 				t.Fatalf("expected program_analysis error for %s, got nil", tc.name)
 			}
@@ -122,7 +122,7 @@ best(K, V) :- item(K, V).
 		_, perr := prepareProgram([]parse.SourceUnit{unit}, decls, nil, []string{"demo"}, runtime.ProgramOutput{Text: `
 			Decl violation(K, V).
 			violation(K, V) :- demo.best(K, V).
-		`}, []string{"violation"}, nil, nil, nil)
+		`}, []string{"violation"}, nil, nil, nil, false)
 		if perr == nil {
 			t.Fatal("expected program_analysis error for namespaced fundep, got nil")
 		}
@@ -390,7 +390,7 @@ func TestRoutedFactStorePlanningRejectsWritesToRoutedPredicates(t *testing.T) {
 				cp.DeclaredAtom.Predicate = key
 				schemaDecls[key] = cp
 			}
-			_, perr := prepareProgram([]parse.SourceUnit{unit}, schemaDecls, nil, []string{"demo"}, tc.output, []string{"violation"}, nil, nil, nil)
+			_, perr := prepareProgram([]parse.SourceUnit{unit}, schemaDecls, nil, []string{"demo"}, tc.output, []string{"violation"}, nil, nil, nil, false)
 			if perr == nil {
 				t.Fatalf("expected program_analysis error for %s, got nil", tc.name)
 			}
@@ -461,7 +461,7 @@ func TestRoutedFactStoreDifferentialParityWithMergedStoreRace(t *testing.T) {
 		},
 	}
 
-	plan, perr := prepareProgram(cat.sources, cat.schemaDecls, cat.graph, cat.namespaces, output, []string{"violation"}, nil, []string{"demo.calls_reach"}, nil)
+	plan, perr := prepareProgram(cat.sources, cat.schemaDecls, cat.graph, cat.namespaces, output, []string{"violation"}, nil, []string{"demo.calls_reach"}, nil, false)
 	if perr != nil {
 		t.Fatalf("prepareProgram failed (%s): %v", perr.phase, perr)
 	}

@@ -677,7 +677,7 @@ export default rule("iso.local-b")
 		plan, perr := prepareProgram(
 			twoProducers.sources, twoProducers.schemaDecls, twoProducers.graph, twoProducers.namespaces,
 			runtime.ProgramOutput{Text: fmt.Sprintf(`Decl v(A). v(A) :- %s.calls_reach(A, _).`, ns)},
-			[]string{"v"}, nil, nil, nil,
+			[]string{"v"}, nil, nil, nil, false,
 		)
 		if perr != nil {
 			t.Fatal(perr)
@@ -902,7 +902,7 @@ func TestSharedPreludeJoinOrderUsesSharedCounts(t *testing.T) {
 		plan, perr := prepareProgram(cat.sources, cat.schemaDecls, cat.graph, cat.namespaces, runtime.ProgramOutput{Text: `
 			Decl out(A, B).
 			out(A, B) :- demo.reach(A, B), demo.tiny(B).
-		`}, nil, nil, nil, nil)
+		`}, nil, nil, nil, nil, false)
 		if perr != nil {
 			t.Fatalf("prepareProgram failed (%s): %v", perr.phase, perr)
 		}
@@ -978,7 +978,7 @@ func TestSharedPreludeJoinOrderUsesSharedCounts(t *testing.T) {
 		plan, perr := prepareProgram(cat.sources, cat.schemaDecls, cat.graph, cat.namespaces, runtime.ProgramOutput{Text: `
 			Decl out(A, B).
 			out(A, B) :- demo.scope(A, B), demo.reach(A, B).
-		`}, nil, nil, nil, nil)
+		`}, nil, nil, nil, nil, false)
 		if perr != nil {
 			t.Fatalf("prepareProgram failed (%s): %v", perr.phase, perr)
 		}

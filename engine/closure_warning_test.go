@@ -333,6 +333,7 @@ func TestAnalyzeAllPairsClosures(t *testing.T) {
 				nil,
 				tc.expectNonEmpty,
 				nil,
+				false,
 			)
 			if perr != nil {
 				t.Fatalf("prepareProgram failed in phase %s: %v", perr.phase, perr)
