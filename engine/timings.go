@@ -67,9 +67,8 @@ type RuleTiming struct {
 // GraphAttemptTiming records virtual graph lookup counters for one evaluation
 // attempt of a rule.
 type GraphAttemptTiming struct {
-	Status    string                `json:"status"`
-	Discarded bool                  `json:"discarded"`
-	Graphs    []GraphCountersTiming `json:"graphs"`
+	Status string                `json:"status"`
+	Graphs []GraphCountersTiming `json:"graphs"`
 }
 
 // GraphCountersTiming records lookup and traversal counters for one virtual
@@ -103,7 +102,6 @@ type SharedTiming struct {
 	Consumers  []string          `json:"consumers"`
 	Rows       *int              `json:"rows"`
 	Edges      *int              `json:"edges,omitempty"`
-	BuildUS    *int64            `json:"build_us,omitempty"`
 	ElapsedUS  *int64            `json:"elapsed_us"`
 }
 
@@ -200,9 +198,6 @@ func (r *timingRecorder) setShared(units []*catalogUnitRun) {
 		if isVirtual {
 			if run.status == TimingStatusCompleted {
 				entry.Edges = intPtr(run.edges)
-				if run.elapsed != nil {
-					entry.BuildUS = durationUSPtr(*run.elapsed)
-				}
 			}
 		} else {
 			entry.Rows = intPtr(totalRows)

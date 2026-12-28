@@ -130,16 +130,19 @@ strategies after a traversal error.
 
 | Arguments at lookup | Operation |
 | --- | --- |
-| Both bound | Check completed searches in either direction, then adjacency, then search as below |
+| Both bound | Choose direction as below, check that direction's completed search, then adjacency, then search in that direction |
 | Source bound | Enumerate forward from that source |
 | Target bound | Enumerate backward from that target |
 | Neither bound | Iterate distinct sources in stable order and enumerate forward |
 
 For membership, reject a missing outgoing source or incoming target immediately.
-On a direct hit account for the pair once. For two runtime constants the store has
-no clause context. Use the smaller starting degree, breaking ties in favor
-of reverse for right recursion and forward for left recursion. Use a fixed
-choice independent of hash iteration. Test the reverse check in
+For two runtime constants the store has no clause context. Choose the search
+direction first using the smaller starting degree, breaking ties in favor of
+reverse for right recursion and forward for left recursion, independent of hash
+iteration. Check only that direction's completed search (not the opposite
+direction or the pair memo) before adjacency and traversal, so the set of
+charged pairs depends only on the set of lookups and not on probe order. On a
+direct hit account for the pair once. Test the reverse check in
 `entry(A), reach(A,B), reach(B,A)` on a chain. Cache hits may avoid work
 only within the same attempt. Keep proof caches separate.
 
@@ -186,6 +189,8 @@ ranking in candidate selection before the mixed known/unknown count shortcut
 in `pickNextCandidate`. Consider the connected component of potential binders
 so a selective two-hop binder can win. Prefer cheap ordinary indexed filters
 to uncached graph searches at equal connectivity. Retain stable written-order ties and avoid unrelated cross products.
+In a clause with a graph lookup, treat an atom whose arguments are all constants as fully bound,
+so that it runs once before traversals and unrelated scans.
 Do not assume a bound endpoint always makes traversal cheap.
 
 Constrain candidate selection to maintain the feasible order above. Preserve
@@ -272,13 +277,14 @@ lookups never increase M. Support grounded negation through `Contains`.
 Preserve stable proofs. Detect loss of useful proofs in tests because
 `explain` can silently return the goal alone.
 
-Proof search follows written order. The current explanation adapter collects
-and sorts all matches. For virtual reads stream in the adapter's deterministic
-order using the existing whole-atom comparator and tie breaks. Prefer reverse
-membership searches for right-recursive proofs and forward for left-recursive
-proofs. Mangle can keep enumerating after finding enough solutions. Bound
-proof-only memo pairs and buffered graph rows together per rule by L
-independently of evaluation. Reuse completed searches within that allowance.
+Proof search follows written order. The existing explanation adapter collects
+and sorts all matches using the whole-atom comparator and tie breaks for
+virtual reads just as for ordinary reads. Prefer reverse membership searches
+for right-recursive proofs and forward for left-recursive proofs. Mangle can
+keep enumerating after finding enough solutions. Bound proof-only memo pairs
+per rule by L independently of evaluation; the rows the adapter collects for
+one lookup are a subset of those memoized pairs. Reuse completed searches
+within that allowance.
 On exhaustion abort to a typed recovery boundary around provenance, including
 from boolean `Contains`. Discard the entire affected proof. Return the ground
 goal followed by the literal line `[partial: graph proof budget exceeded]`
@@ -291,8 +297,9 @@ time and edge counts from per-rule lookup counts by pattern, memo pairs,
 traversals, inspected edges and cache hits. Separate proof work and discarded
 attempts. Report virtual predicate and shared aggregate `rows` as null.
 Use `strategy: "virtual"` and a distinct `shared_id` for graph entries.
-Put `edges` and `build_us` on the shared entry. Add `rules[].graph_attempts`
-in execution order with `status`, `discarded` and `graphs` sorted by predicate.
+Put `edges` on the shared entry; `elapsed_us` is the index build time for a
+virtual unit. Add `rules[].graph_attempts` in execution order with `status`
+and `graphs` sorted by predicate.
 Each graph has `name`, `membership`, `forward`, `reverse`, `unbound` lookup
 counts, `memo_pairs`, `traversals`, `edges_inspected` and `cache_hits`.
 Retain counters on failure. Record proof work separately as `proof_graphs`

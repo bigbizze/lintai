@@ -2373,7 +2373,6 @@ Then look at the strata and graph counters of the slowest rule. This entry is fr
   "graph_attempts": [
     {
       "status": "completed",
-      "discarded": false,
       "graphs": [
         {"name": "ts.calls_reach", "membership": 0, "forward": 680, "reverse": 0, "unbound": 0, "memo_pairs": 168697, "traversals": 672, "edges_inspected": 826697, "cache_hits": 0}
       ]
@@ -2385,7 +2384,7 @@ Then look at the strata and graph counters of the slowest rule. This entry is fr
 Read it as follows:
 
 - `ts.calls` used `"strategy": "shared"` with 15,003 rows, computed once across all planned rules that demand it. Its duration is in `shared[]` under `"ts.calls/2"`.
-- `ts.calls_reach` used `"strategy": "virtual"` with `"rows": null` and `"shared_id": "virtual:ts.calls_reach/2"`. Its shared graph build (`"edges": 15003` and `"build_us"`) is in `shared[]`.
+- `ts.calls_reach` used `"strategy": "virtual"` with `"rows": null` and `"shared_id": "virtual:ts.calls_reach/2"`. Its shared graph build (`"edges": 15003` and `"elapsed_us"`) is in `shared[]`.
 - In `graph_attempts`, the rule ran 680 forward lookups and 672 traversals, memoizing 168,697 pairs and inspecting 826,697 edges to derive 1 `violation` row. The rule's own stratum took 677 ms with join reordering (`reordered`).
 
 Many `memo_pairs` or a large materialized stratum for a small result usually means the rule searches from a broad side or computes an all-pairs closure; see [Performance: avoid all-pairs closures](rule-design.md#performance-avoid-all-pairs-closures) for one-sided alternatives. On fact-limit failures check `fallback_us` and `graph_attempts`, and with `--explain` check `explain_us`, `proof_graphs`, and `partial_graph_proofs`; see [Timing report](api.md#timing-report) for every field.

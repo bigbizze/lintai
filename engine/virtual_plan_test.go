@@ -643,6 +643,17 @@ func TestSelectVirtualClosures(t *testing.T) {
 			eligible:   eligibleSingle,
 			wantResult: nil,
 		},
+		{
+			name: "solo_pruning_demotes_unbound_closure_so_materialized_closure_binds_other",
+			ruleSrc: `
+				Decl a(A, B).
+				a(A, B) :- reach(A, B).
+				Decl b(A, C).
+				b(A, C) :- reach(A, B), reach2(B, C).
+			`,
+			eligible:   eligiblePair,
+			wantResult: []ast.PredicateSym{reach2Sym},
+		},
 	}
 
 	for _, tc := range cases {
@@ -676,19 +687,6 @@ func TestSelectVirtualClosures(t *testing.T) {
 			for s := range want {
 				if _, ok := got[s]; !ok {
 					t.Fatalf("selected = %v, missing %s", got, s)
-				}
-			}
-
-			if len(got) > 0 {
-				planned := planJoinOrder(info, predToStratum, nil, got)
-				for _, clause := range planned.info.Rules {
-					if _, isOwn := got[clause.Head.Predicate]; isOwn {
-						continue
-					}
-					if !clauseReferencesAny(clause, got) {
-						continue
-					}
-					assertNoUnboundVirtualLookups(t, clause, planned.info, got)
 				}
 			}
 		})

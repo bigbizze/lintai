@@ -98,7 +98,10 @@ func TestExplainStableNestedProof(t *testing.T) {
 		`path("shared.ts","src/shared.ts")`,
 	}
 	for _, reverse := range []bool{false, true} {
-		got := explain(info, orderedExplainTestStore{ReadOnlyFactStore: store, reverse: reverse}, goal)
+		got, _, err := explainGoal(nil, info, orderedExplainTestStore{ReadOnlyFactStore: store, reverse: reverse}, goal)
+		if err != nil {
+			t.Fatalf("reverse fact order %t: explainGoal: %v", reverse, err)
+		}
 		if !slices.Equal(got, want) {
 			t.Errorf("reverse fact order %t: explanation = %q, want %q", reverse, got, want)
 		}

@@ -31,6 +31,17 @@ import (
 
 const DefaultFactLimit = 5_000_000
 
+// maxFactLimit leaves room for the base row estimate that Mangle adds to the
+// limit without an overflow check.
+const maxFactLimit = math.MaxInt / 2
+
+func effectiveFactLimit(limit int) int {
+	if limit <= 0 {
+		return DefaultFactLimit
+	}
+	return min(limit, maxFactLimit)
+}
+
 var globSym = ast.PredicateSym{Symbol: "lintai.glob", Arity: 2}
 
 // notGlobSym is the internal predicate that a negated glob premise becomes.
@@ -314,10 +325,7 @@ type evalAttempt struct {
 }
 
 func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult, error) {
-	effectiveLimit := params.factLimit
-	if effectiveLimit <= 0 {
-		effectiveLimit = DefaultFactLimit
-	}
+	effectiveLimit := effectiveFactLimit(params.factLimit)
 
 	evalInfo := params.info
 	var planned joinPlan
@@ -336,12 +344,14 @@ func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult,
 
 	newAttempt := func() (evalAttempt, error) {
 		writable := factstore.NewMultiIndexedArrayInMemoryStore()
-		budget := newVirtualAttemptBudget(effectiveLimit, params.priorRows, writable, 0)
-		var store *RoutedFactStore
+		budget := newVirtualAttemptBudget(effectiveLimit, params.priorRows, writable)
 		var views map[ast.PredicateSym]*virtualGraphView
+		var viewStores map[ast.PredicateSym]factstore.ReadOnlyFactStore
+		var viewBudget *virtualAttemptBudget
 		if len(params.virtualGraphs) > 0 {
 			views = make(map[ast.PredicateSym]*virtualGraphView, len(params.virtualGraphs))
-			viewStores := make(map[ast.PredicateSym]factstore.ReadOnlyFactStore, len(params.virtualGraphs))
+			viewStores = make(map[ast.PredicateSym]factstore.ReadOnlyFactStore, len(params.virtualGraphs))
+			viewBudget = budget
 			for pred, graph := range params.virtualGraphs {
 				view := newVirtualGraphView(virtualGraphViewConfig{
 					ctx:          params.ctx,
@@ -353,13 +363,10 @@ func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult,
 				views[pred] = view
 				viewStores[pred] = view
 			}
-			var err error
-			store, err = params.reads.storeWithVirtualOverlay(writable, viewStores, budget)
-			if err != nil {
-				return evalAttempt{}, err
-			}
-		} else {
-			store = params.reads.store(writable)
+		}
+		store, err := params.reads.storeWithReadOverlay(writable, viewStores, viewBudget)
+		if err != nil {
+			return evalAttempt{}, err
 		}
 		if params.countRows {
 			store.counts = make(map[ast.PredicateSym]int)
@@ -396,19 +403,18 @@ func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult,
 		(evalFailedDuringRun || attempt.budget.MemoPairs() > 0)
 
 	var graphAttempts []GraphAttemptTiming
-	recordAttempt := func(att evalAttempt, status string, discarded bool) {
+	recordAttempt := func(att evalAttempt, status string) {
 		if !params.countRows || len(att.views) == 0 {
 			return
 		}
 		graphAttempts = append(graphAttempts, GraphAttemptTiming{
-			Status:    status,
-			Discarded: discarded,
-			Graphs:    sortedGraphCounters(att.views),
+			Status: status,
+			Graphs: sortedGraphCounters(att.views),
 		})
 	}
 
 	if shouldRetry {
-		recordAttempt(attempt, TimingStatusFailed, true)
+		recordAttempt(attempt, TimingStatusFailed)
 		attempt, err = newAttempt()
 		if err != nil {
 			return stratifiedEvalResult{evalDuration: time.Since(evalStart), graphAttempts: graphAttempts}, err
@@ -422,7 +428,7 @@ func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult,
 		fallbackDuration = &d
 		reordered = nil
 	}
-	recordAttempt(attempt, timingStatusForError(evalErr), evalErr != nil)
+	recordAttempt(attempt, timingStatusForError(evalErr))
 
 	evalDuration := time.Since(evalStart)
 	return stratifiedEvalResult{
@@ -597,11 +603,7 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 				}
 			}
 			if len(virtualGraphs) > 0 {
-				effectiveLimit := options.factLimit
-				if effectiveLimit <= 0 {
-					effectiveLimit = DefaultFactLimit
-				}
-				proofBudget := newVirtualAttemptBudget(effectiveLimit, 0, nil, 0)
+				proofBudget := newVirtualAttemptBudget(effectiveFactLimit(options.factLimit), 0, nil)
 				proofViews = make(map[ast.PredicateSym]*virtualGraphView, len(virtualGraphs))
 				for pred, graph := range virtualGraphs {
 					view := newVirtualGraphView(virtualGraphViewConfig{
@@ -617,7 +619,7 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 				}
 			}
 			var err error
-			proofStore, err = reads.storeWithVirtualOverlay(store.writable, proofOverlay, nil)
+			proofStore, err = reads.storeWithReadOverlay(store.writable, proofOverlay, nil)
 			if err != nil {
 				return nil, failPhase("evaluation", "%v", err)
 			}
@@ -724,11 +726,7 @@ func runEvaluation(info *mangleanalysis.ProgramInfo, strata []mangleanalysis.Nod
 		if recovered := recover(); recovered != nil {
 			stats = mangleengine.Stats{}
 			if abort, ok := recovered.(virtualAbortPanic); ok {
-				if abort.err != nil {
-					err = abort.err
-				} else {
-					err = abort
-				}
+				err = abort.err
 				return
 			}
 			err = fmt.Errorf("evaluation failed: %v", recovered)
@@ -1432,17 +1430,6 @@ func findSym(decls map[ast.PredicateSym]*ast.Decl, name string) (ast.PredicateSy
 	return ast.PredicateSym{}, false
 }
 
-func isOrderedProofView(store factstore.ReadOnlyFactStore, pred ast.PredicateSym) bool {
-	if routed, ok := store.(*RoutedFactStore); ok {
-		store, ok = routed.lookupReadOnly(pred)
-		if !ok {
-			return false
-		}
-	}
-	view, ok := store.(*virtualGraphView)
-	return ok && view.proofMode && view.pred == pred
-}
-
 // explanationFactStore gives provenance a stable order for each fact query.
 // Provenance chooses the first proof of a nested goal, even when it is asked
 // for several proofs of the reported goal.
@@ -1474,9 +1461,6 @@ func (store explanationFactStore) Contains(atom ast.Atom) bool {
 func (store explanationFactStore) GetFacts(query ast.Atom, callback func(ast.Atom) error) error {
 	if err := checkContextDone(store.ctx, store.done); err != nil {
 		panic(virtualAbortPanic{err: err})
-	}
-	if isOrderedProofView(store.ReadOnlyFactStore, query.Predicate) {
-		return store.ReadOnlyFactStore.GetFacts(query, callback)
 	}
 	var matches []ast.Atom
 	if err := store.ReadOnlyFactStore.GetFacts(query, func(atom ast.Atom) error {
@@ -1561,13 +1545,6 @@ func explanationEntries(value ast.Constant) []ast.Constant {
 		_, _ = value.StructValues(collect, empty)
 	}
 	return entries
-}
-
-// explain renders a proof as ground atoms in depth-first rule-premise order.
-// Of the proofs provenance returns, the smallest rendering is kept.
-func explain(info *mangleanalysis.ProgramInfo, store factstore.ReadOnlyFactStore, goal ast.Atom) []string {
-	lines, _, _ := explainGoal(nil, info, store, goal)
-	return lines
 }
 
 func explainGoal(ctx context.Context, info *mangleanalysis.ProgramInfo, store factstore.ReadOnlyFactStore, goal ast.Atom) (lines []string, partialBudget bool, err error) {

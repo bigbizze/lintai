@@ -793,48 +793,6 @@ func runCatalogUnit(
 		return
 	}
 
-	if run.unit.virtual {
-		depByPred := make(map[ast.PredicateSym]*catalogUnitRun, len(run.deps))
-		for _, dep := range run.deps {
-			for sym := range dep.unit.predSet {
-				depByPred[sym] = dep
-			}
-		}
-		edgePreds := make([]ast.PredicateSym, 0, len(run.unit.info.EdbPredicates))
-		for edgePred := range run.unit.info.EdbPredicates {
-			edgePreds = append(edgePreds, edgePred)
-		}
-		slices.SortFunc(edgePreds, comparePredicateSym)
-		sources := make([]virtualEdgeSource, 0, len(edgePreds))
-		for _, edgePred := range edgePreds {
-			if dep, ok := depByPred[edgePred]; ok {
-				sources = append(sources, virtualEdgeSource{
-					store: dep.loadStore(),
-					pred:  edgePred,
-				})
-			} else {
-				sources = append(sources, virtualEdgeSource{
-					store: assembled.base,
-					pred:  edgePred,
-				})
-			}
-		}
-		graph, buildErr := buildVirtualGraph(ctx, sources, run.unit.virtualOrientation)
-		if ctx.Err() != nil {
-			return
-		}
-		if buildErr != nil {
-			fail(buildErr)
-			return
-		}
-		d := time.Since(start)
-		run.elapsed = &d
-		run.edges = graph.edgeCount
-		run.status = TimingStatusCompleted
-		run.publishGraph(graph)
-		return
-	}
-
 	unitReads, err := newRoutedReadSet(assembled.base, run.unit.baseDeps, assembled.factCounts)
 	if err != nil {
 		fail(err)
@@ -855,6 +813,35 @@ func runCatalogUnit(
 				return
 			}
 		}
+	}
+
+	if run.unit.virtual {
+		edgePreds := make([]ast.PredicateSym, 0, len(run.unit.info.EdbPredicates))
+		for edgePred := range run.unit.info.EdbPredicates {
+			edgePreds = append(edgePreds, edgePred)
+		}
+		slices.SortFunc(edgePreds, comparePredicateSym)
+		sources := make([]virtualEdgeSource, 0, len(edgePreds))
+		for _, edgePred := range edgePreds {
+			sources = append(sources, virtualEdgeSource{
+				store: unitReads.readOnly[edgePred].store,
+				pred:  edgePred,
+			})
+		}
+		graph, buildErr := buildVirtualGraph(ctx, sources, run.unit.virtualOrientation)
+		if ctx.Err() != nil {
+			return
+		}
+		if buildErr != nil {
+			fail(buildErr)
+			return
+		}
+		d := time.Since(start)
+		run.elapsed = &d
+		run.edges = graph.edgeCount
+		run.status = TimingStatusCompleted
+		run.publishGraph(graph)
+		return
 	}
 
 	res, evalErr := evalStratifiedWithRetry(stratifiedEvalParams{
