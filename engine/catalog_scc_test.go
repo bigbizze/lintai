@@ -194,6 +194,7 @@ export default rule("scc.owner-ambient").version(1).program(dl`+"`"+`
 	root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
 
 	session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 4}, typescript.New())
+	session.hooks.disableVirtualReachability = true
 	var mu sync.Mutex
 	unitExecCount := make(map[string]int)
 	session.hooks.beforeSharedEvaluation = func(id string) error {
@@ -354,6 +355,7 @@ export default rule("release.consumer").version(1).program(dl`+"`"+`
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, Explain: tc.explain}, typescript.New())
+			session.hooks.disableVirtualReachability = true
 			tracker := newReleaseTracker(session)
 			callsReleasedBeforeConsumer := false
 			session.hooks.beforeEvaluation = func() {
@@ -376,6 +378,7 @@ export default rule("release.consumer").version(1).program(dl`+"`"+`
 	for _, explain := range []bool{false, true} {
 		t.Run(fmt.Sprintf("failure_path_explain=%v", explain), func(t *testing.T) {
 			session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 2, Explain: explain}, typescript.New())
+			session.hooks.disableVirtualReachability = true
 			tracker := newReleaseTracker(session)
 			session.hooks.beforeSharedEvaluation = func(id string) error {
 				if id == "ts.calls_reach/2" {
@@ -392,6 +395,7 @@ export default rule("release.consumer").version(1).program(dl`+"`"+`
 
 	t.Run("cancellation_path_releases_stores", func(t *testing.T) {
 		session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, Explain: true}, typescript.New())
+		session.hooks.disableVirtualReachability = true
 		ctx, cancel := context.WithCancel(context.Background())
 		tracker := newReleaseTracker(session)
 		session.hooks.beforeSharedEvaluation = func(id string) error {
@@ -424,6 +428,7 @@ export function loadSide(): number { return 1; }
 	root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
 
 	session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 4}, typescript.New())
+	session.hooks.disableVirtualReachability = true
 	var mu sync.Mutex
 	ranUnits := map[string]bool{}
 	session.hooks.beforeSharedEvaluation = func(id string) error {
@@ -563,6 +568,7 @@ export default rule("cancel.waiter").version(1).program(dl`+"`"+`
 	root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
 
 	session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 4}, typescript.New())
+	session.hooks.disableVirtualReachability = true
 	ctx, cancel := context.WithCancel(context.Background())
 	var consumerRan atomic.Bool
 	tracker := newReleaseTracker(session)
@@ -923,6 +929,7 @@ export default rule("timing.v2-consumer").version(1).program(dl`+"`"+`
 	root := testpack.Build(t, repoRoot, workspace, "lintai-rules/*.ts")
 
 	session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 4}, typescript.New())
+	session.hooks.disableVirtualReachability = true
 	const sleepDur = 40 * time.Millisecond
 	session.hooks.beforeSharedEvaluation = func(id string) error {
 		if id == "ts.calls/2" {
@@ -1043,6 +1050,7 @@ func TestCatalogSCCUnitRetryAndPanicRecovery(t *testing.T) {
 		root := testpack.Build(t, repoRoot, ws, "lintai-rules/*.ts")
 
 		session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 2}, typescript.New())
+		session.hooks.disableVirtualReachability = true
 		tracker := newReleaseTracker(session)
 		session.hooks.beforeSharedEvaluation = func(id string) error {
 			if id == "ts.calls/2" {

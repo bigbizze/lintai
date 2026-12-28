@@ -13,7 +13,7 @@ import (
 	"github.com/bigbizze/lintai/runtime"
 )
 
-func runClosureRules(t *testing.T, tsSource string, ruleSources ...string) (Result, TimingReport) {
+func runClosureRulesWithHooks(t *testing.T, tsSource string, setupHooks func(*testHooks), ruleSources ...string) (Result, TimingReport) {
 	t.Helper()
 	repoRoot, err := filepath.Abs("..")
 	if err != nil {
@@ -29,6 +29,9 @@ func runClosureRules(t *testing.T, tsSource string, ruleSources ...string) (Resu
 	session := openTestSession(t, Config{
 		WorkspaceRoot: testpack.Build(t, repoRoot, root, rulePaths...),
 	}, typescript.New(typescript.Options{Files: typescript.FileScopeWalk}))
+	if setupHooks != nil {
+		setupHooks(&session.hooks)
+	}
 	var report *TimingReport
 	result, err := session.Check(WithTimingSink(t.Context(), func(r TimingReport) {
 		report = &r
@@ -40,6 +43,11 @@ func runClosureRules(t *testing.T, tsSource string, ruleSources ...string) (Resu
 		t.Fatal("expected timing report from session.Check")
 	}
 	return result, *report
+}
+
+func runClosureRules(t *testing.T, tsSource string, ruleSources ...string) (Result, TimingReport) {
+	t.Helper()
+	return runClosureRulesWithHooks(t, tsSource, nil, ruleSources...)
 }
 
 func runClosureRule(t *testing.T, tsSource, ruleSource string) Result {
@@ -457,7 +465,10 @@ export default rule(%q).version(1).program(dl`+"`"+`
 	ruleOne := callsReachRule("test.calls-reach-one", "bad")
 	ruleTwo := callsReachRule("test.calls-reach-two", "otherBad")
 
-	singleResult, singleReport := runClosureRules(t, tsSource, ruleOne)
+	ordinary := func(h *testHooks) {
+		h.disableVirtualReachability = true
+	}
+	singleResult, singleReport := runClosureRulesWithHooks(t, tsSource, ordinary, ruleOne)
 	singleIdx := slices.IndexFunc(singleReport.Shared, func(entry SharedTiming) bool {
 		return entry.ID == "ts.calls_reach/2"
 	})
@@ -469,7 +480,7 @@ export default rule(%q).version(1).program(dl`+"`"+`
 	}
 	assertClosureWarning(t, singleResult.Warnings, "test.calls-reach-one", "ts.calls_reach")
 
-	sharedResult, sharedReport := runClosureRules(t, tsSource, ruleOne, ruleTwo)
+	sharedResult, sharedReport := runClosureRulesWithHooks(t, tsSource, ordinary, ruleOne, ruleTwo)
 	idx := slices.IndexFunc(sharedReport.Shared, func(entry SharedTiming) bool {
 		return entry.ID == "ts.calls_reach/2"
 	})

@@ -256,56 +256,17 @@ func TestRecognizeVirtualClosuresRealTypeScriptCatalog(t *testing.T) {
 	catalog, schemaDecls := typeScriptCatalogForTest(t)
 	graph := buildCatalogGraph(catalog, schemaDecls)
 
-	defs := recognizeVirtualClosures(graph, prototypeVirtualClosures)
-	callsReach := ast.PredicateSym{Symbol: "ts.calls_reach", Arity: 2}
-	calls := ast.PredicateSym{Symbol: "ts.calls", Arity: 2}
-
-	if len(defs) != 1 {
-		t.Fatalf("prototype recognized %d closures (%v), want 1", len(defs), defs)
+	defs := recognizeVirtualClosures(graph, catalogVirtualClosures)
+	if len(defs) != len(catalogVirtualClosures) {
+		t.Fatalf("catalogVirtualClosures recognized %d closures (%v), want %d", len(defs), defs, len(catalogVirtualClosures))
 	}
-	def, ok := defs[callsReach]
-	if !ok {
-		t.Fatalf("expected %s to be recognized in TypeScript catalog", callsReach)
-	}
-	if !reflect.DeepEqual(def.edges, []ast.PredicateSym{calls}) {
-		t.Fatalf("edges = %v, want [%s]", def.edges, calls)
-	}
-	if def.orientation != virtualRightRecursive {
-		t.Fatalf("orientation = %v, want virtualRightRecursive", def.orientation)
-	}
-
-	stage1Specs := []virtualClosureSpec{
-		{
-			symbol: ast.PredicateSym{Symbol: "ts.imports_reach", Arity: 2},
-			edges:  []ast.PredicateSym{{Symbol: "ts.module_imports", Arity: 2}},
-		},
-		{
-			symbol: callsReach,
-			edges:  []ast.PredicateSym{calls},
-		},
-		{
-			symbol: ast.PredicateSym{Symbol: "ts.calls_or_refs_reach", Arity: 2},
-			edges: []ast.PredicateSym{
-				calls,
-				{Symbol: "ts.references", Arity: 2},
-			},
-		},
-		{
-			symbol: ast.PredicateSym{Symbol: "ts.type_contains", Arity: 2},
-			edges:  []ast.PredicateSym{{Symbol: "ts.type_child", Arity: 2}},
-		},
-	}
-	stage1Defs := recognizeVirtualClosures(graph, stage1Specs)
-	if len(stage1Defs) != len(stage1Specs) {
-		t.Fatalf("stage 1 recognized %d closures (%v), want %d", len(stage1Defs), stage1Defs, len(stage1Specs))
-	}
-	for _, spec := range stage1Specs {
-		got, exists := stage1Defs[spec.symbol]
+	for _, spec := range catalogVirtualClosures {
+		got, exists := defs[spec.symbol]
 		if !exists {
-			t.Fatalf("stage 1 closure %s not recognized", spec.symbol)
+			t.Fatalf("closure %s not recognized", spec.symbol)
 		}
 		if !reflect.DeepEqual(got.edges, spec.edges) || got.orientation != virtualRightRecursive {
-			t.Fatalf("stage 1 closure %s = %+v, want edges=%v right-recursive", spec.symbol, got, spec.edges)
+			t.Fatalf("closure %s = %+v, want edges=%v right-recursive", spec.symbol, got, spec.edges)
 		}
 	}
 }

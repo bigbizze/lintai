@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	mangleanalysis "codeberg.org/TauCeti/mangle-go/analysis"
 	"codeberg.org/TauCeti/mangle-go/ast"
 	"codeberg.org/TauCeti/mangle-go/factstore"
 )
@@ -884,5 +885,240 @@ func TestVirtualGraphConcurrentReadersRace(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		t.Fatal(err)
+	}
+}
+
+type panickingReadOnlyStore struct {
+	factstore.ReadOnlyFactStore
+	panicVal any
+}
+
+func (s panickingReadOnlyStore) GetFacts(ast.Atom, func(ast.Atom) error) error {
+	panic(s.panicVal)
+}
+
+func TestVirtualGraphProofViewOrderPreferenceAndBudget(t *testing.T) {
+	edgeSym := ast.PredicateSym{Symbol: "edge", Arity: 2}
+	reachSym := ast.PredicateSym{Symbol: "reach", Arity: 2}
+
+	// Include terms that exercise whole-atom comparator ordering (/a vs /a%20b,
+	// where % < , and % < )) and identical printed forms ([0] vs [0.0]).
+	nameA, err := ast.Name("/a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nameAPct, err := ast.Name("/a%20b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listInt := ast.List([]ast.Constant{ast.Number(0)})
+	listFloat := ast.List([]ast.Constant{ast.Float64(0.0)})
+
+	orderEdges := [][2]ast.BaseTerm{
+		{nameA, nameA},
+		{nameA, nameAPct},
+		{nameAPct, nameA},
+		{listInt, ast.Number(1)},
+		{listFloat, ast.Number(0)},
+		{listInt, listInt},
+		{listFloat, listFloat},
+	}
+	orderGraph, err := buildVirtualGraph(context.Background(), []virtualEdgeSource{
+		{store: buildEdgeStore("edge", orderEdges), pred: edgeSym},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a materialized reference store wrapped in explanationFactStore.
+	refStore := factstore.NewMultiIndexedArrayInMemoryStore()
+	for _, atom := range referenceClosure(reachSym, orderEdges) {
+		refStore.Add(atom)
+	}
+	refExplain := explanationFactStore{ReadOnlyFactStore: refStore}
+
+	proofView := newVirtualGraphView(virtualGraphViewConfig{
+		pred:         reachSym,
+		graph:        orderGraph,
+		orientation:  virtualRightRecursive,
+		budget:       newVirtualAttemptBudget(100, 0, nil, 0),
+		proofMode:    true,
+		abortOnError: true,
+	})
+	proofExplain := explanationFactStore{ReadOnlyFactStore: proofView}
+
+	queries := []ast.Atom{
+		ast.NewAtom("reach", ast.Variable{Symbol: "X"}, ast.Variable{Symbol: "Y"}),
+		ast.NewAtom("reach", ast.Variable{Symbol: "X"}, ast.Variable{Symbol: "X"}),
+		ast.NewAtom("reach", nameA, ast.Variable{Symbol: "Y"}),
+		ast.NewAtom("reach", ast.Variable{Symbol: "X"}, nameA),
+	}
+	for _, q := range queries {
+		var want, got []ast.Atom
+		sameVar := isSameNamedVar(q.Args[0], q.Args[1])
+		if err := refExplain.GetFacts(q, func(a ast.Atom) error {
+			if sameVar && !a.Args[0].Equals(a.Args[1]) {
+				return nil
+			}
+			want = append(want, a)
+			return nil
+		}); err != nil {
+			t.Fatalf("ref GetFacts(%v): %v", q, err)
+		}
+		if err := proofExplain.GetFacts(q, func(a ast.Atom) error { got = append(got, a); return nil }); err != nil {
+			t.Fatalf("proof GetFacts(%v): %v", q, err)
+		}
+		if len(got) != len(want) {
+			t.Fatalf("query %v: len=%d, want %d", q, len(got), len(want))
+		}
+		for i := range want {
+			if !got[i].Equals(want[i]) {
+				t.Fatalf("query %v row %d: got %v (%#v), want %v (%#v)", q, i, got[i], got[i].Args, want[i], want[i].Args)
+			}
+		}
+	}
+
+	// Proof membership prefers reverse for right recursion even when outDeg(src) < inDeg(dst).
+	skewEdges := strEdges(
+		[2]string{"src", "dead"},
+		[2]string{"p1", "dst"},
+		[2]string{"p2", "dst"},
+		[2]string{"p3", "dst"},
+		[2]string{"p4", "dst"},
+	)
+	skewGraph, err := buildVirtualGraph(context.Background(), []virtualEdgeSource{
+		{store: buildEdgeStore("edge", skewEdges), pred: edgeSym},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rightProof := newVirtualGraphView(virtualGraphViewConfig{
+		pred:        reachSym,
+		graph:       skewGraph,
+		orientation: virtualRightRecursive,
+		budget:      newVirtualAttemptBudget(100, 0, nil, 0),
+		proofMode:   true,
+	})
+	if rightProof.Contains(ast.NewAtom("reach", ast.String("src"), ast.String("dst"))) {
+		t.Fatal("unexpected reach(src, dst)")
+	}
+	// Reverse from dst discovers 4 pairs (p1..p4 -> dst), not 1 (src -> dead).
+	if rightProof.Counters().MemoPairs != 4 || rightProof.Counters().Traversals != 1 {
+		t.Fatalf("right proof membership counters = %+v, want memo=4 traversals=1", rightProof.Counters())
+	}
+
+	// Proof budget bounds memo pairs + buffered rows together, aborts from Contains
+	// with virtualAbortPanic, and never reports absence on an incomplete search.
+	tightBudget := newVirtualAttemptBudget(2, 0, nil, 0)
+	tightView := newVirtualGraphView(virtualGraphViewConfig{
+		pred:         reachSym,
+		graph:        skewGraph,
+		orientation:  virtualRightRecursive,
+		budget:       tightBudget,
+		proofMode:    true,
+		abortOnError: true,
+	})
+	var panicked any
+	func() {
+		defer func() { panicked = recover() }()
+		_ = tightView.Contains(ast.NewAtom("reach", ast.String("src"), ast.String("dst")))
+	}()
+	abort, ok := panicked.(virtualAbortPanic)
+	if !ok || !isFactLimitError(abort.err) {
+		t.Fatalf("Contains recovered = %#v, want virtualAbortPanic with fact limit error", panicked)
+	}
+	if tightBudget.MemoPairs() != 2 || tightBudget.BufferedRows() != 0 {
+		t.Fatalf("budget after abort: memo=%d buf=%d, want 2, 0", tightBudget.MemoPairs(), tightBudget.BufferedRows())
+	}
+
+	// Tie-group buffering counts buffered rows together with memo pairs and releases on abort.
+	tieBudget := newVirtualAttemptBudget(3, 0, nil, 0)
+	tieView := newVirtualGraphView(virtualGraphViewConfig{
+		pred:         reachSym,
+		graph:        orderGraph,
+		orientation:  virtualRightRecursive,
+		budget:       tieBudget,
+		proofMode:    true,
+		abortOnError: true,
+	})
+	panicked = nil
+	func() {
+		defer func() { panicked = recover() }()
+		_ = tieView.GetFacts(ast.NewAtom("reach", ast.Variable{Symbol: "X"}, ast.Variable{Symbol: "Y"}), func(ast.Atom) error {
+			return nil
+		})
+	}()
+	abort, ok = panicked.(virtualAbortPanic)
+	if !ok || !isFactLimitError(abort.err) {
+		t.Fatalf("tie-group recovered = %#v, want virtualAbortPanic with fact limit error", panicked)
+	}
+	if tieBudget.BufferedRows() != 0 {
+		t.Fatalf("buffered rows leaked after panic: %d", tieBudget.BufferedRows())
+	}
+
+	// Cancellation mid-proof returns context.Canceled and does not produce a partial proof.
+	chainEdges := strEdges([2]string{"a", "b"}, [2]string{"b", "c"}, [2]string{"c", "d"})
+	chainRaw := buildEdgeStore("edge", chainEdges)
+	chainGraph, err := buildVirtualGraph(context.Background(), []virtualEdgeSource{
+		{store: chainRaw, pred: edgeSym},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var reads routedReadSet
+	if err := reads.addMaterializedUnknown(edgeSym, &cancellingEdgeStore{
+		ReadOnlyFactStore: chainRaw,
+		cancelAfter:       1,
+		cancel:            cancel,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reads.reserveVirtual(reachSym); err != nil {
+		t.Fatal(err)
+	}
+	cancelView := newVirtualGraphView(virtualGraphViewConfig{
+		ctx:          cancelCtx,
+		pred:         reachSym,
+		graph:        chainGraph,
+		orientation:  virtualRightRecursive,
+		budget:       newVirtualAttemptBudget(100, 0, nil, 0),
+		proofMode:    true,
+		abortOnError: true,
+	})
+	cancelStore, err := reads.storeWithVirtualOverlay(factstore.NewMultiIndexedArrayInMemoryStore(), map[ast.PredicateSym]factstore.ReadOnlyFactStore{
+		reachSym: cancelView,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, _, _ := analyzeSnippet(t, `
+		Decl edge(A, B) descr [extensional()].
+		Decl reach(A, B).
+		reach(A, B) :- edge(A, B).
+		reach(A, C) :- edge(A, B), reach(B, C).
+	`)
+	lines, partial, err := explainGoal(cancelCtx, info, cancelStore, ast.NewAtom("reach", ast.String("a"), ast.String("d")))
+	if !errors.Is(err, context.Canceled) || partial || lines != nil {
+		t.Fatalf("mid-proof cancel = (%v, %v, %v), want (nil, false, context.Canceled)", lines, partial, err)
+	}
+
+	// Unrelated panics are not swallowed by explainGoal.
+	panicked = nil
+	func() {
+		defer func() { panicked = recover() }()
+		panicInfo := &mangleanalysis.ProgramInfo{
+			Rules: []ast.Clause{
+				{
+					Head:     ast.NewAtom("goal", ast.Variable{Symbol: "X"}),
+					Premises: []ast.Term{ast.NewAtom("edge", ast.Variable{Symbol: "X"}, ast.Variable{Symbol: "Y"})},
+				},
+			},
+		}
+		_, _, _ = explainGoal(context.Background(), panicInfo, panickingReadOnlyStore{panicVal: "unrelated boom"}, ast.NewAtom("goal", ast.String("a")))
+	}()
+	if panicked != "unrelated boom" {
+		t.Fatalf("explainGoal swallowed unrelated panic: got %#v, want %q", panicked, "unrelated boom")
 	}
 }

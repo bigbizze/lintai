@@ -18,6 +18,7 @@ import (
 	"codeberg.org/TauCeti/mangle-go/ast"
 	"codeberg.org/TauCeti/mangle-go/factstore"
 	"github.com/bigbizze/lintai/backend"
+	"github.com/bigbizze/lintai/backend/typescript"
 	"github.com/bigbizze/lintai/diagnostics"
 	"github.com/bigbizze/lintai/facts"
 	"github.com/bigbizze/lintai/internal/testpack"
@@ -29,6 +30,7 @@ type virtualRunCapture struct {
 	err      error
 	timing   *TimingReport
 	events   []virtualAttemptEvent
+	proofs   map[string]virtualProofStats
 	unitsRan map[string]int
 	released map[string]int
 }
@@ -189,7 +191,7 @@ func buildTSRulePack(t *testing.T, files map[string]string) string {
 
 func newCaptureHooks(enableVirtual bool, out *virtualRunCapture, mu *sync.Mutex, setupHooks func(*testHooks)) testHooks {
 	h := testHooks{
-		enableVirtualReachability: enableVirtual,
+		disableVirtualReachability: !enableVirtual,
 		beforeSharedEvaluation: func(id string) error {
 			mu.Lock()
 			out.unitsRan[id]++
@@ -204,6 +206,14 @@ func newCaptureHooks(enableVirtual bool, out *virtualRunCapture, mu *sync.Mutex,
 		onVirtualAttempt: func(ev virtualAttemptEvent) {
 			mu.Lock()
 			out.events = append(out.events, ev)
+			mu.Unlock()
+		},
+		onVirtualProof: func(ruleID string, stats virtualProofStats) {
+			mu.Lock()
+			if out.proofs == nil {
+				out.proofs = make(map[string]virtualProofStats)
+			}
+			out.proofs[ruleID] = stats
 			mu.Unlock()
 		},
 	}
@@ -413,38 +423,7 @@ func TestVirtualRuntimeSemantics(t *testing.T) {
 }
 
 func TestVirtualRuntimeSwitchExplainAndPlan(t *testing.T) {
-	root := buildTSRulePack(t, map[string]string{
-		"r.ts": makeRootReachRule("switch.rule", "ts:a", ""),
-	})
 	prod := makeTSVirtualProducer(t, true, [][2]string{{"a", "b"}, {"b", "c"}}, []string{"a", "b", "c"}, nil, "")
-
-	t.Run("explain_stays_on_ordinary_path", func(t *testing.T) {
-		cfg := Config{WorkspaceRoot: root, RuleWorkers: 1, Explain: true}
-		ctrl := runCapturedCheck(t, context.Background(), cfg, false, prod, nil)
-		virt := runCapturedCheck(t, context.Background(), cfg, true, prod, nil)
-		if ctrl.err != nil || virt.err != nil {
-			t.Fatalf("errors: ctrl=%v virt=%v", ctrl.err, virt.err)
-		}
-		if !reflect.DeepEqual(virt.result, ctrl.result) {
-			t.Fatalf("explain result differs:\nvirt: %+v\nctrl: %+v", virt.result, ctrl.result)
-		}
-		if len(virt.result.Diagnostics) != 2 || len(virt.result.Diagnostics[0].Explanation) == 0 {
-			t.Fatalf("expected populated explanations, got %+v", virt.result.Diagnostics)
-		}
-		if virt.unitsRan["virtual:ts.calls_reach/2"] != 0 || virt.unitsRan["ts.calls_reach/2"] != 1 {
-			t.Fatalf("explain must stay on ordinary path, unitsRan=%+v", virt.unitsRan)
-		}
-		if len(virt.events) != 0 {
-			t.Fatalf("explain must emit no virtual events, got %+v", virt.events)
-		}
-		zeroTimingDurations(ctrl.timing)
-		zeroTimingDurations(virt.timing)
-		ctrlJSON, _ := json.Marshal(ctrl.timing)
-		virtJSON, _ := json.Marshal(virt.timing)
-		if string(ctrlJSON) != string(virtJSON) {
-			t.Fatalf("timing JSON mismatch:\nvirt: %s\nctrl: %s", virtJSON, ctrlJSON)
-		}
-	})
 
 	t.Run("logical_info_unchanged_and_physical_removes_virtual_stratum", func(t *testing.T) {
 		cat, err := bindProducers([]backend.Producer{prod})
@@ -623,6 +602,7 @@ func TestVirtualRuntimeOwnership(t *testing.T) {
 		root := buildTSRulePackIn(t, workspace, steps[0].files)
 		virtSession := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 2}, prod)
 		ctrlSession := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 2}, prod)
+		ctrlSession.hooks.disableVirtualReachability = true
 
 		for i, step := range steps {
 			if i > 0 {
@@ -1121,6 +1101,405 @@ func TestVirtualRuntimeLimitsAndRetry(t *testing.T) {
 			panic("boom")
 		}); err == nil || !strings.Contains(err.Error(), "evaluation failed: boom") {
 			t.Fatalf("unexpected non-virtual panic error: %v", err)
+		}
+	})
+}
+
+func TestVirtualStage1CatalogClosures(t *testing.T) {
+	workspace := t.TempDir()
+	writeTestFile(t, workspace, "tsconfig.json", `{
+  "compilerOptions": { "strict": true, "target": "ES2022", "module": "ESNext", "moduleResolution": "bundler", "types": [] },
+  "include": ["src"]
+}
+`)
+	// Cyclic + disconnected imports, calls, call/ref union, and types.
+	writeTestFile(t, workspace, "src/mod_c.ts", `export function fC(): number { return 1; }
+`)
+	writeTestFile(t, workspace, "src/mod_b.ts", `import { fA } from "./mod_a";
+import { fC } from "./mod_c";
+export function fB(flag: boolean): number { return flag ? fA(false) : fC(); }
+`)
+	writeTestFile(t, workspace, "src/mod_a.ts", `import { fB } from "./mod_b";
+export function fRefEnd(): number { return 2; }
+export function fRefMid(): number { return fRefEnd(); }
+export function fA(flag: boolean): number {
+  const cb = fRefMid;
+  return flag ? fB(false) + cb() : 0;
+}
+`)
+	writeTestFile(t, workspace, "src/dis_e.ts", `export function fE(): number { return 3; }
+`)
+	writeTestFile(t, workspace, "src/dis_d.ts", `import { fE } from "./dis_e";
+export function fD(): number { return fE(); }
+`)
+	writeTestFile(t, workspace, "src/isolated.ts", `export function fIso(): number { return 4; }
+`)
+	writeTestFile(t, workspace, "src/types.ts", `export interface LeafType { leaf: number; }
+export interface CycleB { back: CycleA; leaf: LeafType; }
+export interface CycleA { next: CycleB; }
+export interface DisB { val: string; }
+export interface DisA { other: DisB; }
+export interface IsoType { only: boolean; }
+export function useTypes(a: CycleA, d: DisA, i: IsoType): number { return a && d && i ? 1 : 0; }
+`)
+
+	ruleFiles := map[string]string{
+		"imports.ts": makeTSRuleSource("stage1.imports", ``, `
+			Decl violation(Mod, Kind, To).
+			violation(Mod, "pos", To) :-
+				ts.module_path(Mod, From),
+				lintai.glob(From, "src/mod_a.ts"),
+				ts.imports_reach(From, To).
+			violation(Mod, "neg", To) :-
+				ts.module_path(Mod, From),
+				lintai.glob(From, "src/mod_a.ts"),
+				ts.module_path(_, To),
+				!ts.imports_reach(From, To).
+		`, "violation", "", `(row) => row.Kind + ":" + row.To`),
+		"calls.ts": makeTSRuleSource("stage1.calls", ``, `
+			Decl violation(Fn, Kind, Target).
+			violation(Fn, "pos", Target) :-
+				ts.fn(Fn, _, "fA"),
+				ts.calls_reach(Fn, Target).
+			violation(Fn, "neg", Target) :-
+				ts.fn(Fn, _, "fA"),
+				ts.fn(Target, _, _),
+				!ts.calls_reach(Fn, Target).
+		`, "violation", "", `(row) => row.Kind + ":" + row.Target`),
+		"calls_or_refs.ts": makeTSRuleSource("stage1.calls_or_refs", ``, `
+			Decl violation(Fn, Kind, Target).
+			violation(Fn, "pos", Target) :-
+				ts.fn(Fn, _, "fA"),
+				ts.calls_or_refs_reach(Fn, Target).
+			violation(Fn, "neg", Target) :-
+				ts.fn(Fn, _, "fA"),
+				ts.fn(Target, _, _),
+				!ts.calls_or_refs_reach(Fn, Target).
+		`, "violation", "", `(row) => row.Kind + ":" + row.Target`),
+		"types.ts": makeTSRuleSource("stage1.types", ``, `
+			Decl root_type(Fn, T).
+			root_type(Fn, T) :-
+				ts.fn(Fn, _, "useTypes"),
+				ts.fn_signature(Fn, Sig),
+				ts.signature_param(Sig, 0, T).
+			Decl named_type(T, Name).
+			named_type(T, Name) :- ts.type_named(T, _, Name).
+			Decl violation(Fn, Kind, Name).
+			violation(Fn, "pos", Name) :-
+				root_type(Fn, T),
+				ts.type_contains(T, Inner),
+				named_type(Inner, Name).
+			violation(Fn, "neg", Name) :-
+				root_type(Fn, T),
+				named_type(Other, Name),
+				!ts.type_contains(T, Other).
+		`, "violation", "", `(row) => row.Kind + ":" + row.Name`),
+	}
+	root := buildTSRulePackIn(t, workspace, ruleFiles)
+
+	cfg := Config{WorkspaceRoot: root, RuleWorkers: 2}
+	ctrl := runCapturedCheck(t, context.Background(), cfg, false, typescript.New(), nil)
+	virt := runCapturedCheck(t, context.Background(), cfg, true, typescript.New(), nil)
+	if ctrl.err != nil || virt.err != nil {
+		t.Fatalf("errors: ctrl=%v virt=%v", ctrl.err, virt.err)
+	}
+	if !reflect.DeepEqual(virt.result.Diagnostics, ctrl.result.Diagnostics) {
+		t.Fatalf("diagnostics mismatch:\nvirt: %+v\nctrl: %+v", virt.result.Diagnostics, ctrl.result.Diagnostics)
+	}
+
+	byRule := diagnosticsByRule(virt.result.Diagnostics)
+	for _, id := range []string{"stage1.imports", "stage1.calls", "stage1.calls_or_refs", "stage1.types"} {
+		var hasPos, hasNeg bool
+		for _, d := range byRule[id] {
+			if strings.HasPrefix(d.Message, "pos:") {
+				hasPos = true
+			}
+			if strings.HasPrefix(d.Message, "neg:") {
+				hasNeg = true
+			}
+		}
+		if !hasPos || !hasNeg {
+			t.Fatalf("rule %s expected both positive and negated findings, got %+v", id, byRule[id])
+		}
+	}
+
+	for _, unit := range []string{
+		"virtual:ts.imports_reach/2",
+		"virtual:ts.calls_reach/2",
+		"virtual:ts.calls_or_refs_reach/2",
+		"virtual:ts.type_contains/2",
+	} {
+		if virt.unitsRan[unit] != 1 {
+			t.Fatalf("expected %s to run once, got unitsRan=%+v", unit, virt.unitsRan)
+		}
+	}
+	for _, ordUnit := range []string{
+		"ts.imports_reach/2",
+		"ts.calls_reach/2",
+		"ts.calls_or_refs_reach/2",
+		"ts.type_contains/2",
+	} {
+		if virt.unitsRan[ordUnit] != 0 {
+			t.Fatalf("ordinary unit %s should not run, got unitsRan=%+v", ordUnit, virt.unitsRan)
+		}
+	}
+	for _, ev := range virt.events {
+		if ev.counters.Unbound != 0 {
+			t.Fatalf("expected zero unbound lookups, got %+v", ev)
+		}
+	}
+}
+
+func TestVirtualExplainMatchesOrdinaryControl(t *testing.T) {
+	// Cycle c0->c1->c2->c0, long path p0->p1->p2->p3->p4->p5->p6, and isolated node for negation.
+	nodes := []string{"c0", "c1", "c2", "p0", "p1", "p2", "p3", "p4", "p5", "p6", "iso"}
+	edges := [][2]string{
+		{"c0", "c1"}, {"c1", "c2"}, {"c2", "c0"},
+		{"p0", "p1"}, {"p1", "p2"}, {"p2", "p3"}, {"p3", "p4"}, {"p4", "p5"}, {"p5", "p6"},
+	}
+	prod := makeTSVirtualProducer(t, true, edges, nodes, nil, "")
+
+	root := buildTSRulePack(t, map[string]string{
+		"explain.ts": makeTSRuleSource("exp.all",
+			`{ cyc_root: [["ts:c0"]], path_root: [["ts:p0"]], path_end: [["ts:p6"]], iso: [["ts:iso"]] }`,
+			`
+				Decl cyc_root(A) descr [extensional()].
+				Decl path_root(A) descr [extensional()].
+				Decl path_end(B) descr [extensional()].
+				Decl iso(B) descr [extensional()].
+				Decl violation(A, Kind, B).
+				violation(A, "cycle", A) :- cyc_root(A), ts.calls_reach(A, A).
+				violation(A, "path", B) :- path_root(A), path_end(B), ts.calls_reach(A, B).
+				violation(A, "neg", B) :- path_root(A), iso(B), !ts.calls_reach(A, B).
+			`,
+			"violation", "", `(row) => row.Kind + ":" + row.A + "->" + row.B`,
+		),
+	})
+
+	explainCfg := Config{WorkspaceRoot: root, RuleWorkers: 1, Explain: true}
+	noExplainCfg := Config{WorkspaceRoot: root, RuleWorkers: 1, Explain: false}
+
+	ctrl := runCapturedCheck(t, context.Background(), explainCfg, false, prod, nil)
+	virtNoExplain := runCapturedCheck(t, context.Background(), noExplainCfg, true, prod, nil)
+	var edgeReleasedBeforeEval atomic.Bool
+	var edgeReleased atomic.Bool
+	virtExplain := runCapturedCheck(t, context.Background(), explainCfg, true, prod, func(h *testHooks) {
+		origRelease := h.onUnitStoreReleased
+		h.onUnitStoreReleased = func(id string) {
+			origRelease(id)
+			if id == "ts.calls/2" {
+				edgeReleased.Store(true)
+			}
+		}
+		h.beforeEvaluation = func() {
+			if edgeReleased.Load() {
+				edgeReleasedBeforeEval.Store(true)
+			}
+		}
+	})
+
+	if ctrl.err != nil || virtNoExplain.err != nil || virtExplain.err != nil {
+		t.Fatalf("errors: ctrl=%v noExplain=%v explain=%v", ctrl.err, virtNoExplain.err, virtExplain.err)
+	}
+	if edgeReleasedBeforeEval.Load() {
+		t.Fatal("ts.calls/2 edge input must remain held until explanation completes")
+	}
+	if virtExplain.released["ts.calls/2"] != 1 || virtExplain.released["virtual:ts.calls_reach/2"] != 1 {
+		t.Fatalf("expected graph and edge inputs released once after explain, got %+v", virtExplain.released)
+	}
+	if !reflect.DeepEqual(virtExplain.result.Diagnostics, ctrl.result.Diagnostics) {
+		t.Fatalf("explain diagnostics mismatch:\nvirt: %+v\nctrl: %+v", virtExplain.result.Diagnostics, ctrl.result.Diagnostics)
+	}
+	strippedExplain := cloneDiagnostics(virtExplain.result.Diagnostics)
+	for i := range strippedExplain {
+		strippedExplain[i].Explanation = nil
+	}
+	if !reflect.DeepEqual(strippedExplain, virtNoExplain.result.Diagnostics) {
+		t.Fatalf("diagnostics apart from explanation differed:\nexplain:    %+v\nno-explain: %+v", strippedExplain, virtNoExplain.result.Diagnostics)
+	}
+	if virtExplain.unitsRan["virtual:ts.calls_reach/2"] != 1 || virtExplain.unitsRan["ts.calls_reach/2"] != 0 {
+		t.Fatalf("explain must use virtual path, unitsRan=%+v", virtExplain.unitsRan)
+	}
+	zeroTimingDurations(virtNoExplain.timing)
+	zeroTimingDurations(virtExplain.timing)
+	noExplainJSON, _ := json.Marshal(virtNoExplain.timing)
+	explainJSON, _ := json.Marshal(virtExplain.timing)
+	if string(explainJSON) != string(noExplainJSON) {
+		t.Fatalf("timing JSON mismatch between explain and non-explain:\nexplain:    %s\nno-explain: %s", explainJSON, noExplainJSON)
+	}
+	if len(virtExplain.result.Diagnostics) != 3 {
+		t.Fatalf("expected 3 findings (cycle, path, neg), got %+v", virtExplain.result.Diagnostics)
+	}
+	for _, d := range virtExplain.result.Diagnostics {
+		if len(d.Explanation) <= 1 {
+			t.Fatalf("explanation for %s returned goal alone without premises: %q", d.Message, d.Explanation)
+		}
+		joined := strings.Join(d.Explanation, "\n")
+		switch {
+		case strings.HasPrefix(d.Message, "cycle:"), strings.HasPrefix(d.Message, "path:"):
+			for _, want := range []string{"ts.calls_reach(", "ts.calls(", "ts.call_edge(", "ts.site_owner("} {
+				if !strings.Contains(joined, want) {
+					t.Fatalf("%s explanation missing premise %q:\n%s", d.Message, want, joined)
+				}
+			}
+		case strings.HasPrefix(d.Message, "neg:"):
+			if !strings.Contains(joined, "!ts.calls_reach(") {
+				t.Fatalf("neg explanation missing negated premise:\n%s", joined)
+			}
+		}
+	}
+	if !reflect.DeepEqual(virtExplain.events, virtNoExplain.events) {
+		t.Fatalf("proof lookups changed evaluation counters:\nexplain:    %+v\nno-explain: %+v", virtExplain.events, virtNoExplain.events)
+	}
+	proofStats := virtExplain.proofs["exp.all"]
+	callsReachSym := ast.PredicateSym{Symbol: "ts.calls_reach", Arity: 2}
+	if proofStats.partialProofs != 0 {
+		t.Fatalf("expected 0 partial proofs, got %d", proofStats.partialProofs)
+	}
+	if c := proofStats.graphs[callsReachSym]; c.Membership == 0 || c.MemoPairs == 0 {
+		t.Fatalf("expected non-zero proof counters for ts.calls_reach, got %+v", c)
+	}
+}
+
+func TestVirtualExplainUnboundBudgetAndCancellation(t *testing.T) {
+	callsReachSym := ast.PredicateSym{Symbol: "ts.calls_reach", Arity: 2}
+
+	t.Run("unbound_proof_read", func(t *testing.T) {
+		nodes := []string{"a", "b", "c", "x", "y"}
+		edges := [][2]string{{"a", "b"}, {"b", "c"}, {"x", "y"}}
+		prod := makeTSVirtualProducer(t, true, edges, nodes, nil, "")
+
+		// Written order starts with unbound ts.calls_reach(A, B); evaluation reorders
+		// to sink(B), ts.calls_reach(A, B), anchor(Anchor) (0 unbound eval lookups),
+		// while provenance follows written order and executes an unbound proof read.
+		root := buildTSRulePack(t, map[string]string{
+			"unbound.ts": makeTSRuleSource("exp.unbound",
+				`{ sink: [["ts:c"]] }`,
+				`
+					Decl sink(B) descr [extensional()].
+					Decl violation(Anchor).
+					violation(Anchor) :- ts.calls_reach(A, B), sink(B), ts.anchor(Anchor).
+				`,
+				"violation", "", `(row) => row.Anchor`,
+			),
+		})
+
+		explainCfg := Config{WorkspaceRoot: root, RuleWorkers: 1, Explain: true}
+		noExplainCfg := Config{WorkspaceRoot: root, RuleWorkers: 1, Explain: false}
+		ctrl := runCapturedCheck(t, context.Background(), explainCfg, false, prod, nil)
+		virtNoExplain := runCapturedCheck(t, context.Background(), noExplainCfg, true, prod, nil)
+		virtExplain := runCapturedCheck(t, context.Background(), explainCfg, true, prod, nil)
+
+		if ctrl.err != nil || virtNoExplain.err != nil || virtExplain.err != nil {
+			t.Fatalf("errors: ctrl=%v noExplain=%v explain=%v", ctrl.err, virtNoExplain.err, virtExplain.err)
+		}
+		if !reflect.DeepEqual(virtExplain.result.Diagnostics, ctrl.result.Diagnostics) {
+			t.Fatalf("diagnostics mismatch:\nvirt: %+v\nctrl: %+v", virtExplain.result.Diagnostics, ctrl.result.Diagnostics)
+		}
+		if len(virtExplain.result.Diagnostics) != 1 || len(virtExplain.result.Diagnostics[0].Explanation) <= 1 {
+			t.Fatalf("expected full explanation with premises, got %+v", virtExplain.result.Diagnostics)
+		}
+		if !reflect.DeepEqual(virtExplain.events, virtNoExplain.events) {
+			t.Fatalf("evaluation counters differed with explain:\nexplain:    %+v\nno-explain: %+v", virtExplain.events, virtNoExplain.events)
+		}
+		if virtExplain.events[0].counters.Unbound != 0 {
+			t.Fatalf("expected zero unbound evaluation lookups, got %+v", virtExplain.events[0])
+		}
+		if c := virtExplain.proofs["exp.unbound"].graphs[callsReachSym]; c.Unbound == 0 {
+			t.Fatalf("expected unbound proof lookup, got %+v", c)
+		}
+	})
+
+	t.Run("exhausted_proof_budget_positive_and_negated", func(t *testing.T) {
+		// Base edge store (C=0).
+		// Positive path: a -> m1 -> m2 -> dst (M=3 forward from a).
+		// Negated root:  n0 -> dead (M=1 forward from n0; outDeg(n0)=1 < inDeg(dst)=21).
+		// Huge fan-in:   p00..p19 -> dst (20 extra predecessors -> reverse from dst discovers 23 pairs > L=10).
+		nodes := []string{"a", "m1", "m2", "dst", "n0", "dead"}
+		edges := [][2]string{{"a", "m1"}, {"m1", "m2"}, {"m2", "dst"}, {"n0", "dead"}}
+		for i := range 20 {
+			p := fmt.Sprintf("p%02d", i)
+			nodes = append(nodes, p)
+			edges = append(edges, [2]string{p, "dst"})
+		}
+		prod := makeTSVirtualProducer(t, false, edges, nodes, nil, "")
+
+		root := buildTSRulePack(t, map[string]string{
+			"budget.ts": makeTSRuleSource("exp.budget",
+				`{ pos_root: [["ts:a"]], neg_root: [["ts:n0"]], target: [["ts:dst"]] }`,
+				`
+					Decl pos_root(A) descr [extensional()].
+					Decl neg_root(A) descr [extensional()].
+					Decl target(B) descr [extensional()].
+					Decl violation(A, Kind, B).
+					violation(A, "pos", B) :- pos_root(A), ts.calls_reach(A, B), target(B).
+					violation(A, "neg", B) :- neg_root(A), target(B), !ts.calls_reach(A, B).
+				`,
+				"violation", "", `(row) => row.Kind + ":" + row.A + "->" + row.B`,
+			),
+		})
+
+		noExplain := runCapturedCheck(t, context.Background(), Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: 10, Explain: false}, true, prod, nil)
+		withExplain := runCapturedCheck(t, context.Background(), Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: 10, Explain: true}, true, prod, nil)
+
+		if noExplain.err != nil || withExplain.err != nil {
+			t.Fatalf("unexpected errors: noExplain=%v withExplain=%v", noExplain.err, withExplain.err)
+		}
+		if len(withExplain.result.Diagnostics) != 2 {
+			t.Fatalf("expected 2 findings, got %+v", withExplain.result.Diagnostics)
+		}
+		stripped := cloneDiagnostics(withExplain.result.Diagnostics)
+		for i := range stripped {
+			stripped[i].Explanation = nil
+		}
+		if !reflect.DeepEqual(stripped, noExplain.result.Diagnostics) {
+			t.Fatalf("verdict differed on exhausted proof budget:\nexplain:    %+v\nno-explain: %+v", stripped, noExplain.result.Diagnostics)
+		}
+		if !reflect.DeepEqual(withExplain.events, noExplain.events) {
+			t.Fatalf("evaluation counters differed on exhausted proof budget:\nexplain:    %+v\nno-explain: %+v", withExplain.events, noExplain.events)
+		}
+		for _, d := range withExplain.result.Diagnostics {
+			if len(d.Explanation) != 2 || d.Explanation[1] != partialGraphProofBudgetMarker {
+				t.Fatalf("expected exact two-line partial proof for %s, got %q", d.Message, d.Explanation)
+			}
+			if !strings.HasPrefix(d.Explanation[0], "violation(") {
+				t.Fatalf("first line should be ground goal, got %q", d.Explanation)
+			}
+		}
+		proofStats := withExplain.proofs["exp.budget"]
+		if proofStats.partialProofs != 2 {
+			t.Fatalf("partialProofs = %d, want 2", proofStats.partialProofs)
+		}
+		if c := proofStats.graphs[callsReachSym]; c.MemoPairs != 10 {
+			t.Fatalf("proof MemoPairs = %d, want 10 (exact limit L)", c.MemoPairs)
+		}
+	})
+
+	t.Run("cancellation_during_proof_search", func(t *testing.T) {
+		nodes := []string{"a", "b", "c", "d"}
+		edges := [][2]string{{"a", "b"}, {"b", "c"}, {"c", "d"}}
+		prod := makeTSVirtualProducer(t, true, edges, nodes, nil, "")
+
+		root := buildTSRulePack(t, map[string]string{
+			"cancel.ts": makeRootReachRule("exp.cancel", "ts:a", ""),
+		})
+		ctxSess, cancelSess := context.WithCancel(context.Background())
+		defer cancelSess()
+		res := runCapturedCheck(t, ctxSess, Config{WorkspaceRoot: root, RuleWorkers: 1, Explain: true}, true, prod, func(h *testHooks) {
+			origAttempt := h.onVirtualAttempt
+			h.onVirtualAttempt = func(ev virtualAttemptEvent) {
+				origAttempt(ev)
+				cancelSess()
+			}
+		})
+		if !errors.Is(res.err, context.Canceled) {
+			t.Fatalf("session cancel: err=%v result=%+v, want context.Canceled", res.err, res.result)
+		}
+		if res.proofs["exp.cancel"].partialProofs != 0 {
+			t.Fatalf("session cancel must not become a partial proof, got partialProofs=%d", res.proofs["exp.cancel"].partialProofs)
+		}
+		if res.released["ts.calls/2"] != 1 || res.released["virtual:ts.calls_reach/2"] != 1 {
+			t.Fatalf("expected graph and edge stores released once on proof cancellation, got %+v", res.released)
 		}
 	})
 }
