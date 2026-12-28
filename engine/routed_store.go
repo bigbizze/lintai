@@ -9,15 +9,27 @@ import (
 	"codeberg.org/TauCeti/mangle-go/factstore"
 )
 
+type routedRelationKind uint8
+
+const (
+	routedRelationMissing routedRelationKind = iota
+	routedRelationKnownCount
+	routedRelationMissingCount
+	routedRelationVirtual
+)
+
 type routedRelation struct {
 	store factstore.ReadOnlyFactStore
 	rows  int
+	kind  routedRelationKind
 }
 
 type RoutedFactStore struct {
-	readOnly      map[ast.PredicateSym]routedRelation
-	readOnlyTotal int
-	writable      factstore.FactStore
+	readOnly       map[ast.PredicateSym]routedRelation
+	readOnlyTotal  int
+	virtualOverlay map[ast.PredicateSym]factstore.ReadOnlyFactStore
+	virtualBudget  *virtualAttemptBudget
+	writable       factstore.FactStore
 	// counts holds successful Add calls per non-internal writable predicate.
 	// Nil disables counting.
 	counts map[ast.PredicateSym]int
@@ -25,22 +37,40 @@ type RoutedFactStore struct {
 
 var _ factstore.FactStore = (*RoutedFactStore)(nil)
 
+func (s *RoutedFactStore) lookupReadOnly(pred ast.PredicateSym) (factstore.ReadOnlyFactStore, bool) {
+	if s.virtualOverlay != nil {
+		if store, ok := s.virtualOverlay[pred]; ok {
+			return store, true
+		}
+	}
+	if rel, ok := s.readOnly[pred]; ok {
+		return rel.store, true
+	}
+	return nil, false
+}
+
 func (s *RoutedFactStore) GetFacts(query ast.Atom, fn func(ast.Atom) error) error {
-	if rel, ok := s.readOnly[query.Predicate]; ok {
-		return rel.store.GetFacts(query, fn)
+	if store, ok := s.lookupReadOnly(query.Predicate); ok {
+		if store == nil {
+			return fmt.Errorf("virtual predicate %s has no bound view", query.Predicate)
+		}
+		return store.GetFacts(query, fn)
 	}
 	return s.writable.GetFacts(query, fn)
 }
 
 func (s *RoutedFactStore) Contains(a ast.Atom) bool {
-	if rel, ok := s.readOnly[a.Predicate]; ok {
-		return rel.store.Contains(a)
+	if store, ok := s.lookupReadOnly(a.Predicate); ok {
+		if store == nil {
+			return false
+		}
+		return store.Contains(a)
 	}
 	return s.writable.Contains(a)
 }
 
 func (s *RoutedFactStore) Add(a ast.Atom) bool {
-	if _, ok := s.readOnly[a.Predicate]; ok {
+	if _, ok := s.lookupReadOnly(a.Predicate); ok {
 		return false
 	}
 	return s.addWritable(a)
@@ -59,7 +89,7 @@ func (s *RoutedFactStore) Merge(other factstore.ReadOnlyFactStore) {
 		return
 	}
 	for _, pred := range other.ListPredicates() {
-		if _, ok := s.readOnly[pred]; ok {
+		if _, ok := s.lookupReadOnly(pred); ok {
 			continue
 		}
 		_ = other.GetFacts(ast.NewQuery(pred), func(atom ast.Atom) error {
@@ -70,22 +100,46 @@ func (s *RoutedFactStore) Merge(other factstore.ReadOnlyFactStore) {
 }
 
 func (s *RoutedFactStore) EstimateFactCount() int {
-	return s.readOnlyTotal + s.writable.EstimateFactCount()
+	total := saturatingAddInt(s.readOnlyTotal, s.writable.EstimateFactCount())
+	if s.virtualBudget != nil {
+		total = saturatingAddInt(total, s.virtualBudget.MemoPairs())
+	}
+	return total
 }
 
 func (s *RoutedFactStore) ListPredicates() []ast.PredicateSym {
 	writablePreds := s.writable.ListPredicates()
-	preds := make([]ast.PredicateSym, 0, len(s.readOnly)+len(writablePreds))
-	for pred := range s.readOnly {
+	seen := make(map[ast.PredicateSym]struct{}, len(s.readOnly)+len(s.virtualOverlay)+len(writablePreds))
+	preds := make([]ast.PredicateSym, 0, len(s.readOnly)+len(s.virtualOverlay)+len(writablePreds))
+	add := func(pred ast.PredicateSym) {
+		if _, dup := seen[pred]; dup {
+			return
+		}
+		seen[pred] = struct{}{}
 		preds = append(preds, pred)
 	}
+	for pred := range s.readOnly {
+		add(pred)
+	}
+	for pred := range s.virtualOverlay {
+		add(pred)
+	}
 	for _, pred := range writablePreds {
-		if _, ok := s.readOnly[pred]; !ok {
-			preds = append(preds, pred)
-		}
+		add(pred)
 	}
 	slices.SortFunc(preds, comparePredicateSym)
 	return preds
+}
+
+func (s *RoutedFactStore) hasVirtualNonEmpty(pred ast.PredicateSym) (nonEmpty bool, isVirtual bool) {
+	store, ok := s.lookupReadOnly(pred)
+	if !ok || store == nil {
+		return false, false
+	}
+	if edgeChecker, ok := store.(interface{ hasAnyEdge() bool }); ok {
+		return edgeChecker.hasAnyEdge(), true
+	}
+	return false, false
 }
 
 func comparePredicateSym(a, b ast.PredicateSym) int {
@@ -112,12 +166,22 @@ func newRoutedReadSet(store factstore.ReadOnlyFactStore, preds map[ast.Predicate
 	return reads, nil
 }
 
+func (r *routedReadSet) claimSlot(pred ast.PredicateSym) error {
+	if r.readOnly == nil {
+		r.readOnly = make(map[ast.PredicateSym]routedRelation)
+	}
+	if _, exists := r.readOnly[pred]; exists {
+		return fmt.Errorf("read-only predicate %s is already owned by another store", pred)
+	}
+	return nil
+}
+
 func (r *routedReadSet) addOne(pred ast.PredicateSym, store factstore.ReadOnlyFactStore, knownCounts map[ast.PredicateSym]int) (int, error) {
 	if store == nil {
 		return 0, fmt.Errorf("read-only predicate %s requires a non-nil store", pred)
 	}
-	if _, exists := r.readOnly[pred]; exists {
-		return 0, fmt.Errorf("read-only predicate %s is already owned by another store", pred)
+	if err := r.claimSlot(pred); err != nil {
+		return 0, err
 	}
 	n := 0
 	if count, known := knownCounts[pred]; known {
@@ -128,9 +192,44 @@ func (r *routedReadSet) addOne(pred ast.PredicateSym, store factstore.ReadOnlyFa
 			return nil
 		})
 	}
-	r.readOnly[pred] = routedRelation{store: store, rows: n}
-	r.readOnlyTotal += n
+	r.readOnly[pred] = routedRelation{store: store, rows: n, kind: routedRelationKnownCount}
+	r.readOnlyTotal = saturatingAddInt(r.readOnlyTotal, n)
 	return n, nil
+}
+
+func (r *routedReadSet) addMaterializedUnknown(pred ast.PredicateSym, store factstore.ReadOnlyFactStore) error {
+	if store == nil {
+		return fmt.Errorf("read-only predicate %s requires a non-nil store", pred)
+	}
+	if err := r.claimSlot(pred); err != nil {
+		return err
+	}
+	r.readOnly[pred] = routedRelation{store: store, kind: routedRelationMissingCount}
+	return nil
+}
+
+func (r *routedReadSet) reserveVirtual(pred ast.PredicateSym) error {
+	if err := r.claimSlot(pred); err != nil {
+		return err
+	}
+	r.readOnly[pred] = routedRelation{kind: routedRelationVirtual}
+	return nil
+}
+
+func (r routedReadSet) relationKind(pred ast.PredicateSym) routedRelationKind {
+	return r.readOnly[pred].kind
+}
+
+func (r routedReadSet) knownRowCount(pred ast.PredicateSym) (int, bool) {
+	rel := r.readOnly[pred]
+	if rel.kind != routedRelationKnownCount {
+		return 0, false
+	}
+	return rel.rows, true
+}
+
+func (r routedReadSet) isVirtual(pred ast.PredicateSym) bool {
+	return r.readOnly[pred].kind == routedRelationVirtual
 }
 
 func (r routedReadSet) store(writable factstore.FactStore) *RoutedFactStore {
@@ -142,4 +241,22 @@ func (r routedReadSet) store(writable factstore.FactStore) *RoutedFactStore {
 		readOnlyTotal: r.readOnlyTotal,
 		writable:      writable,
 	}
+}
+
+func (r routedReadSet) storeWithVirtualOverlay(writable factstore.FactStore, views map[ast.PredicateSym]factstore.ReadOnlyFactStore, budget *virtualAttemptBudget) (*RoutedFactStore, error) {
+	store := r.store(writable)
+	store.virtualBudget = budget
+	if len(views) > 0 {
+		store.virtualOverlay = make(map[ast.PredicateSym]factstore.ReadOnlyFactStore, len(views))
+		for pred, view := range views {
+			if view == nil {
+				return nil, fmt.Errorf("virtual predicate %s requires a non-nil view", pred)
+			}
+			if rel, exists := r.readOnly[pred]; exists && rel.kind != routedRelationVirtual {
+				return nil, fmt.Errorf("virtual overlay cannot shadow materialized read-only predicate %s", pred)
+			}
+			store.virtualOverlay[pred] = view
+		}
+	}
+	return store, nil
 }
