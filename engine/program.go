@@ -67,29 +67,14 @@ type violation struct {
 	pointer string
 }
 
-type virtualAttemptEvent struct {
-	ruleID    string
-	predicate ast.PredicateSym
-	counters  virtualGraphCounters
-	discarded bool
-	memoPairs int
-}
-
-type virtualGraphBinding struct {
-	graph       *virtualGraph
-	orientation virtualClosureOrientation
-}
-
 type evalOptions struct {
 	// ctx stops the fact-limit retry after cancellation. Nil means no cancellation.
 	ctx       context.Context
-	ruleID    string
 	factLimit int
 	explain   bool
 	// beforeEvaluation is an in-package synchronization point for tests. It is
 	// called from the production evaluator immediately before Mangle runs.
 	beforeEvaluation   func()
-	onVirtualAttempt   func(virtualAttemptEvent)
 	timing             *RuleTiming
 	disableJoinReorder bool
 	shared             map[string]consumerSharedInput
@@ -301,19 +286,16 @@ func isFactLimitError(err error) bool {
 
 type stratifiedEvalParams struct {
 	ctx                context.Context
-	ruleID             string
 	info               *mangleanalysis.ProgramInfo
 	strata             []mangleanalysis.Nodeset
 	predToStratum      map[ast.PredicateSym]int
 	reads              routedReadSet
-	virtualPreds       map[ast.PredicateSym]struct{}
-	virtualGraphs      map[ast.PredicateSym]virtualGraphBinding
+	virtualGraphs      map[ast.PredicateSym]*virtualGraph
 	factLimit          int
 	priorRows          int
 	disableJoinReorder bool
 	countRows          bool
 	beforeEvaluation   func()
-	onVirtualAttempt   func(virtualAttemptEvent)
 }
 
 type stratifiedEvalResult struct {
@@ -331,16 +313,6 @@ type evalAttempt struct {
 	views  map[ast.PredicateSym]*virtualGraphView
 }
 
-func virtualAttemptStatus(evalErr error) string {
-	if evalErr == nil {
-		return TimingStatusCompleted
-	}
-	if errors.Is(evalErr, context.Canceled) || errors.Is(evalErr, context.DeadlineExceeded) {
-		return TimingStatusCancelled
-	}
-	return TimingStatusFailed
-}
-
 func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult, error) {
 	effectiveLimit := params.factLimit
 	if effectiveLimit <= 0 {
@@ -351,7 +323,14 @@ func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult,
 	var planned joinPlan
 	if !params.disableJoinReorder {
 		knownCounts := collectKnownEDBCounts(params.info, params.reads)
-		planned = planJoinOrder(params.info, params.predToStratum, knownCounts, params.virtualPreds)
+		var virtualPreds map[ast.PredicateSym]struct{}
+		if len(params.virtualGraphs) > 0 {
+			virtualPreds = make(map[ast.PredicateSym]struct{}, len(params.virtualGraphs))
+			for pred := range params.virtualGraphs {
+				virtualPreds[pred] = struct{}{}
+			}
+		}
+		planned = planJoinOrder(params.info, params.predToStratum, knownCounts, virtualPreds)
 		evalInfo = planned.info
 	}
 
@@ -363,12 +342,11 @@ func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult,
 		if len(params.virtualGraphs) > 0 {
 			views = make(map[ast.PredicateSym]*virtualGraphView, len(params.virtualGraphs))
 			viewStores := make(map[ast.PredicateSym]factstore.ReadOnlyFactStore, len(params.virtualGraphs))
-			for pred, binding := range params.virtualGraphs {
+			for pred, graph := range params.virtualGraphs {
 				view := newVirtualGraphView(virtualGraphViewConfig{
 					ctx:          params.ctx,
 					pred:         pred,
-					graph:        binding.graph,
-					orientation:  binding.orientation,
+					graph:        graph,
 					budget:       budget,
 					abortOnError: true,
 				})
@@ -419,37 +397,14 @@ func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult,
 
 	var graphAttempts []GraphAttemptTiming
 	recordAttempt := func(att evalAttempt, status string, discarded bool) {
-		if len(att.views) == 0 {
+		if !params.countRows || len(att.views) == 0 {
 			return
 		}
-		preds := make([]ast.PredicateSym, 0, len(att.views))
-		for pred := range att.views {
-			preds = append(preds, pred)
-		}
-		slices.SortFunc(preds, comparePredicateSym)
-		if params.countRows {
-			graphs := make([]GraphCountersTiming, len(preds))
-			for i, pred := range preds {
-				graphs[i] = newGraphCountersTiming(pred, att.views[pred].Counters())
-			}
-			graphAttempts = append(graphAttempts, GraphAttemptTiming{
-				Status:    status,
-				Discarded: discarded,
-				Graphs:    graphs,
-			})
-		}
-		if params.onVirtualAttempt != nil {
-			memoPairs := att.budget.MemoPairs()
-			for _, pred := range preds {
-				params.onVirtualAttempt(virtualAttemptEvent{
-					ruleID:    params.ruleID,
-					predicate: pred,
-					counters:  att.views[pred].Counters(),
-					discarded: discarded,
-					memoPairs: memoPairs,
-				})
-			}
-		}
+		graphAttempts = append(graphAttempts, GraphAttemptTiming{
+			Status:    status,
+			Discarded: discarded,
+			Graphs:    sortedGraphCounters(att.views),
+		})
 	}
 
 	if shouldRetry {
@@ -467,8 +422,7 @@ func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult,
 		fallbackDuration = &d
 		reordered = nil
 	}
-	status := virtualAttemptStatus(evalErr)
-	recordAttempt(attempt, status, evalErr != nil)
+	recordAttempt(attempt, timingStatusForError(evalErr), evalErr != nil)
 
 	evalDuration := time.Since(evalStart)
 	return stratifiedEvalResult{
@@ -498,8 +452,7 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 	usedShared := false
 	catalogRows := 0
 	var sharedCounts map[ast.PredicateSym]int
-	var virtualPreds map[ast.PredicateSym]struct{}
-	var virtualGraphs map[ast.PredicateSym]virtualGraphBinding
+	var virtualGraphs map[ast.PredicateSym]*virtualGraph
 
 	if plan.private != nil && len(options.shared) > 0 {
 		if options.timing != nil {
@@ -511,19 +464,21 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 				return nil, failPhase("evaluation", "shared unit %s input is unavailable", unitID)
 			}
 			if input.virtual != nil {
-				if input.virtual.graph == nil {
-					return nil, failPhase("evaluation", "shared unit %s graph is unavailable", unitID)
-				}
 				for sym := range input.predicates {
 					if err := reads.reserveVirtual(sym); err != nil {
 						return nil, failPhase("evaluation", "%v", err)
 					}
 					if virtualGraphs == nil {
-						virtualGraphs = make(map[ast.PredicateSym]virtualGraphBinding, len(plan.private.virtualPredicates))
+						virtualGraphs = make(map[ast.PredicateSym]*virtualGraph, len(plan.private.virtualPredicates))
 					}
-					virtualGraphs[sym] = *input.virtual
+					virtualGraphs[sym] = input.virtual
 				}
 				continue
+			}
+			for sym := range input.predicates {
+				if _, isVirtual := plan.private.virtualPredicates[sym]; isVirtual {
+					return nil, failPhase("evaluation", "shared unit %s graph is unavailable", unitID)
+				}
 			}
 			isDirect := slices.Contains(plan.private.directUnitIDs, unitID)
 			if input.store == nil && (isDirect || options.explain) {
@@ -556,24 +511,20 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 		physInfo = plan.private.info
 		physStrata = plan.private.strata
 		physPredToStratum = plan.private.predToStratum
-		virtualPreds = plan.private.virtualPredicates
 	}
 
 	evalRes, evaluationErr := evalStratifiedWithRetry(stratifiedEvalParams{
 		ctx:                options.ctx,
-		ruleID:             options.ruleID,
 		info:               physInfo,
 		strata:             physStrata,
 		predToStratum:      physPredToStratum,
 		reads:              reads,
-		virtualPreds:       virtualPreds,
 		virtualGraphs:      virtualGraphs,
 		factLimit:          options.factLimit,
 		priorRows:          catalogRows,
 		disableJoinReorder: options.disableJoinReorder,
 		countRows:          options.timing != nil,
 		beforeEvaluation:   options.beforeEvaluation,
-		onVirtualAttempt:   options.onVirtualAttempt,
 	})
 	if options.timing != nil {
 		options.timing.EvaluationUS = durationUSPtr(evalRes.evalDuration)
@@ -586,7 +537,6 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 			if usedShared {
 				options.timing.Strata = buildMergedStrataTimings(
 					plan.private.stratumLayout,
-					virtualPreds,
 					sharedCounts,
 					evalRes.stats,
 					evalRes.store.counts,
@@ -599,7 +549,7 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 		}
 	}
 	if evaluationErr != nil {
-		return nil, failPhase("evaluation", "%v", evaluationErr)
+		return nil, failPhase("evaluation", "%w", evaluationErr)
 	}
 	store := evalRes.store
 
@@ -640,7 +590,7 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 					if _, needed := plan.private.sharedPredicates[sym]; !needed {
 						continue
 					}
-					if reads.relationKind(sym) != routedRelationMissing {
+					if _, exists := reads.readOnly[sym]; exists {
 						continue
 					}
 					proofOverlay[sym] = input.store
@@ -653,12 +603,11 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 				}
 				proofBudget := newVirtualAttemptBudget(effectiveLimit, 0, nil, 0)
 				proofViews = make(map[ast.PredicateSym]*virtualGraphView, len(virtualGraphs))
-				for pred, binding := range virtualGraphs {
+				for pred, graph := range virtualGraphs {
 					view := newVirtualGraphView(virtualGraphViewConfig{
 						ctx:          options.ctx,
 						pred:         pred,
-						graph:        binding.graph,
-						orientation:  binding.orientation,
+						graph:        graph,
 						budget:       proofBudget,
 						proofMode:    true,
 						abortOnError: true,

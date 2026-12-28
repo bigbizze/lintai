@@ -9,19 +9,9 @@ import (
 	"codeberg.org/TauCeti/mangle-go/factstore"
 )
 
-type routedRelationKind uint8
-
-const (
-	routedRelationMissing routedRelationKind = iota
-	routedRelationKnownCount
-	routedRelationMissingCount
-	routedRelationVirtual
-)
-
 type routedRelation struct {
 	store factstore.ReadOnlyFactStore
 	rows  int
-	kind  routedRelationKind
 }
 
 type RoutedFactStore struct {
@@ -192,44 +182,17 @@ func (r *routedReadSet) addOne(pred ast.PredicateSym, store factstore.ReadOnlyFa
 			return nil
 		})
 	}
-	r.readOnly[pred] = routedRelation{store: store, rows: n, kind: routedRelationKnownCount}
+	r.readOnly[pred] = routedRelation{store: store, rows: n}
 	r.readOnlyTotal = saturatingAddInt(r.readOnlyTotal, n)
 	return n, nil
-}
-
-func (r *routedReadSet) addMaterializedUnknown(pred ast.PredicateSym, store factstore.ReadOnlyFactStore) error {
-	if store == nil {
-		return fmt.Errorf("read-only predicate %s requires a non-nil store", pred)
-	}
-	if err := r.claimSlot(pred); err != nil {
-		return err
-	}
-	r.readOnly[pred] = routedRelation{store: store, kind: routedRelationMissingCount}
-	return nil
 }
 
 func (r *routedReadSet) reserveVirtual(pred ast.PredicateSym) error {
 	if err := r.claimSlot(pred); err != nil {
 		return err
 	}
-	r.readOnly[pred] = routedRelation{kind: routedRelationVirtual}
+	r.readOnly[pred] = routedRelation{}
 	return nil
-}
-
-func (r routedReadSet) relationKind(pred ast.PredicateSym) routedRelationKind {
-	return r.readOnly[pred].kind
-}
-
-func (r routedReadSet) knownRowCount(pred ast.PredicateSym) (int, bool) {
-	rel := r.readOnly[pred]
-	if rel.kind != routedRelationKnownCount {
-		return 0, false
-	}
-	return rel.rows, true
-}
-
-func (r routedReadSet) isVirtual(pred ast.PredicateSym) bool {
-	return r.readOnly[pred].kind == routedRelationVirtual
 }
 
 func (r routedReadSet) store(writable factstore.FactStore) *RoutedFactStore {
@@ -252,7 +215,7 @@ func (r routedReadSet) storeWithVirtualOverlay(writable factstore.FactStore, vie
 			if view == nil {
 				return nil, fmt.Errorf("virtual predicate %s requires a non-nil view", pred)
 			}
-			if rel, exists := r.readOnly[pred]; exists && rel.kind != routedRelationVirtual {
+			if rel, exists := r.readOnly[pred]; exists && rel.store != nil {
 				return nil, fmt.Errorf("virtual overlay cannot shadow materialized read-only predicate %s", pred)
 			}
 			store.virtualOverlay[pred] = view

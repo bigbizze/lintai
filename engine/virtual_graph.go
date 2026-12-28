@@ -53,17 +53,18 @@ type rawEdge struct {
 // run and closure from one or more completed binary edge stores. It is safe
 // for concurrent read-only use without locking.
 type virtualGraph struct {
-	terms      []ast.BaseTerm
-	index      map[uint64][]uint32
-	fwdOffsets []uint32
-	fwdTargets []uint32
-	revOffsets []uint32
-	revSources []uint32
-	sources    []uint32
-	edgeCount  int
+	terms       []ast.BaseTerm
+	index       map[uint64][]uint32
+	fwdOffsets  []uint32
+	fwdTargets  []uint32
+	revOffsets  []uint32
+	revSources  []uint32
+	sources     []uint32
+	edgeCount   int
+	orientation virtualClosureOrientation
 }
 
-func buildVirtualGraph(ctx context.Context, sources []virtualEdgeSource) (*virtualGraph, error) {
+func buildVirtualGraph(ctx context.Context, sources []virtualEdgeSource, orientation virtualClosureOrientation) (*virtualGraph, error) {
 	var done <-chan struct{}
 	if ctx != nil {
 		done = ctx.Done()
@@ -133,7 +134,7 @@ func buildVirtualGraph(ctx context.Context, sources []virtualEdgeSource) (*virtu
 
 	vertexCount := len(tempTerms)
 	if vertexCount == 0 || len(rawEdges) == 0 {
-		return &virtualGraph{}, nil
+		return &virtualGraph{orientation: orientation}, nil
 	}
 
 	order := make([]uint32, vertexCount)
@@ -225,14 +226,15 @@ func buildVirtualGraph(ctx context.Context, sources []virtualEdgeSource) (*virtu
 	}
 
 	return &virtualGraph{
-		terms:      terms,
-		index:      index,
-		fwdOffsets: fwdOffsets,
-		fwdTargets: fwdTargets,
-		revOffsets: revOffsets,
-		revSources: revSources,
-		sources:    sourceVertices,
-		edgeCount:  len(rawEdges),
+		terms:       terms,
+		index:       index,
+		fwdOffsets:  fwdOffsets,
+		fwdTargets:  fwdTargets,
+		revOffsets:  revOffsets,
+		revSources:  revSources,
+		sources:     sourceVertices,
+		edgeCount:   len(rawEdges),
+		orientation: orientation,
 	}, nil
 }
 
@@ -477,22 +479,10 @@ func (b *virtualAttemptBudget) releaseBuffered(n int) {
 	}
 }
 
-type virtualGraphCounters struct {
-	Membership     int64
-	Forward        int64
-	Reverse        int64
-	Unbound        int64
-	MemoPairs      int64
-	Traversals     int64
-	EdgesInspected int64
-	CacheHits      int64
-}
-
 type virtualGraphViewConfig struct {
 	ctx          context.Context
 	pred         ast.PredicateSym
 	graph        *virtualGraph
-	orientation  virtualClosureOrientation
 	budget       *virtualAttemptBudget
 	proofMode    bool
 	abortOnError bool
@@ -505,7 +495,6 @@ type virtualGraphView struct {
 	done         <-chan struct{}
 	pred         ast.PredicateSym
 	graph        *virtualGraph
-	orientation  virtualClosureOrientation
 	budget       *virtualAttemptBudget
 	proofMode    bool
 	abortOnError bool
@@ -514,7 +503,7 @@ type virtualGraphView struct {
 	forwardComplete map[uint32][]uint32
 	reverseComplete map[uint32][]uint32
 	bitsetPool      [][]uint64
-	counters        virtualGraphCounters
+	counters        GraphCountersTiming
 }
 
 var _ factstore.ReadOnlyFactStore = (*virtualGraphView)(nil)
@@ -529,14 +518,14 @@ func newVirtualGraphView(cfg virtualGraphViewConfig) *virtualGraphView {
 		done:         done,
 		pred:         cfg.pred,
 		graph:        cfg.graph,
-		orientation:  cfg.orientation,
 		budget:       cfg.budget,
 		proofMode:    cfg.proofMode,
 		abortOnError: cfg.abortOnError,
+		counters:     GraphCountersTiming{Name: cfg.pred.Symbol},
 	}
 }
 
-func (v *virtualGraphView) Counters() virtualGraphCounters {
+func (v *virtualGraphView) Counters() GraphCountersTiming {
 	return v.counters
 }
 
@@ -694,11 +683,11 @@ func (v *virtualGraphView) checkMembership(srcID, dstID uint32, cb func(ast.Atom
 
 	var useReverse bool
 	if v.proofMode {
-		useReverse = v.orientation == virtualRightRecursive
+		useReverse = v.graph.orientation == virtualRightRecursive
 	} else {
 		outDeg := v.graph.outDegree(srcID)
 		inDeg := v.graph.inDegree(dstID)
-		useReverse = inDeg < outDeg || (inDeg == outDeg && v.orientation == virtualRightRecursive)
+		useReverse = inDeg < outDeg || (inDeg == outDeg && v.graph.orientation == virtualRightRecursive)
 	}
 	rootID := srcID
 	if useReverse {

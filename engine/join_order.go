@@ -59,8 +59,8 @@ func collectKnownEDBCounts(info *mangleanalysis.ProgramInfo, reads routedReadSet
 		if isExternalPredicate(info, pred) {
 			continue
 		}
-		rel := reads.readOnly[pred]
-		if rel.kind == routedRelationVirtual || rel.kind == routedRelationMissingCount {
+		rel, ok := reads.readOnly[pred]
+		if ok && rel.store == nil {
 			continue
 		}
 		counts[pred] = rel.rows
@@ -469,7 +469,7 @@ type stepMetrics struct {
 	idx             int
 	origIdx         int
 	tier            int
-	graphRank       int
+	isVirtual       bool
 	hasCount        bool
 	estCost         int64
 	boundArgCount   int
@@ -531,8 +531,8 @@ func pickNextCandidate(positives []posCandidate, used []bool, bound map[ast.Vari
 
 func shouldReplaceBestVirtual(m, best stepMetrics, tier int, restrictToComp bool) bool {
 	if tier == 1 || tier == 2 || (tier == 3 && restrictToComp) {
-		if m.graphRank != best.graphRank {
-			return m.graphRank < best.graphRank
+		if m.isVirtual != best.isVirtual {
+			return !m.isVirtual
 		}
 	}
 	return (m.hasCount == best.hasCount || tier == 1) && (tier != 3 || best.hasCount) && compareStepMetrics(m, best) < 0
@@ -607,36 +607,15 @@ func measureStep(idx int, c posCandidate, bound map[ast.Variable]struct{}) stepM
 	// MultiIndexedArrayInMemoryStore.GetFacts probes the hash index on the first
 	// bound position when boundArgs > 0 (or constants map when arity == 0).
 	tier := 3
-	graphRank := 0
-	if c.isVirtual {
-		switch classifyVirtualLookup(c.atom, bound) {
-		case virtualLookupMembership:
-			if connected {
-				tier = 1
-			} else {
-				tier = 3
-			}
-			graphRank = 1
-		case virtualLookupForward, virtualLookupReverse:
-			if connected {
-				tier = 2
-			} else {
-				tier = 3
-			}
-			graphRank = 1
-		default:
-			tier = 4
-			graphRank = 2
-		}
-	} else {
-		switch {
-		case c.hasCount && c.count == 0:
-			tier = 0
-		case (connected || arity == 0) && unboundPos == 0:
-			tier = 1
-		case connected:
-			tier = 2
-		}
+	switch {
+	case c.isVirtual && (boundArgs == 0 || arity != 2):
+		tier = 4
+	case c.hasCount && c.count == 0:
+		tier = 0
+	case (connected || arity == 0) && unboundPos == 0:
+		tier = 1
+	case connected:
+		tier = 2
 	}
 
 	var estCost int64
@@ -648,7 +627,7 @@ func measureStep(idx int, c posCandidate, bound map[ast.Variable]struct{}) stepM
 		idx:             idx,
 		origIdx:         c.origIdx,
 		tier:            tier,
-		graphRank:       graphRank,
+		isVirtual:       c.isVirtual,
 		hasCount:        c.hasCount,
 		estCost:         estCost,
 		boundArgCount:   boundArgs,

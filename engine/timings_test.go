@@ -594,7 +594,7 @@ func TestTimingV3LateCancellationKeepsCompletedAttempt(t *testing.T) {
 	baseStore.Add(ast.NewAtom("ts.calls", ast.String("ts:a"), ast.String("ts:b")))
 	callsSym := ast.PredicateSym{Symbol: "ts.calls", Arity: 2}
 	reachSym := ast.PredicateSym{Symbol: "ts.calls_reach", Arity: 2}
-	g, err := buildVirtualGraph(context.Background(), []virtualEdgeSource{{store: baseStore, pred: callsSym}})
+	g, err := buildVirtualGraph(context.Background(), []virtualEdgeSource{{store: baseStore, pred: callsSym}}, virtualRightRecursive)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -617,11 +617,10 @@ func TestTimingV3LateCancellationKeepsCompletedAttempt(t *testing.T) {
 		map[facts.Predicate]map[string]struct{}{{Name: "ts.fn", Arity: 3}: {"ts:a": {}, "ts:b": {}}},
 		evalOptions{
 			ctx:    ctx,
-			ruleID: "v3.late-cancel",
 			timing: &timing,
 			shared: map[string]consumerSharedInput{
 				"virtual:ts.calls_reach/2": {
-					virtual:    &virtualGraphBinding{graph: g, orientation: virtualRightRecursive},
+					virtual:    g,
 					predicates: map[ast.PredicateSym]struct{}{reachSym: {}},
 				},
 			},

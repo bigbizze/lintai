@@ -97,7 +97,7 @@ Anti-patterns:
 
 Mangle evaluates rules bottom-up. When a rule defines its own unrestricted binary transitive closure (such as a custom `scoped_reach(A, B)` or `public_child` closure over an unfiltered edge relation), the engine materializes every reachable pair across the whole graph before later clauses filter the result.
 
-Bounded lookups of the four virtual TypeScript catalog closures do not compute all pairs; lintai answers them on demand over a shared adjacency graph. See [Execution model and caveats](api.md#execution-model-and-caveats) for the four closures and the rules that keep shared materialization (such as unbound scans, barriers before the binder, direct reporting, or order-sensitive reductions).
+Bounded lookups of the virtual TypeScript catalog closures avoid materializing all pairs; see [Execution model and caveats](api.md#execution-model-and-caveats) for which closures qualify and when a rule keeps shared materialization.
 
 On a workspace with `N` nodes in the type or call graph, a materialized closure can store up to `N * N` rows, even if the rule only checks a small set of entrypoints or targets. Expanded workspace types make the type graph dense, so all-pairs closures over `ts.type_child` or a custom `public_child` relation are a common source of high CPU time and memory use.
 
@@ -164,7 +164,7 @@ Seeding by `shell_root(R)` limits derived rows to `|roots| * reachable` instead 
 
 Use an unrestricted binary closure only when a rule genuinely needs both ends unrestricted, such as cycle detection (`reach(A, B), reach(B, A), A != B`) or reporting arbitrary pairs.
 
-When a rule defines or uses an unrestricted binary closure whose external uses all filter only one side or project out an unrestricted side, lintai emits a warning in `engine.Result.Warnings` naming the rule and predicate. Lintai suppresses this warning only for a catalog closure that the rule's plan selects for virtual evaluation. The warning still fires for unsupported private closures and for rules that keep shared materialization for a catalog closure. `lintai check` prints warnings to stderr without changing the exit code, `lintai serve` logs them, and `lintai test-rules` reports them separately without failing a passing suite. The decision is per rule and per closure, independent of other rules in the run.
+When a rule defines or uses an unrestricted binary closure whose external uses all filter only one side or project out an unrestricted side, lintai emits a warning in `engine.Result.Warnings` naming the rule and predicate. Lintai suppresses this warning only for a catalog closure that the rule's plan selects for virtual evaluation (see [Execution model and caveats](api.md#execution-model-and-caveats)). The warning still fires for unsupported private closures and for rules that keep shared materialization for a catalog closure. `lintai check` prints warnings to stderr without changing the exit code, `lintai serve` logs them, and `lintai test-rules` reports them separately without failing a passing suite.
 
 ### How lintai orders joins
 

@@ -1401,12 +1401,11 @@ func TestJoinOrderVirtualTieBreaks(t *testing.T) {
 	}
 }
 
-func TestCollectKnownEDBCountsOmitsVirtualAndUnknownCount(t *testing.T) {
+func TestCollectKnownEDBCountsOmitsVirtual(t *testing.T) {
 	knownSym := ast.PredicateSym{Symbol: "known_edb", Arity: 1}
 	absentSym := ast.PredicateSym{Symbol: "absent_edb", Arity: 1}
 	absentEmptySym := ast.PredicateSym{Symbol: "absent_empty", Arity: 1}
 	virtualSym := ast.PredicateSym{Symbol: "virt_reach", Arity: 2}
-	unknownSym := ast.PredicateSym{Symbol: "unknown_mat", Arity: 1}
 
 	backing := factstore.NewMultiIndexedArrayInMemoryStore()
 	var reads routedReadSet
@@ -1416,9 +1415,6 @@ func TestCollectKnownEDBCountsOmitsVirtualAndUnknownCount(t *testing.T) {
 	if err := reads.reserveVirtual(virtualSym); err != nil {
 		t.Fatal(err)
 	}
-	if err := reads.addMaterializedUnknown(unknownSym, backing); err != nil {
-		t.Fatal(err)
-	}
 
 	info := &mangleanalysis.ProgramInfo{
 		EdbPredicates: map[ast.PredicateSym]struct{}{
@@ -1426,14 +1422,12 @@ func TestCollectKnownEDBCountsOmitsVirtualAndUnknownCount(t *testing.T) {
 			absentSym:      {},
 			absentEmptySym: {},
 			virtualSym:     {},
-			unknownSym:     {},
 		},
 		Decls: map[ast.PredicateSym]*ast.Decl{},
 		InitialFacts: []ast.Atom{
 			ast.NewAtom("known_edb", ast.String("k_init")),
 			ast.NewAtom("absent_edb", ast.String("a_init")),
 			ast.NewAtom("virt_reach", ast.String("x"), ast.String("y")),
-			ast.NewAtom("unknown_mat", ast.String("u_init")),
 		},
 	}
 
