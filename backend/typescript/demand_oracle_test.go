@@ -29,6 +29,7 @@ export { helper } from "./other";
 export * from "./absent";
 export type Shape<T extends string> = { readonly name: T; optional?: number; callback: (x?: string, ...rest: number[]) => boolean };
 export type Tuple = readonly [string, number?, ...boolean[]];
+export function inspectIndex(value: { [key: string]: number }) { return value; }
 export async function run<T extends string>(value: Shape<T>, tuple: Tuple, callback: () => void, maybe?: Widget, ...rest: string[]): Promise<Shape<T>> {
   Date.now();
   process.env.KEY = "value";

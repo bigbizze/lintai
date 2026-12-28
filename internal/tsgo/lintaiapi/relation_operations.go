@@ -186,6 +186,7 @@ var relationDemand = map[string]DemandMask{
 	"type_member":                     DemandTypeStructure,
 	"type_literal":                    DemandTypeStructure,
 	"type_param_name":                 DemandTypeStructure,
+	"type_index":                      DemandTypeStructure,
 	"type_prop":                       DemandTypeStructure,
 	"type_prop_optional":              DemandTypeStructure,
 	"type_prop_readonly":              DemandTypeStructure,

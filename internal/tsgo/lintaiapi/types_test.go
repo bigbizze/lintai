@@ -26,6 +26,9 @@ type typeIndex struct {
 
 func typeChildren(f TypeFact) []string {
 	result := slices.Concat(f.Args, f.Members, f.SigParams)
+	for _, idx := range f.Indexes {
+		result = append(result, idx.Key, idx.Value)
+	}
 	for _, prop := range f.Props {
 		result = append(result, prop.Type)
 	}
@@ -100,7 +103,7 @@ func (x typeIndex) reachesUnresolved(root string) bool {
 }
 
 func hasStructure(item TypeFact) bool {
-	return len(item.Args) > 0 || len(item.Members) > 0 || len(item.Props) > 0 || len(item.SigParams) > 0 || item.SigReturns != "" || item.Literal != nil
+	return len(item.Args) > 0 || len(item.Members) > 0 || len(item.Props) > 0 || len(item.Indexes) > 0 || len(item.SigParams) > 0 || item.SigReturns != "" || item.Literal != nil
 }
 
 func TestFunctionSignatureExcludesExplicitReceiver(t *testing.T) {
@@ -743,7 +746,7 @@ export function indexed(x: { [key: string]: Db }): void {}
 	if plain := x.param("plain", 0); len(plain.Incomplete) != 0 {
 		t.Fatalf("type parameter without a constraint %+v", plain)
 	}
-	if indexed := x.param("indexed", 0); !incomplete(indexed, IncompleteSignatures) {
+	if indexed := x.param("indexed", 0); len(indexed.Incomplete) != 0 || len(indexed.Indexes) != 1 || x.get(indexed.Indexes[0].Key).Kind != TypeKindString || x.get(indexed.Indexes[0].Value).Name != "Db" {
 		t.Fatalf("object with an index signature %+v", indexed)
 	}
 }
@@ -920,8 +923,12 @@ export function unresolved(x: ExtendsMissing, y: ExtendsMissingClass, a: Leaf, b
 	expect("PrivateHolder", x.param("mixed", 2), nil, IncompleteMembersOmitted)
 	expect("SymbolHolder", x.param("mixed", 3), nil, IncompleteMembersOmitted)
 
-	// 7. Signatures are marked and not listed.
-	expect("Indexed", x.param("signatures", 0), nil, IncompleteSignatures)
+	// 7. Index types are visible even alongside omitted call signatures.
+	indexed := x.param("signatures", 0)
+	expect("Indexed", indexed, nil)
+	if len(indexed.Indexes) != 1 || indexed.Indexes[0].Value != approved.ID || len(x.param("signatures", 2).Indexes) != 1 {
+		t.Fatalf("index evidence: %+v", indexed)
+	}
 	expect("Callable", x.param("signatures", 1), nil, IncompleteSignatures)
 	expect("Both", x.param("signatures", 2), []string{"name"}, IncompleteSignatures)
 
@@ -1711,6 +1718,45 @@ export function f<T>(
 		a := x.param("f", i+5)
 		if a.Kind != TypeKindOther || len(a.Props) != 0 || !slices.Equal(a.Incomplete, []string{reason}) {
 			t.Errorf("%d %+v", i+5, a)
+		}
+	}
+}
+
+func TestIndexSignatureBoundaries(t *testing.T) {
+	x := newTypeIndex(t, buildTestSnapshot(t, map[string]string{
+		"src/index.ts": `
+interface Brand { readonly token: string }
+interface Generic<T> { [key: string]: Brand | T }
+export function generic(input: Generic<string>) {}
+export function mapped(input: { [K in string]: Brand }) {}
+export function finite(input: { [K in "a" | "b"]: Brand }) {}
+export function mappedAny(input: { [K in string]: any }) {}
+export function construct(input: { new(): Brand; [key: string]: Brand }) {}
+export function multiple(input: { [key: string]: Brand; [key: number]: Brand }) {}
+`,
+	}))
+	for name, reason := range map[string]string{
+		"generic":   IncompleteMembersOmitted,
+		"mapped":    IncompleteUnsupported,
+		"finite":    IncompleteUnsupported,
+		"mappedAny": IncompleteUnsupported,
+	} {
+		got := x.param(name, 0)
+		if len(got.Indexes) != 0 || !slices.Equal(got.Incomplete, []string{reason}) {
+			t.Errorf("%s: want no index rows and /%s, got %+v", name, reason, got)
+		}
+	}
+	ctor := x.param("construct", 0)
+	if len(ctor.Indexes) != 1 || !slices.Equal(ctor.Incomplete, []string{IncompleteSignatures}) {
+		t.Errorf("index with omitted constructor: %+v", ctor)
+	}
+	multi := x.param("multiple", 0)
+	if len(multi.Incomplete) != 0 || len(multi.Indexes) != 2 || multi.Indexes[0].Key >= multi.Indexes[1].Key {
+		t.Fatalf("expected two ordered index signatures: %+v", multi)
+	}
+	for _, idx := range multi.Indexes {
+		if x.get(idx.Value).Name != "Brand" {
+			t.Errorf("unexpected index value: %+v", x.get(idx.Value))
 		}
 	}
 }
