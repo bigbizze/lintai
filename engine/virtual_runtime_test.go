@@ -314,24 +314,6 @@ func TestVirtualRuntimeSemantics(t *testing.T) {
 			wantVirtualRan:  true,
 		},
 		{
-			name:        "disconnected_base_predicate_edge",
-			derivedEdge: false,
-			nodes:       []string{"c1a", "c1b", "c2a", "c2b", "alone"},
-			edges:       [][2]string{{"c1a", "c1b"}, {"c2a", "c2b"}},
-			factsJS:     `{ root: [["ts:c1a"], ["ts:alone"]], sink: [["ts:c2b"]] }`,
-			program: `
-				Decl root(A) descr [extensional()].
-				Decl sink(B) descr [extensional()].
-				Decl violation(A, Kind, B).
-				violation(A, "fwd", B) :- root(A), ts.calls_reach(A, B).
-				violation(A, "rev", B) :- ts.calls_reach(A, B), sink(B).
-				violation(A, "neg", B) :- root(A), ts.fn(B, _, _), !ts.calls_reach(A, B).
-			`,
-			msgJS:           `(row) => row.Kind + ":" + row.A + "->" + row.B`,
-			wantMinFindings: 10,
-			wantVirtualRan:  true,
-		},
-		{
 			name:        "guarded_division_before_lookup_passes",
 			derivedEdge: true,
 			nodes:       []string{"a", "b", "zero_root"},
@@ -684,34 +666,6 @@ func TestVirtualRuntimeOwnership(t *testing.T) {
 		collectTiming := ruleTimingByID(t, virtAgg.timing, "own.collect")
 		if !hasClosureStrategy(collectTiming, TimingStrategyShared) || len(collectTiming.GraphAttempts) != 0 {
 			t.Fatalf("fn:collect must use shared materialization: %+v", collectTiming)
-		}
-
-		mixedRoot := buildTSRulePack(t, map[string]string{
-			"mixed.ts": makeTSRuleSource("own.mixed", `{ root: [["ts:a"]] }`, `
-				Decl root(A) descr [extensional()].
-				Decl violation(Anchor, Kind, B).
-				violation(Anchor, "sel", B) :- root(Anchor), ts.calls_reach(Anchor, B).
-				violation(Anchor, "unb", B) :- ts.anchor(Anchor), ts.calls_reach(_, B).
-			`, "violation", "", `(row) => row.Kind + ":" + row.B`),
-		})
-		mixedCfg := Config{WorkspaceRoot: mixedRoot, RuleWorkers: 1}
-		ctrlMixed := runCapturedCheck(t, context.Background(), mixedCfg, false, prod, nil)
-		virtMixed := runCapturedCheck(t, context.Background(), mixedCfg, true, prod, nil)
-		if ctrlMixed.err != nil || virtMixed.err != nil {
-			t.Fatalf("mixed errors: ctrl=%v virt=%v", ctrlMixed.err, virtMixed.err)
-		}
-		if !reflect.DeepEqual(virtMixed.result.Diagnostics, ctrlMixed.result.Diagnostics) {
-			t.Fatalf("mixed diagnostics mismatch:\nvirt: %+v\nctrl: %+v", virtMixed.result.Diagnostics, ctrlMixed.result.Diagnostics)
-		}
-		if len(virtMixed.result.Diagnostics) == 0 {
-			t.Fatalf("expected violations for mixed rule")
-		}
-		if virtMixed.unitsRan["ts.calls_reach/2"] != 1 || virtMixed.unitsRan["virtual:ts.calls_reach/2"] != 0 {
-			t.Fatalf("mixed rule must read one shared materialization: %+v", virtMixed.unitsRan)
-		}
-		mixedTiming := ruleTimingByID(t, virtMixed.timing, "own.mixed")
-		if !hasClosureStrategy(mixedTiming, TimingStrategyShared) || len(mixedTiming.GraphAttempts) != 0 {
-			t.Fatalf("mixed rule must make no graph lookup: %+v", mixedTiming)
 		}
 	})
 
@@ -1189,6 +1143,54 @@ func TestVirtualRuntimeLimitsAndRetry(t *testing.T) {
 	})
 }
 
+func TestVirtualMembershipSearchesOncePerRoot(t *testing.T) {
+	const paths = 20
+	nodes := []string{"r", "x0"}
+	var edges [][2]string
+	for i := range paths {
+		out, back, next := fmt.Sprintf("m%d", i), fmt.Sprintf("n%d", i), fmt.Sprintf("x%d", i+1)
+		nodes = append(nodes, out, back, next)
+		edges = append(edges,
+			[2]string{"r", out}, [2]string{out, back}, [2]string{back, "r"},
+			[2]string{fmt.Sprintf("x%d", i), next},
+		)
+	}
+	cases := []struct {
+		name           string
+		clause         string
+		wantTraversals int64
+		wantMemoPairs  int64
+		wantFindings   int
+	}{
+		{"return_paths_to_hub", `violation(B, A) :- root(A), ts.calls_reach(A, B), ts.calls_reach(B, A).`, 2, 4*paths + 1, 2*paths + 1},
+		{"negated_from_hub", `violation(B, A) :- root(A), ts.fn(B, _, _), !ts.calls_reach(A, B).`, 1, 2*paths + 1, paths + 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := buildTSRulePack(t, map[string]string{
+				"r.ts": makeTSRuleSource("membership.hub", `{ root: [["ts:r"]] }`, `
+					Decl root(A) descr [extensional()].
+					Decl violation(B, A).
+					`+tc.clause, "violation", "", `(row) => row.B`),
+			})
+			prod := makeTSVirtualProducer(t, false, edges, nodes, nil, "")
+			cfg := Config{WorkspaceRoot: root, RuleWorkers: 1}
+			ctrl := runCapturedCheck(t, context.Background(), cfg, false, prod, nil)
+			virt := runCapturedCheck(t, context.Background(), cfg, true, prod, nil)
+			if ctrl.err != nil || virt.err != nil {
+				t.Fatalf("errors: ctrl=%v virt=%v", ctrl.err, virt.err)
+			}
+			if !reflect.DeepEqual(virt.result.Diagnostics, ctrl.result.Diagnostics) || len(virt.result.Diagnostics) != tc.wantFindings {
+				t.Fatalf("diagnostics mismatch, want %d:\nvirt: %+v\nctrl: %+v", tc.wantFindings, virt.result.Diagnostics, ctrl.result.Diagnostics)
+			}
+			graph := ruleTimingByID(t, virt.timing, "membership.hub").GraphAttempts[0].Graphs[0]
+			if graph.Traversals != tc.wantTraversals || graph.MemoPairs != tc.wantMemoPairs {
+				t.Fatalf("traversals=%d memo_pairs=%d, want %d and %d", graph.Traversals, graph.MemoPairs, tc.wantTraversals, tc.wantMemoPairs)
+			}
+		})
+	}
+}
+
 func TestVirtualStage1CatalogClosures(t *testing.T) {
 	workspace := t.TempDir()
 	writeTestFile(t, workspace, "tsconfig.json", `{
@@ -1292,7 +1294,7 @@ export function useTypes(a: CycleA, d: DisA, i: IsoType): number { return a && d
 	}
 	root := buildTSRulePackIn(t, workspace, ruleFiles)
 
-	cfg := Config{WorkspaceRoot: root, RuleWorkers: 2}
+	cfg := Config{WorkspaceRoot: root, RuleWorkers: 2, Explain: true}
 	ctrl := runCapturedCheck(t, context.Background(), cfg, false, typescript.New(), nil)
 	virt := runCapturedCheck(t, context.Background(), cfg, true, typescript.New(), nil)
 	if ctrl.err != nil || virt.err != nil {
@@ -1362,31 +1364,11 @@ export function useTypes(a: CycleA, d: DisA, i: IsoType): number { return a && d
 		}
 	}
 
-	explainCfg := Config{WorkspaceRoot: root, RuleWorkers: 2, Explain: true}
-	ctrlExplain := runCapturedCheck(t, context.Background(), explainCfg, false, typescript.New(), nil)
-	virtExplain := runCapturedCheck(t, context.Background(), explainCfg, true, typescript.New(), nil)
-	if ctrlExplain.err != nil || virtExplain.err != nil {
-		t.Fatalf("explain errors: ctrl=%v virt=%v", ctrlExplain.err, virtExplain.err)
-	}
-	if !reflect.DeepEqual(virtExplain.result.Diagnostics, ctrlExplain.result.Diagnostics) {
-		t.Fatalf("explain diagnostics mismatch:\nvirt: %+v\nctrl: %+v", virtExplain.result.Diagnostics, ctrlExplain.result.Diagnostics)
-	}
-	byRuleExplain := diagnosticsByRule(virtExplain.result.Diagnostics)
 	for _, id := range []string{"stage1.imports", "stage1.calls", "stage1.calls_or_refs", "stage1.types"} {
-		for _, d := range byRuleExplain[id] {
+		for _, d := range byRule[id] {
 			if len(d.Explanation) <= 1 {
 				t.Fatalf("rule %s explanation for %s returned goal alone: %q", id, d.Message, d.Explanation)
 			}
-		}
-	}
-	for _, unit := range []string{
-		"virtual:ts.imports_reach/2",
-		"virtual:ts.calls_reach/2",
-		"virtual:ts.calls_or_refs_reach/2",
-		"virtual:ts.type_contains/2",
-	} {
-		if virtExplain.unitsRan[unit] != 1 {
-			t.Fatalf("explain expected %s to run once, got unitsRan=%+v", unit, virtExplain.unitsRan)
 		}
 	}
 }

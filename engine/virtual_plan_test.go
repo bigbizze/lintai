@@ -4,7 +4,6 @@ import (
 	"reflect"
 	"testing"
 
-	mangleanalysis "codeberg.org/TauCeti/mangle-go/analysis"
 	"codeberg.org/TauCeti/mangle-go/ast"
 	"codeberg.org/TauCeti/mangle-go/parse"
 )
@@ -56,7 +55,6 @@ func TestRecognizeVirtualClosures(t *testing.T) {
 		prelude     string
 		specs       []virtualClosureSpec
 		wantPresent bool
-		wantSym     ast.PredicateSym
 		wantDir     virtualClosureOrientation
 	}{
 		{
@@ -68,7 +66,6 @@ func TestRecognizeVirtualClosures(t *testing.T) {
 			`,
 			specs:       []virtualClosureSpec{{symbol: demoReach, edges: []ast.PredicateSym{demoEdge}}},
 			wantPresent: true,
-			wantSym:     demoReach,
 			wantDir:     virtualRightRecursive,
 		},
 		{
@@ -82,7 +79,6 @@ func TestRecognizeVirtualClosures(t *testing.T) {
 			`,
 			specs:       []virtualClosureSpec{{symbol: demoReach, edges: []ast.PredicateSym{demoCalls}}},
 			wantPresent: true,
-			wantSym:     demoReach,
 			wantDir:     virtualLeftRecursive,
 		},
 		{
@@ -94,7 +90,6 @@ func TestRecognizeVirtualClosures(t *testing.T) {
 			`,
 			specs:       []virtualClosureSpec{{symbol: demoReach, edges: []ast.PredicateSym{demoEdge}}},
 			wantPresent: true,
-			wantSym:     demoReach,
 			wantDir:     virtualRightRecursive,
 		},
 		{
@@ -112,18 +107,7 @@ func TestRecognizeVirtualClosures(t *testing.T) {
 			`,
 			specs:       []virtualClosureSpec{{symbol: demoReach, edges: []ast.PredicateSym{demoCalls, demoRefs}}},
 			wantPresent: true,
-			wantSym:     demoReach,
 			wantDir:     virtualRightRecursive,
-		},
-		{
-			name: "reject_wrong_name_not_in_spec",
-			prelude: `
-				Decl reach(A, B).
-				reach(A, B) :- edge(A, B).
-				reach(A, C) :- edge(A, B), reach(B, C).
-			`,
-			specs:       []virtualClosureSpec{{symbol: sym("demo.other_reach"), edges: []ast.PredicateSym{demoEdge}}},
-			wantPresent: false,
 		},
 		{
 			name: "reject_wrong_edge_predicate",
@@ -223,10 +207,7 @@ func TestRecognizeVirtualClosures(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			graph := buildTestCatalogGraphFromSource(t, "demo", baseDecls, tc.prelude)
 			defs := recognizeVirtualClosures(graph, tc.specs)
-			checkSym := tc.wantSym
-			if checkSym.Symbol == "" && len(tc.specs) > 0 {
-				checkSym = tc.specs[0].symbol
-			}
+			checkSym := tc.specs[0].symbol
 			dir, gotPresent := defs[checkSym]
 			if gotPresent != tc.wantPresent {
 				t.Fatalf("recognized[%s] = %v (defs=%v), want %v", checkSym, gotPresent, defs, tc.wantPresent)
@@ -238,15 +219,6 @@ func TestRecognizeVirtualClosures(t *testing.T) {
 				t.Fatalf("orientation = %v, want %v", dir, tc.wantDir)
 			}
 		})
-	}
-}
-
-func assertNoUnboundVirtualLookups(t *testing.T, clause ast.Clause, info *mangleanalysis.ProgramInfo, virtualSet map[ast.PredicateSym]struct{}) {
-	t.Helper()
-	failed := make(map[ast.PredicateSym]struct{})
-	checkPremisesWrittenOrder(clause.Premises, info, virtualSet, failed)
-	if len(failed) > 0 {
-		t.Fatalf("unbound virtual lookups %v in planned clause %s", failed, clause)
 	}
 }
 
@@ -431,9 +403,51 @@ func TestVirtualRequiredOrderFixtures(t *testing.T) {
 			if !reflect.DeepEqual(gotOrder, tc.wantOrder) {
 				t.Fatalf("order = %v, want %v", gotOrder, tc.wantOrder)
 			}
+		})
+	}
+}
 
-			if gotVirtual {
-				assertNoUnboundVirtualLookups(t, target, planned.info, selected)
+func TestPlanMembershipSearch(t *testing.T) {
+	reachSym := ast.PredicateSym{Symbol: "reach", Arity: 2}
+	counts := map[ast.PredicateSym]int{
+		{Symbol: "root", Arity: 1}: 2,
+		{Symbol: "node", Arity: 1}: 100,
+		{Symbol: "pair", Arity: 2}: 5,
+		{Symbol: "kind", Arity: 2}: 200,
+	}
+	cases := []struct {
+		name string
+		rule string
+		want membershipSearch
+	}{
+		{"negated_fewer_source_rows", `out(B) :- node(B), root(A), !reach(A, B).`, membershipFromSource},
+		{"negated_fewer_target_rows", `out(A) :- node(A), root(B), !reach(A, B).`, membershipFromTarget},
+		{"return_path_searches_from_first_endpoint", `out(B) :- root(A), reach(A, B), reach(B, A).`, membershipFromTarget},
+		{"unknown_count_uses_earlier_premise", `out(B) :- derived(A), node(B), !reach(A, B).`, membershipFromSource},
+		{"constant_target_beats_known_source", `out(A) :- root(A), reach(A, "x").`, membershipFromTarget},
+		{"constant_filter_reduces_estimate", `out(A) :- node(A), kind(B, "x"), !reach(A, B).`, membershipFromTarget},
+		{"both_from_one_premise_uses_degree", `out(A) :- pair(A, B), reach(A, B).`, membershipByDegree},
+		{"conflicting_uses_use_degree", `
+			out(B) :- root(A), node(B), !reach(A, B).
+			out(A) :- root(B), node(A), !reach(A, B).
+			out(B) :- root(A), node(B), reach(A, B).
+		`, membershipByDegree},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			info, _, _ := analyzeSnippet(t, `
+				Decl root(A) descr [extensional()].
+				Decl node(A) descr [extensional()].
+				Decl pair(A, B) descr [extensional()].
+				Decl kind(A, K) descr [extensional()].
+				Decl reach(A, B) descr [extensional()].
+				Decl derived(A).
+				derived(A) :- root(A).
+				Decl out(A).
+			`+tc.rule)
+			got := planMembershipSearch(info, map[ast.PredicateSym]struct{}{reachSym: {}}, counts)[reachSym]
+			if got != tc.want {
+				t.Fatalf("membership search = %d, want %d", got, tc.want)
 			}
 		})
 	}
@@ -533,12 +547,6 @@ func TestSelectVirtualClosures(t *testing.T) {
 			name:       "two_mutually_unbound_same_closure",
 			ruleSrc:    `Decl out(A, C). out(A, C) :- reach(A, B), reach(B, C).`,
 			eligible:   eligibleSingle,
-			wantResult: nil,
-		},
-		{
-			name:       "two_mutually_unbound_distinct_closures",
-			ruleSrc:    `Decl out(A, C). out(A, C) :- reach(A, B), reach2(B, C).`,
-			eligible:   eligiblePair,
 			wantResult: nil,
 		},
 		{

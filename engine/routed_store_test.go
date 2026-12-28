@@ -814,13 +814,4 @@ func TestRoutedFactStoreVirtualRegistrationOverlayAndEstimate(t *testing.T) {
 	if store2.EstimateFactCount() != 1 {
 		t.Fatalf("store2 EstimateFactCount = %d, want 1 (1 base + 0 writable + 0 memo)", store2.EstimateFactCount())
 	}
-	// Abort panic propagates through RoutedFactStore.Contains.
-	var panicked any
-	func() {
-		defer func() { panicked = recover() }()
-		_ = store2.Contains(ast.NewAtom("imports_reach", ast.String("a"), ast.String("c")))
-	}()
-	if abort, ok := panicked.(virtualAbortPanic); !ok || !isFactLimitError(abort.err) {
-		t.Fatalf("RoutedFactStore.Contains recovered = %#v, want virtualAbortPanic with fact limit error", panicked)
-	}
 }

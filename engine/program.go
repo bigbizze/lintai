@@ -329,42 +329,42 @@ func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult,
 
 	evalInfo := params.info
 	var planned joinPlan
-	if !params.disableJoinReorder {
-		knownCounts := collectKnownEDBCounts(params.info, params.reads)
-		var virtualPreds map[ast.PredicateSym]struct{}
-		if len(params.virtualGraphs) > 0 {
-			virtualPreds = make(map[ast.PredicateSym]struct{}, len(params.virtualGraphs))
-			for pred := range params.virtualGraphs {
-				virtualPreds[pred] = struct{}{}
-			}
+	knownCounts := collectKnownEDBCounts(params.info, params.reads)
+	var virtualPreds map[ast.PredicateSym]struct{}
+	if len(params.virtualGraphs) > 0 {
+		virtualPreds = make(map[ast.PredicateSym]struct{}, len(params.virtualGraphs))
+		for pred := range params.virtualGraphs {
+			virtualPreds[pred] = struct{}{}
 		}
+	}
+	if !params.disableJoinReorder {
 		planned = planJoinOrder(params.info, params.predToStratum, knownCounts, virtualPreds)
 		evalInfo = planned.info
 	}
 
-	newAttempt := func() (evalAttempt, error) {
+	newAttempt := func(info *mangleanalysis.ProgramInfo) (evalAttempt, error) {
 		writable := factstore.NewMultiIndexedArrayInMemoryStore()
 		budget := newVirtualAttemptBudget(effectiveLimit, params.priorRows, writable)
 		var views map[ast.PredicateSym]*virtualGraphView
 		var viewStores map[ast.PredicateSym]factstore.ReadOnlyFactStore
-		var viewBudget *virtualAttemptBudget
 		if len(params.virtualGraphs) > 0 {
 			views = make(map[ast.PredicateSym]*virtualGraphView, len(params.virtualGraphs))
 			viewStores = make(map[ast.PredicateSym]factstore.ReadOnlyFactStore, len(params.virtualGraphs))
-			viewBudget = budget
+			membership := planMembershipSearch(info, virtualPreds, knownCounts)
 			for pred, graph := range params.virtualGraphs {
 				view := newVirtualGraphView(virtualGraphViewConfig{
 					ctx:          params.ctx,
 					pred:         pred,
 					graph:        graph,
 					budget:       budget,
+					membership:   membership[pred],
 					abortOnError: true,
 				})
 				views[pred] = view
 				viewStores[pred] = view
 			}
 		}
-		store, err := params.reads.storeWithReadOverlay(writable, viewStores, viewBudget)
+		store, err := params.reads.storeWithReadOverlay(writable, viewStores, budget)
 		if err != nil {
 			return evalAttempt{}, err
 		}
@@ -378,7 +378,7 @@ func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult,
 		return evalAttempt{store: store, budget: budget, views: views}, nil
 	}
 
-	attempt, err := newAttempt()
+	attempt, err := newAttempt(evalInfo)
 	if err != nil {
 		return stratifiedEvalResult{}, err
 	}
@@ -415,7 +415,7 @@ func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult,
 
 	if shouldRetry {
 		recordAttempt(attempt, TimingStatusFailed)
-		attempt, err = newAttempt()
+		attempt, err = newAttempt(params.info)
 		if err != nil {
 			return stratifiedEvalResult{evalDuration: time.Since(evalStart), graphAttempts: graphAttempts}, err
 		}
@@ -606,12 +606,16 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 				proofBudget := newVirtualAttemptBudget(effectiveFactLimit(options.factLimit), 0, nil)
 				proofViews = make(map[ast.PredicateSym]*virtualGraphView, len(virtualGraphs))
 				for pred, graph := range virtualGraphs {
+					membership := membershipFromSource
+					if graph.orientation == virtualRightRecursive {
+						membership = membershipFromTarget
+					}
 					view := newVirtualGraphView(virtualGraphViewConfig{
 						ctx:          options.ctx,
 						pred:         pred,
 						graph:        graph,
 						budget:       proofBudget,
-						proofMode:    true,
+						membership:   membership,
 						abortOnError: true,
 					})
 					proofViews[pred] = view

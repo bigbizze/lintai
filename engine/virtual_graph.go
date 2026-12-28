@@ -32,6 +32,16 @@ const (
 	virtualLeftRecursive
 )
 
+// membershipSearch selects the endpoint that a lookup with both arguments bound
+// searches from. membershipByDegree compares the degrees of the two vertices.
+type membershipSearch uint8
+
+const (
+	membershipByDegree membershipSearch = iota
+	membershipFromSource
+	membershipFromTarget
+)
+
 type virtualEdgeSource struct {
 	store factstore.ReadOnlyFactStore
 	pred  ast.PredicateSym
@@ -62,17 +72,6 @@ func buildVirtualGraph(ctx context.Context, sources []virtualEdgeSource, orienta
 	if ctx != nil {
 		done = ctx.Done()
 	}
-	if err := checkContextDone(ctx, done); err != nil {
-		return nil, err
-	}
-	for _, src := range sources {
-		if src.store == nil {
-			return nil, fmt.Errorf("virtual graph edge source %s requires a non-nil store", src.pred)
-		}
-		if src.pred.Arity != 2 {
-			return nil, fmt.Errorf("virtual graph edge predicate %s must be binary, got arity %d", src.pred, src.pred.Arity)
-		}
-	}
 
 	var tempTerms []ast.BaseTerm
 	tempIndex := make(map[uint64][]uint32)
@@ -101,9 +100,6 @@ func buildVirtualGraph(ctx context.Context, sources []virtualEdgeSource, orienta
 		err := src.store.GetFacts(ast.NewQuery(src.pred), func(atom ast.Atom) error {
 			if err := checkContextDone(ctx, done); err != nil {
 				return err
-			}
-			if len(atom.Args) != 2 {
-				return fmt.Errorf("virtual graph edge fact %s has %d args, want 2", atom, len(atom.Args))
 			}
 			srcID, err := intern(atom.Args[0])
 			if err != nil {
@@ -157,11 +153,6 @@ func buildVirtualGraph(ctx context.Context, sources []virtualEdgeSource, orienta
 	}
 
 	for i := range rawEdges {
-		if i&4095 == 0 {
-			if err := checkContextDone(ctx, done); err != nil {
-				return nil, err
-			}
-		}
 		rawEdges[i].src = oldToNew[rawEdges[i].src]
 		rawEdges[i].dst = oldToNew[rawEdges[i].dst]
 	}
@@ -174,10 +165,6 @@ func buildVirtualGraph(ctx context.Context, sources []virtualEdgeSource, orienta
 	})
 	rawEdges = slices.Compact(rawEdges)
 
-	if err := checkContextDone(ctx, done); err != nil {
-		return nil, err
-	}
-
 	if len(rawEdges) > math.MaxUint32 {
 		return nil, fmt.Errorf("virtual graph edge count %d exceeds uint32 capacity", len(rawEdges))
 	}
@@ -186,11 +173,6 @@ func buildVirtualGraph(ctx context.Context, sources []virtualEdgeSource, orienta
 	fwdTargets := make([]uint32, len(rawEdges))
 	revCounts := make([]uint32, vertexCount)
 	for i, e := range rawEdges {
-		if i&4095 == 0 {
-			if err := checkContextDone(ctx, done); err != nil {
-				return nil, err
-			}
-		}
 		fwdOffsets[e.src+1]++
 		fwdTargets[i] = e.dst
 		revCounts[e.dst]++
@@ -209,12 +191,7 @@ func buildVirtualGraph(ctx context.Context, sources []virtualEdgeSource, orienta
 	}
 	revCursor := slices.Clone(revOffsets[:vertexCount])
 	revSources := make([]uint32, len(rawEdges))
-	for i, e := range rawEdges {
-		if i&4095 == 0 {
-			if err := checkContextDone(ctx, done); err != nil {
-				return nil, err
-			}
-		}
+	for _, e := range rawEdges {
 		pos := revCursor[e.dst]
 		revSources[pos] = e.src
 		revCursor[e.dst] = pos + 1
@@ -378,29 +355,19 @@ func newVirtualAttemptBudget(limit, priorRows int, writable factstore.FactStore)
 }
 
 func (b *virtualAttemptBudget) MemoPairs() int {
-	if b == nil {
-		return 0
-	}
 	return b.memoPairs
 }
 
 func (b *virtualAttemptBudget) DerivedRows() int {
-	if b == nil || b.writable == nil {
+	if b.writable == nil {
 		return 0
 	}
-	d := b.writable.EstimateFactCount() - b.initialWritableRows
-	if d < 0 {
-		return 0
-	}
-	return d
+	return b.writable.EstimateFactCount() - b.initialWritableRows
 }
 
 // Preflight verifies C <= L and that Mangle's initial EstimateFactCount() + L
 // stays strictly below math.MaxInt so Mangle's strict > check remains active.
 func (b *virtualAttemptBudget) Preflight(baseEstimate int) error {
-	if b == nil {
-		return nil
-	}
 	if b.priorRows > b.limit {
 		return fmt.Errorf("fact size limit reached %d > %d", b.priorRows, b.limit)
 	}
@@ -411,9 +378,6 @@ func (b *virtualAttemptBudget) Preflight(baseEstimate int) error {
 }
 
 func (b *virtualAttemptBudget) CheckFinal() error {
-	if b == nil {
-		return nil
-	}
 	return checkBudgetTotal(b.priorRows, b.DerivedRows(), b.memoPairs, b.limit)
 }
 
@@ -437,7 +401,7 @@ type virtualGraphViewConfig struct {
 	pred         ast.PredicateSym
 	graph        *virtualGraph
 	budget       *virtualAttemptBudget
-	proofMode    bool
+	membership   membershipSearch
 	abortOnError bool
 }
 
@@ -449,7 +413,7 @@ type virtualGraphView struct {
 	pred         ast.PredicateSym
 	graph        *virtualGraph
 	budget       *virtualAttemptBudget
-	proofMode    bool
+	membership   membershipSearch
 	abortOnError bool
 
 	pairs           map[uint64]struct{}
@@ -472,7 +436,7 @@ func newVirtualGraphView(cfg virtualGraphViewConfig) *virtualGraphView {
 		pred:         cfg.pred,
 		graph:        cfg.graph,
 		budget:       cfg.budget,
-		proofMode:    cfg.proofMode,
+		membership:   cfg.membership,
 		abortOnError: cfg.abortOnError,
 		counters:     GraphCountersTiming{Name: cfg.pred.Symbol},
 	}
@@ -500,17 +464,8 @@ func (v *virtualGraphView) Contains(a ast.Atom) bool {
 }
 
 func (v *virtualGraphView) GetFacts(query ast.Atom, cb func(ast.Atom) error) error {
-	if query.Predicate != v.pred {
-		return nil
-	}
 	if err := checkContextDone(v.ctx, v.done); err != nil {
 		return v.fail(err)
-	}
-	if len(query.Args) != 2 {
-		return v.fail(fmt.Errorf("virtual predicate %s expects 2 arguments, got %d", v.pred, len(query.Args)))
-	}
-	if cb == nil {
-		return v.fail(fmt.Errorf("virtual predicate %s requires a non-nil callback", v.pred))
 	}
 
 	srcBound := isBoundQueryTerm(query.Args[0])
@@ -587,9 +542,6 @@ func (v *virtualGraphView) recordPair(srcID, dstID uint32) error {
 
 func (v *virtualGraphView) lookupMembership(srcTerm, dstTerm ast.BaseTerm, cb func(ast.Atom) error) error {
 	v.counters.Membership++
-	if !v.graph.hasAnyEdge() {
-		return nil
-	}
 	srcID, okSrc := v.graph.lookup(srcTerm)
 	if !okSrc || v.graph.outDegree(srcID) == 0 {
 		return nil
@@ -601,32 +553,33 @@ func (v *virtualGraphView) lookupMembership(srcTerm, dstTerm ast.BaseTerm, cb fu
 	return v.checkMembership(srcID, dstID, cb)
 }
 
-func (v *virtualGraphView) checkMembership(srcID, dstID uint32, cb func(ast.Atom) error) error {
-	var useReverse bool
-	if v.proofMode {
-		useReverse = v.graph.orientation == virtualRightRecursive
-	} else {
-		outDeg := v.graph.outDegree(srcID)
-		inDeg := v.graph.inDegree(dstID)
-		useReverse = inDeg < outDeg || (inDeg == outDeg && v.graph.orientation == virtualRightRecursive)
+func (v *virtualGraphView) searchesFromTarget(srcID, dstID uint32) bool {
+	switch v.membership {
+	case membershipFromSource:
+		return false
+	case membershipFromTarget:
+		return true
 	}
+	outDeg := v.graph.outDegree(srcID)
+	inDeg := v.graph.inDegree(dstID)
+	return inDeg < outDeg || (inDeg == outDeg && v.graph.orientation == virtualRightRecursive)
+}
 
-	if useReverse {
-		if _, ok := v.reverseComplete[dstID]; ok {
-			v.counters.CacheHits++
-			if v.hasPair(srcID, dstID) {
-				return cb(v.makeAtom(srcID, dstID))
-			}
-			return nil
+// checkMembership reuses only the chosen direction's completed search. Reusing
+// the other direction or the pair memo would make the charged pairs, and so the
+// fact-limit result, depend on Mangle's random probe order.
+func (v *virtualGraphView) checkMembership(srcID, dstID uint32, cb func(ast.Atom) error) error {
+	rootID, completed := srcID, v.forwardComplete
+	reverse := v.searchesFromTarget(srcID, dstID)
+	if reverse {
+		rootID, completed = dstID, v.reverseComplete
+	}
+	if _, ok := completed[rootID]; ok {
+		v.counters.CacheHits++
+		if v.hasPair(srcID, dstID) {
+			return cb(v.makeAtom(srcID, dstID))
 		}
-	} else {
-		if _, ok := v.forwardComplete[srcID]; ok {
-			v.counters.CacheHits++
-			if v.hasPair(srcID, dstID) {
-				return cb(v.makeAtom(srcID, dstID))
-			}
-			return nil
-		}
+		return nil
 	}
 
 	direct, probes := v.graph.hasDirectEdge(srcID, dstID)
@@ -638,11 +591,7 @@ func (v *virtualGraphView) checkMembership(srcID, dstID uint32, cb func(ast.Atom
 		return cb(v.makeAtom(srcID, dstID))
 	}
 
-	rootID := srcID
-	if useReverse {
-		rootID = dstID
-	}
-	if _, internalErr := v.traverse(rootID, useReverse, false, nil); internalErr != nil {
+	if _, internalErr := v.traverse(rootID, reverse, false, nil); internalErr != nil {
 		return v.fail(internalErr)
 	}
 	if v.hasPair(srcID, dstID) {
@@ -653,9 +602,6 @@ func (v *virtualGraphView) checkMembership(srcID, dstID uint32, cb func(ast.Atom
 
 func (v *virtualGraphView) lookupForward(srcTerm ast.BaseTerm, cb func(ast.Atom) error) error {
 	v.counters.Forward++
-	if !v.graph.hasAnyEdge() {
-		return nil
-	}
 	srcID, ok := v.graph.lookup(srcTerm)
 	if !ok || v.graph.outDegree(srcID) == 0 {
 		return nil
@@ -665,9 +611,6 @@ func (v *virtualGraphView) lookupForward(srcTerm ast.BaseTerm, cb func(ast.Atom)
 
 func (v *virtualGraphView) lookupReverse(dstTerm ast.BaseTerm, cb func(ast.Atom) error) error {
 	v.counters.Reverse++
-	if !v.graph.hasAnyEdge() {
-		return nil
-	}
 	dstID, ok := v.graph.lookup(dstTerm)
 	if !ok || v.graph.inDegree(dstID) == 0 {
 		return nil
@@ -675,26 +618,22 @@ func (v *virtualGraphView) lookupReverse(dstTerm ast.BaseTerm, cb func(ast.Atom)
 	return v.scanFrom(dstID, true, cb)
 }
 
-func (v *virtualGraphView) lookupSource(srcID uint32, sameVar bool, cb func(ast.Atom) error) error {
-	if sameVar {
-		if v.graph.inDegree(srcID) == 0 {
-			return nil
-		}
-		return v.checkMembership(srcID, srcID, cb)
-	}
-	return v.scanFrom(srcID, false, cb)
-}
-
 func (v *virtualGraphView) lookupUnbound(sameVar bool, cb func(ast.Atom) error) error {
 	v.counters.Unbound++
-	if !v.graph.hasAnyEdge() {
-		return nil
-	}
 	for _, srcID := range v.graph.sources {
 		if err := checkContextDone(v.ctx, v.done); err != nil {
 			return v.fail(err)
 		}
-		if err := v.lookupSource(srcID, sameVar, cb); err != nil {
+		if sameVar {
+			if v.graph.inDegree(srcID) == 0 {
+				continue
+			}
+			if err := v.checkMembership(srcID, srcID, cb); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := v.scanFrom(srcID, false, cb); err != nil {
 			return err
 		}
 	}
