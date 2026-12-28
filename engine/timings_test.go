@@ -437,120 +437,84 @@ func TestTimingV3VirtualAndOrdinaryJSONShape(t *testing.T) {
 		t.Fatal("timing report was not emitted")
 	}
 
+	zeroTimingDurations(got)
 	raw, err := json.Marshal(got)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("timing v3 report: %s", raw)
-	var decoded map[string]any
-	if err := json.Unmarshal(raw, &decoded); err != nil {
+	const wantJSON = `{
+		"version": 3,
+		"complete": true,
+		"total_us": 0,
+		"prepare_us": 0,
+		"collect_us": 0,
+		"dispatch_us": 0,
+		"base": [
+			{"name": "ts.call_edge", "arity": 2, "rows": 3},
+			{"name": "ts.site_owner", "arity": 2, "rows": 3}
+		],
+		"rules": [
+			{
+				"id": "v3.ordinary",
+				"path": "lintai-rules/ord.ts",
+				"status": "completed",
+				"elapsed_us": 0,
+				"evaluation_us": 0,
+				"strata": [
+					{"predicates": [{"name": "ts.calls", "arity": 2, "rows": 3}], "elapsed_us": null, "strategy": "shared", "shared_id": "ts.calls/2", "recursive": false},
+					{"predicates": [{"name": "violation", "arity": 2, "rows": 3}], "elapsed_us": 0, "strategy": "original", "recursive": false}
+				]
+			},
+			{
+				"id": "v3.virtual",
+				"path": "lintai-rules/virt.ts",
+				"status": "completed",
+				"elapsed_us": 0,
+				"evaluation_us": 0,
+				"strata": [
+					{"predicates": [{"name": "ts.calls", "arity": 2, "rows": 3}], "elapsed_us": null, "strategy": "shared", "shared_id": "ts.calls/2", "recursive": false},
+					{"predicates": [{"name": "ts.calls_reach", "arity": 2, "rows": null}], "elapsed_us": null, "strategy": "virtual", "shared_id": "virtual:ts.calls_reach/2", "recursive": true},
+					{"predicates": [{"name": "violation", "arity": 2, "rows": 3}], "elapsed_us": 0, "strategy": "original", "recursive": false}
+				],
+				"graph_attempts": [
+					{
+						"status": "completed",
+						"graphs": [
+							{"name": "ts.calls_reach", "membership": 0, "forward": 1, "reverse": 0, "unbound": 0, "memo_pairs": 3, "traversals": 1, "edges_inspected": 3, "cache_hits": 0}
+						]
+					}
+				]
+			}
+		],
+		"shared": [
+			{
+				"id": "ts.calls/2",
+				"status": "completed",
+				"predicates": [{"name": "ts.calls", "arity": 2, "rows": 3}],
+				"consumers": ["v3.ordinary", "v3.virtual"],
+				"rows": 3,
+				"elapsed_us": 0
+			},
+			{
+				"id": "virtual:ts.calls_reach/2",
+				"status": "completed",
+				"predicates": [{"name": "ts.calls_reach", "arity": 2, "rows": null}],
+				"consumers": ["v3.virtual"],
+				"rows": null,
+				"edges": 3,
+				"elapsed_us": 0
+			}
+		]
+	}`
+	var gotDecoded, wantDecoded any
+	if err := json.Unmarshal(raw, &gotDecoded); err != nil {
 		t.Fatalf("unmarshal timing JSON: %v", err)
 	}
-	if decoded["version"] != float64(3) || decoded["complete"] != true {
-		t.Fatalf("unexpected header: %s", raw)
+	if err := json.Unmarshal([]byte(wantJSON), &wantDecoded); err != nil {
+		t.Fatalf("unmarshal want JSON: %v", err)
 	}
-
-	sharedList, ok := decoded["shared"].([]any)
-	if !ok || len(sharedList) != 2 {
-		t.Fatalf("expected 2 shared entries, got %s", raw)
-	}
-	sharedByID := make(map[string]map[string]any, len(sharedList))
-	for _, item := range sharedList {
-		m := item.(map[string]any)
-		sharedByID[m["id"].(string)] = m
-	}
-
-	ordShared := sharedByID["ts.calls/2"]
-	if ordShared == nil {
-		t.Fatalf("missing ordinary shared ts.calls/2: %s", raw)
-	}
-	if ordShared["rows"] != float64(3) {
-		t.Fatalf("ordinary shared rows = %v, want 3", ordShared["rows"])
-	}
-	if _, hasEdges := ordShared["edges"]; hasEdges {
-		t.Fatalf("ordinary shared entry must omit edges: %v", ordShared)
-	}
-	if _, hasBuild := ordShared["build_us"]; hasBuild {
-		t.Fatalf("ordinary shared entry must omit build_us: %v", ordShared)
-	}
-	ordPred := ordShared["predicates"].([]any)[0].(map[string]any)
-	if ordPred["rows"] != float64(3) {
-		t.Fatalf("ordinary shared predicate rows = %v, want 3", ordPred["rows"])
-	}
-
-	virtShared := sharedByID["virtual:ts.calls_reach/2"]
-	if virtShared == nil {
-		t.Fatalf("missing virtual shared entry: %s", raw)
-	}
-	if v, exists := virtShared["rows"]; !exists || v != nil {
-		t.Fatalf("virtual shared rows = %v (exists=%v), want null", v, exists)
-	}
-	if virtShared["edges"] != float64(3) {
-		t.Fatalf("virtual shared edges = %v, want 3", virtShared["edges"])
-	}
-	if buildUS, ok := virtShared["build_us"].(float64); !ok || buildUS < 0 {
-		t.Fatalf("virtual shared build_us = %v, want non-negative number", virtShared["build_us"])
-	}
-	virtPred := virtShared["predicates"].([]any)[0].(map[string]any)
-	if v, exists := virtPred["rows"]; !exists || v != nil {
-		t.Fatalf("virtual shared predicate rows = %v (exists=%v), want null", v, exists)
-	}
-
-	rulesList := decoded["rules"].([]any)
-	rulesByID := make(map[string]map[string]any, len(rulesList))
-	for _, item := range rulesList {
-		m := item.(map[string]any)
-		rulesByID[m["id"].(string)] = m
-	}
-
-	ordRule := rulesByID["v3.ordinary"]
-	if _, hasGA := ordRule["graph_attempts"]; hasGA {
-		t.Fatalf("ordinary rule must omit graph_attempts: %v", ordRule)
-	}
-
-	virtRule := rulesByID["v3.virtual"]
-	var foundVirtStratum bool
-	for _, item := range virtRule["strata"].([]any) {
-		st := item.(map[string]any)
-		if st["strategy"] != TimingStrategyVirtual {
-			continue
-		}
-		foundVirtStratum = true
-		if st["shared_id"] != "virtual:ts.calls_reach/2" || st["elapsed_us"] != nil || st["recursive"] != true {
-			t.Fatalf("unexpected virtual stratum: %v", st)
-		}
-		sp := st["predicates"].([]any)[0].(map[string]any)
-		if sp["name"] != "ts.calls_reach" || sp["arity"] != float64(2) || sp["rows"] != nil {
-			t.Fatalf("unexpected virtual stratum predicate: %v", sp)
-		}
-	}
-	if !foundVirtStratum {
-		t.Fatalf("virtual rule missing virtual stratum: %v", virtRule["strata"])
-	}
-
-	attempts, ok := virtRule["graph_attempts"].([]any)
-	if !ok || len(attempts) != 1 {
-		t.Fatalf("expected 1 graph_attempt on virtual rule, got %v", virtRule["graph_attempts"])
-	}
-	att := attempts[0].(map[string]any)
-	if att["status"] != TimingStatusCompleted || att["discarded"] != false {
-		t.Fatalf("unexpected graph_attempt header: %v", att)
-	}
-	graphs := att["graphs"].([]any)
-	if len(graphs) != 1 {
-		t.Fatalf("expected 1 graph entry, got %v", graphs)
-	}
-	g := graphs[0].(map[string]any)
-	if g["name"] != "ts.calls_reach" ||
-		g["membership"] != float64(0) ||
-		g["forward"] != float64(1) ||
-		g["reverse"] != float64(0) ||
-		g["unbound"] != float64(0) ||
-		g["memo_pairs"] != float64(3) ||
-		g["traversals"] != float64(1) ||
-		g["edges_inspected"] != float64(3) ||
-		g["cache_hits"] != float64(0) {
-		t.Fatalf("unexpected graph counters: %v", g)
+	if !reflect.DeepEqual(gotDecoded, wantDecoded) {
+		t.Fatalf("timing v3 JSON mismatch:\ngot:  %s\nwant: %s", raw, wantJSON)
 	}
 }
 
@@ -601,7 +565,7 @@ func TestTimingV3LateCancellationKeepsCompletedAttempt(t *testing.T) {
 
 	// Cancel ctx when Stratum 1 reads ts.fn, after Stratum 0's virtual lookups
 	// have already finished. Evaluation succeeds with evalErr == nil, so the
-	// recorded graph attempt must be completed and not discarded.
+	// recorded graph attempt must remain completed.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	lateBase := &cancelOnPredStore{
@@ -639,8 +603,8 @@ func TestTimingV3LateCancellationKeepsCompletedAttempt(t *testing.T) {
 		t.Fatalf("expected 1 graph attempt, got %+v", timing.GraphAttempts)
 	}
 	att := timing.GraphAttempts[0]
-	if att.Status != TimingStatusCompleted || att.Discarded {
-		t.Fatalf("late cancellation after virtual lookups must keep attempt completed and not discarded: %+v", att)
+	if att.Status != TimingStatusCompleted {
+		t.Fatalf("late cancellation after virtual lookups must keep attempt completed: %+v", att)
 	}
 	if len(att.Graphs) != 1 || att.Graphs[0].Name != "ts.calls_reach" || att.Graphs[0].Forward != 1 || att.Graphs[0].MemoPairs != 1 {
 		t.Fatalf("unexpected graph counters: %+v", att.Graphs)

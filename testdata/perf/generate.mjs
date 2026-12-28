@@ -629,6 +629,25 @@ export default rule("perf.${r.name}")
 	copyFileSync(path.join(templateRoot, "tsconfig.json"), path.join(outRoot, "tsconfig.json"));
 }
 
+function createImportGrouper(fromRel, targetFileRel) {
+	const importedByFile = new Map();
+	return {
+		add(targetFile, name) {
+			if (!importedByFile.has(targetFile)) importedByFile.set(targetFile, new Set());
+			importedByFile.get(targetFile).add(name);
+		},
+		lines() {
+			return [...importedByFile.keys()]
+				.sort((a, b) => a - b)
+				.map((targetFile) => {
+					const spec = importSpecifier(fromRel, targetFileRel(targetFile));
+					const names = [...importedByFile.get(targetFile)].sort();
+					return `import { ${names.join(", ")} } from "${spec}";`;
+				});
+		},
+	};
+}
+
 function writeLayeredCallComponent(
 	srcDir,
 	{ dir, prefix, layers, filesPerLayer, fnsPerFile, fanoutOffsets, extraImports, extraCalls },
@@ -642,24 +661,17 @@ function writeLayeredCallComponent(
 		for (let f = 0; f < filesPerLayer; f++) {
 			const rel = fileRel(l, f);
 			const lines = [];
-			const importedByFile = new Map();
 
 			if (hasNext) {
+				const imports = createImportGrouper(rel, (targetFile) => fileRel(l + 1, targetFile));
 				for (let local = 0; local < fnsPerFile; local++) {
 					const idx = f * fnsPerFile + local;
 					for (const off of fanoutOffsets) {
 						const targetIdx = (idx + off) % width;
-						const targetFile = Math.floor(targetIdx / fnsPerFile);
-						const targetName = fnName(l + 1, targetIdx);
-						if (!importedByFile.has(targetFile)) importedByFile.set(targetFile, new Set());
-						importedByFile.get(targetFile).add(targetName);
+						imports.add(Math.floor(targetIdx / fnsPerFile), fnName(l + 1, targetIdx));
 					}
 				}
-				for (const targetFile of [...importedByFile.keys()].sort((a, b) => a - b)) {
-					const spec = importSpecifier(rel, fileRel(l + 1, targetFile));
-					const names = [...importedByFile.get(targetFile)].sort();
-					lines.push(`import { ${names.join(", ")} } from "${spec}";`);
-				}
+				lines.push(...imports.lines());
 			}
 
 			if (extraImports) {
@@ -842,8 +854,7 @@ function writeDenseComponent(srcDir, dir, prefix, filesCount, fnsPerFile, offset
 
 	for (let f = 0; f < filesCount; f++) {
 		const rel = fileRel(f);
-		const lines = [];
-		const importedByFile = new Map();
+		const imports = createImportGrouper(rel, fileRel);
 
 		for (let local = 0; local < fnsPerFile; local++) {
 			const idx = f * fnsPerFile + local;
@@ -851,16 +862,11 @@ function writeDenseComponent(srcDir, dir, prefix, filesCount, fnsPerFile, offset
 				const targetIdx = (idx + off) % total;
 				const targetFile = Math.floor(targetIdx / fnsPerFile);
 				if (targetFile === f) continue;
-				if (!importedByFile.has(targetFile)) importedByFile.set(targetFile, new Set());
-				importedByFile.get(targetFile).add(fnName(targetIdx));
+				imports.add(targetFile, fnName(targetIdx));
 			}
 		}
 
-		for (const targetFile of [...importedByFile.keys()].sort((a, b) => a - b)) {
-			const spec = importSpecifier(rel, fileRel(targetFile));
-			const names = [...importedByFile.get(targetFile)].sort();
-			lines.push(`import { ${names.join(", ")} } from "${spec}";`);
-		}
+		const lines = imports.lines();
 		if (lines.length > 0) lines.push("");
 
 		for (let local = 0; local < fnsPerFile; local++) {
@@ -890,24 +896,16 @@ function generateVrOverlappingDenseSources(srcDir) {
 
 	for (let f = 0; f < 2; f++) {
 		const rel = `entry/entry_${pad(f)}.ts`;
-		const lines = [];
-		const importedByFile = new Map();
+		const imports = createImportGrouper(rel, (tf) => `dense_a/da_${pad(tf)}.ts`);
 		for (let local = 0; local < 20; local++) {
 			const idx = f * 20 + local;
 			const t0 = (idx * 3) % 160;
 			const t1 = (idx * 7 + 1) % 160;
 			for (const t of [t0, t1]) {
-				const tf = Math.floor(t / 20);
-				if (!importedByFile.has(tf)) importedByFile.set(tf, new Set());
-				importedByFile.get(tf).add(`da_f${pad3(t)}`);
+				imports.add(Math.floor(t / 20), `da_f${pad3(t)}`);
 			}
 		}
-		for (const tf of [...importedByFile.keys()].sort((a, b) => a - b)) {
-			const spec = importSpecifier(rel, `dense_a/da_${pad(tf)}.ts`);
-			const names = [...importedByFile.get(tf)].sort();
-			lines.push(`import { ${names.join(", ")} } from "${spec}";`);
-		}
-		lines.push("");
+		const lines = [...imports.lines(), ""];
 		for (let local = 0; local < 20; local++) {
 			const idx = f * 20 + local;
 			const t0 = (idx * 3) % 160;

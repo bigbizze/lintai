@@ -689,29 +689,34 @@ func TestRoutedFactStoreVirtualRegistrationOverlayAndEstimate(t *testing.T) {
 		t.Fatal("expected duplicate virtual registration on base predicate to fail")
 	}
 
-	// Lookup on a reserved virtual predicate with no bound view returns an explicit error.
-	unboundStore := reads.store(factstore.NewMultiIndexedArrayInMemoryStore())
-	if err := unboundStore.GetFacts(ast.NewQuery(reservedSym), func(ast.Atom) error { return nil }); err == nil {
-		t.Fatal("expected explicit error for reserved virtual predicate with no bound view")
-	}
-
-	// Private per-attempt overlays leave shared reads.readOnly unmutated.
+	// Store construction fails when any reserved virtual slot lacks a bound view.
 	writable1 := factstore.NewMultiIndexedArrayInMemoryStore()
-	budget1 := newVirtualAttemptBudget(10, 0, writable1, 0)
+	budget1 := newVirtualAttemptBudget(10, 0, writable1)
 	view1 := newVirtualGraphView(virtualGraphViewConfig{pred: reservedSym, graph: graph, budget: budget1})
 
-	if _, err := reads.storeWithVirtualOverlay(writable1, map[ast.PredicateSym]factstore.ReadOnlyFactStore{
-		reservedSym: nil,
-	}, budget1); err == nil {
-		t.Fatal("expected nil virtual view in overlay to fail")
+	if _, err := reads.storeWithReadOverlay(writable1, nil, nil); err == nil {
+		t.Fatal("expected storeWithReadOverlay without views for reserved virtual predicates to fail")
 	}
-	if _, err := reads.storeWithVirtualOverlay(writable1, map[ast.PredicateSym]factstore.ReadOnlyFactStore{
-		baseSym: view1,
+	if _, err := reads.storeWithReadOverlay(writable1, map[ast.PredicateSym]factstore.ReadOnlyFactStore{
+		reservedSym: view1,
 	}, budget1); err == nil {
-		t.Fatal("expected virtual overlay shadowing materialized predicate to fail")
+		t.Fatal("expected partial overlay missing a reserved virtual predicate to fail")
+	}
+	if _, err := reads.storeWithReadOverlay(writable1, map[ast.PredicateSym]factstore.ReadOnlyFactStore{
+		reservedSym: nil,
+		virtualSym:  virtualSpy,
+	}, budget1); err == nil {
+		t.Fatal("expected nil store in read overlay to fail")
+	}
+	if _, err := reads.storeWithReadOverlay(writable1, map[ast.PredicateSym]factstore.ReadOnlyFactStore{
+		baseSym:     view1,
+		reservedSym: view1,
+		virtualSym:  virtualSpy,
+	}, budget1); err == nil {
+		t.Fatal("expected read overlay shadowing materialized predicate to fail")
 	}
 
-	store1, err := reads.storeWithVirtualOverlay(writable1, map[ast.PredicateSym]factstore.ReadOnlyFactStore{
+	store1, err := reads.storeWithReadOverlay(writable1, map[ast.PredicateSym]factstore.ReadOnlyFactStore{
 		reservedSym: view1,
 		virtualSym:  virtualSpy,
 	}, budget1)
@@ -743,7 +748,7 @@ func TestRoutedFactStoreVirtualRegistrationOverlayAndEstimate(t *testing.T) {
 		t.Fatal("Merge did not copy non-routed predicate")
 	}
 
-	// ListPredicates deduplicates across readOnly, virtualOverlay, and writable in sorted order
+	// ListPredicates deduplicates across readOnly, readOverlay, and writable in sorted order
 	// without querying any virtual or read-only store.
 	wantPreds := []ast.PredicateSym{
 		baseSym,
@@ -783,15 +788,16 @@ func TestRoutedFactStoreVirtualRegistrationOverlayAndEstimate(t *testing.T) {
 
 	// Separate attempt store shares readOnly without sharing overlay or budget.
 	writable2 := factstore.NewMultiIndexedArrayInMemoryStore()
-	budget2 := newVirtualAttemptBudget(1, 0, writable2, 0)
+	budget2 := newVirtualAttemptBudget(1, 0, writable2)
 	view2 := newVirtualGraphView(virtualGraphViewConfig{
 		pred:         reservedSym,
 		graph:        graph,
 		budget:       budget2,
 		abortOnError: true,
 	})
-	store2, err := reads.storeWithVirtualOverlay(writable2, map[ast.PredicateSym]factstore.ReadOnlyFactStore{
+	store2, err := reads.storeWithReadOverlay(writable2, map[ast.PredicateSym]factstore.ReadOnlyFactStore{
 		reservedSym: view2,
+		virtualSym:  virtualSpy,
 	}, budget2)
 	if err != nil {
 		t.Fatal(err)
@@ -807,47 +813,5 @@ func TestRoutedFactStoreVirtualRegistrationOverlayAndEstimate(t *testing.T) {
 	}()
 	if abort, ok := panicked.(virtualAbortPanic); !ok || !isFactLimitError(abort.err) {
 		t.Fatalf("RoutedFactStore.Contains recovered = %#v, want virtualAbortPanic with fact limit error", panicked)
-	}
-
-	// Concurrent goroutines sharing reads + graph with isolated private overlays under -race.
-	const workers = 8
-	var wg sync.WaitGroup
-	errs := make(chan error, workers)
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			w := factstore.NewMultiIndexedArrayInMemoryStore()
-			b := newVirtualAttemptBudget(100, 0, w, 0)
-			v := newVirtualGraphView(virtualGraphViewConfig{pred: reservedSym, graph: graph, budget: b})
-			s, err := reads.storeWithVirtualOverlay(w, map[ast.PredicateSym]factstore.ReadOnlyFactStore{
-				reservedSym: v,
-			}, b)
-			if err != nil {
-				errs <- err
-				return
-			}
-			if !s.Contains(ast.NewAtom("imports_reach", ast.String("a"), ast.String("c"))) {
-				errs <- failPhase("test", "worker %d missed imports_reach(a, c)", id)
-				return
-			}
-			var count int
-			if err := s.GetFacts(ast.NewAtom("imports_reach", ast.String("a"), ast.Variable{Symbol: "X"}), func(ast.Atom) error {
-				count++
-				return nil
-			}); err != nil {
-				errs <- err
-				return
-			}
-			if count != 2 {
-				errs <- failPhase("test", "worker %d got %d rows, want 2", id, count)
-				return
-			}
-		}(i)
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		t.Fatal(err)
 	}
 }

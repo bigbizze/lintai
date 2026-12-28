@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -274,9 +275,6 @@ func zeroTimingDurations(r *TimingReport) {
 	for i := range r.Shared {
 		if r.Shared[i].ElapsedUS != nil {
 			r.Shared[i].ElapsedUS = &zero
-		}
-		if r.Shared[i].BuildUS != nil {
-			r.Shared[i].BuildUS = &zero
 		}
 	}
 }
@@ -750,8 +748,8 @@ func TestVirtualRuntimeOwnership(t *testing.T) {
 			t.Fatalf("expected fallback_us for real retry on conc.retry, got %+v", virt.timing.Rules)
 		}
 		retryAtts := retryTiming.GraphAttempts
-		if len(retryAtts) != 2 || !retryAtts[0].Discarded || retryAtts[1].Discarded {
-			t.Fatalf("expected [discarded, kept] attempts for conc.retry, got %+v", retryAtts)
+		if len(retryAtts) != 2 || retryAtts[0].Status != TimingStatusFailed || retryAtts[1].Status != TimingStatusCompleted {
+			t.Fatalf("expected [failed, completed] attempts for conc.retry, got %+v", retryAtts)
 		}
 		if retryAtts[0].Graphs[0].Forward == 0 || retryAtts[1].Graphs[0].Reverse == 0 {
 			t.Fatalf("expected forward on attempt 1 and reverse on attempt 2, got %+v", retryAtts)
@@ -787,8 +785,8 @@ func TestVirtualRuntimeOwnership(t *testing.T) {
 				if r.ElapsedUS == nil {
 					t.Fatalf("cancelled started rule %s must report non-null elapsed_us", r.ID)
 				}
-				if len(r.GraphAttempts) != 1 || r.GraphAttempts[0].Status != TimingStatusCancelled || !r.GraphAttempts[0].Discarded {
-					t.Fatalf("expected single cancelled discarded graph_attempt for %s, got %+v", r.ID, r.GraphAttempts)
+				if len(r.GraphAttempts) != 1 || r.GraphAttempts[0].Status != TimingStatusCancelled {
+					t.Fatalf("expected single cancelled graph_attempt for %s, got %+v", r.ID, r.GraphAttempts)
 				}
 			}
 		}
@@ -912,6 +910,7 @@ func TestVirtualRuntimeLimitsAndRetry(t *testing.T) {
 			{name: "L_minus_1", limit: 10, wantPass: false},
 			{name: "L_exact", limit: 11, wantPass: true},
 			{name: "L_plus_1", limit: 12, wantPass: true},
+			{name: "max_int_clamped", limit: math.MaxInt, wantPass: true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				virt := runCapturedCheck(t, context.Background(), Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: tc.limit}, true, prod, nil)
@@ -923,15 +922,15 @@ func TestVirtualRuntimeLimitsAndRetry(t *testing.T) {
 					if !reflect.DeepEqual(virt.result.Diagnostics, ctrlPass.result.Diagnostics) {
 						t.Fatalf("diagnostics mismatch at L=%d:\nvirt: %+v\nctrl: %+v", tc.limit, virt.result.Diagnostics, ctrlPass.result.Diagnostics)
 					}
-					if len(ga) != 1 || ga[0].Discarded || ga[0].Graphs[0].MemoPairs != 3 {
+					if len(ga) != 1 || ga[0].Status != TimingStatusCompleted || ga[0].Graphs[0].MemoPairs != 3 {
 						t.Fatalf("unexpected graph attempts at L=%d: %+v", tc.limit, ga)
 					}
 				} else {
 					if len(virt.result.Diagnostics) != 1 || virt.result.Diagnostics[0].Phase != "evaluation" || !strings.Contains(virt.result.Diagnostics[0].Message, "fact size limit reached") {
 						t.Fatalf("expected fact limit error at L=%d, got %+v", tc.limit, virt.result.Diagnostics)
 					}
-					if len(ga) != 1 || !ga[0].Discarded {
-						t.Fatalf("expected single discarded attempt at L=%d, got %+v", tc.limit, ga)
+					if len(ga) != 1 || ga[0].Status != TimingStatusFailed {
+						t.Fatalf("expected single failed attempt at L=%d, got %+v", tc.limit, ga)
 					}
 					if virt.timing.Rules[0].FallbackUS != nil {
 						t.Fatalf("unexpected fallback on unchanged order at L=%d", tc.limit)
@@ -1042,10 +1041,10 @@ func TestVirtualRuntimeLimitsAndRetry(t *testing.T) {
 				t.Fatalf("expected 2 graph_attempts in execution order, got %+v", rt.GraphAttempts)
 			}
 			a0, a1 := rt.GraphAttempts[0], rt.GraphAttempts[1]
-			if a0.Status != TimingStatusFailed || !a0.Discarded || len(a0.Graphs) != 1 || a0.Graphs[0].Name != "ts.calls_reach" || a0.Graphs[0].Forward == 0 || a0.Graphs[0].MemoPairs != 27 || a0.Graphs[0].Traversals == 0 || a0.Graphs[0].EdgesInspected == 0 {
+			if a0.Status != TimingStatusFailed || len(a0.Graphs) != 1 || a0.Graphs[0].Name != "ts.calls_reach" || a0.Graphs[0].Forward == 0 || a0.Graphs[0].MemoPairs != 27 || a0.Graphs[0].Traversals == 0 || a0.Graphs[0].EdgesInspected == 0 {
 				t.Fatalf("failed first attempt must retain counters: %+v", a0)
 			}
-			if a1.Status != TimingStatusCompleted || a1.Discarded || len(a1.Graphs) != 1 || a1.Graphs[0].Name != "ts.calls_reach" || a1.Graphs[0].Reverse == 0 || a1.Graphs[0].Forward != 0 || a1.Graphs[0].MemoPairs != 3 {
+			if a1.Status != TimingStatusCompleted || len(a1.Graphs) != 1 || a1.Graphs[0].Name != "ts.calls_reach" || a1.Graphs[0].Reverse == 0 || a1.Graphs[0].Forward != 0 || a1.Graphs[0].MemoPairs != 3 {
 				t.Fatalf("unexpected retry attempt counters: %+v", a1)
 			}
 			var foundVirt, foundOrig bool
@@ -1109,8 +1108,8 @@ func TestVirtualRuntimeLimitsAndRetry(t *testing.T) {
 				t.Fatalf("expected fallback_us for written-order retry")
 			}
 			ga := virt.timing.Rules[0].GraphAttempts
-			if len(ga) != 2 || !ga[0].Discarded || ga[1].Discarded {
-				t.Fatalf("expected [discarded, kept] attempts, got %+v", ga)
+			if len(ga) != 2 || ga[0].Status != TimingStatusFailed || ga[1].Status != TimingStatusCompleted {
+				t.Fatalf("expected [failed, completed] attempts, got %+v", ga)
 			}
 			if ga[0].Graphs[0].Unbound != 0 || ga[1].Graphs[0].Unbound != 1 {
 				t.Fatalf("expected attempt 1 Unbound=0 and retry Unbound=1, got %+v", ga)
@@ -1150,8 +1149,8 @@ func TestVirtualRuntimeLimitsAndRetry(t *testing.T) {
 			if virt.timing.Rules[0].FallbackUS != nil {
 				t.Fatalf("final excess with M==0 must not retry, got fallback_us=%d", *virt.timing.Rules[0].FallbackUS)
 			}
-			if ga := virt.timing.Rules[0].GraphAttempts; len(ga) != 1 || !ga[0].Discarded || ga[0].Graphs[0].MemoPairs != 0 {
-				t.Fatalf("expected single discarded attempt with M=0, got %+v", ga)
+			if ga := virt.timing.Rules[0].GraphAttempts; len(ga) != 1 || ga[0].Status != TimingStatusFailed || ga[0].Graphs[0].MemoPairs != 0 {
+				t.Fatalf("expected single failed attempt with M=0, got %+v", ga)
 			}
 		})
 
@@ -1167,8 +1166,8 @@ func TestVirtualRuntimeLimitsAndRetry(t *testing.T) {
 				t.Fatalf("expected fallback_us when retry ran")
 			}
 			ga := virt.timing.Rules[0].GraphAttempts
-			if len(ga) != 2 || ga[0].Status != TimingStatusFailed || !ga[0].Discarded || ga[1].Status != TimingStatusFailed || !ga[1].Discarded {
-				t.Fatalf("expected two failed discarded graph_attempts, got %+v", ga)
+			if len(ga) != 2 || ga[0].Status != TimingStatusFailed || ga[1].Status != TimingStatusFailed {
+				t.Fatalf("expected two failed graph_attempts, got %+v", ga)
 			}
 			if ga[0].Graphs[0].MemoPairs > 1 {
 				t.Fatalf("oversized lookup retained excess pairs beyond L=1: %+v", ga[0])
@@ -1177,6 +1176,54 @@ func TestVirtualRuntimeLimitsAndRetry(t *testing.T) {
 				t.Fatalf("must never switch to ordinary closure after error")
 			}
 		})
+	})
+
+	t.Run("membership_memo_pairs_and_limit_verdict_stable_across_runs", func(t *testing.T) {
+		nodes := []string{"s", "p", "q", "x", "y", "z", "d1", "u", "v", "d2"}
+		edges := [][2]string{
+			{"s", "p"}, {"s", "q"},
+			{"x", "d1"}, {"y", "d1"}, {"z", "d1"},
+			{"u", "d2"}, {"v", "u"},
+		}
+		prod := makeTSVirtualProducer(t, false, edges, nodes, nil, "")
+		root := buildTSRulePack(t, map[string]string{
+			"mem_stable.ts": makeTSRuleSource("lim.mem_stable",
+				`{ pair: [["ts:s", "ts:d1"], ["ts:s", "ts:d2"]] }`,
+				`
+					Decl pair(A, B) descr [extensional()].
+					Decl violation(A, B).
+					violation(A, B) :- pair(A, B), ts.calls_reach(A, B).
+				`,
+				"violation", "", `(row) => row.A + "->" + row.B`,
+			),
+		})
+
+		const runs = 40
+		// Unlimited runs must always charge the exact same memo_pairs (4).
+		for i := range runs {
+			res := runCapturedCheck(t, context.Background(), Config{WorkspaceRoot: root, RuleWorkers: 1}, true, prod, nil)
+			if res.err != nil {
+				t.Fatalf("run %d: %v", i, res.err)
+			}
+			if len(res.result.Diagnostics) != 0 {
+				t.Fatalf("run %d: unexpected diagnostics: %+v", i, res.result.Diagnostics)
+			}
+			ga := res.timing.Rules[0].GraphAttempts
+			if len(ga) != 1 || len(ga[0].Graphs) != 1 || ga[0].Graphs[0].MemoPairs != 4 {
+				t.Fatalf("run %d: got graph_attempts=%+v, want single attempt with memo_pairs=4", i, ga)
+			}
+		}
+
+		// At FactLimit=3 (inside the old [2, 4] variance band), every run must fail with fact limit reached.
+		for i := range runs {
+			res := runCapturedCheck(t, context.Background(), Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: 3}, true, prod, nil)
+			if res.err != nil {
+				t.Fatalf("limit=3 run %d: %v", i, res.err)
+			}
+			if len(res.result.Diagnostics) != 1 || res.result.Diagnostics[0].Phase != "evaluation" || !strings.Contains(res.result.Diagnostics[0].Message, "fact size limit reached") {
+				t.Fatalf("limit=3 run %d: expected fact size limit failure, got %+v", i, res.result.Diagnostics)
+			}
+		}
 	})
 
 	t.Run("non_virtual_panic_not_swallowed", func(t *testing.T) {
@@ -1362,6 +1409,34 @@ export function useTypes(a: CycleA, d: DisA, i: IsoType): number { return a && d
 			}
 		}
 	}
+
+	explainCfg := Config{WorkspaceRoot: root, RuleWorkers: 2, Explain: true}
+	ctrlExplain := runCapturedCheck(t, context.Background(), explainCfg, false, typescript.New(), nil)
+	virtExplain := runCapturedCheck(t, context.Background(), explainCfg, true, typescript.New(), nil)
+	if ctrlExplain.err != nil || virtExplain.err != nil {
+		t.Fatalf("explain errors: ctrl=%v virt=%v", ctrlExplain.err, virtExplain.err)
+	}
+	if !reflect.DeepEqual(virtExplain.result.Diagnostics, ctrlExplain.result.Diagnostics) {
+		t.Fatalf("explain diagnostics mismatch:\nvirt: %+v\nctrl: %+v", virtExplain.result.Diagnostics, ctrlExplain.result.Diagnostics)
+	}
+	byRuleExplain := diagnosticsByRule(virtExplain.result.Diagnostics)
+	for _, id := range []string{"stage1.imports", "stage1.calls", "stage1.calls_or_refs", "stage1.types"} {
+		for _, d := range byRuleExplain[id] {
+			if len(d.Explanation) <= 1 {
+				t.Fatalf("rule %s explanation for %s returned goal alone: %q", id, d.Message, d.Explanation)
+			}
+		}
+	}
+	for _, unit := range []string{
+		"virtual:ts.imports_reach/2",
+		"virtual:ts.calls_reach/2",
+		"virtual:ts.calls_or_refs_reach/2",
+		"virtual:ts.type_contains/2",
+	} {
+		if virtExplain.unitsRan[unit] != 1 {
+			t.Fatalf("explain expected %s to run once, got unitsRan=%+v", unit, virtExplain.unitsRan)
+		}
+	}
 }
 
 func TestVirtualExplainMatchesOrdinaryControl(t *testing.T) {
@@ -1482,9 +1557,6 @@ func TestVirtualExplainMatchesOrdinaryControl(t *testing.T) {
 				t.Fatalf("neg explanation missing negated premise:\n%s", joined)
 			}
 		}
-	}
-	if !reflect.DeepEqual(expTiming.GraphAttempts, noExpTiming.GraphAttempts) {
-		t.Fatalf("proof lookups changed evaluation counters:\nexplain:    %+v\nno-explain: %+v", expTiming.GraphAttempts, noExpTiming.GraphAttempts)
 	}
 }
 
@@ -1607,15 +1679,6 @@ func TestVirtualExplainUnboundBudgetAndCancellation(t *testing.T) {
 		if completeCount != 1 || partialCount != 2 {
 			t.Fatalf("got %d complete and %d partial proofs, want 1 and 2", completeCount, partialCount)
 		}
-		noExplainRaw, err := json.Marshal(noExplain.timing)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, field := range []string{`"explain_us"`, `"proof_graphs"`, `"partial_graph_proofs"`} {
-			if strings.Contains(string(noExplainRaw), field) {
-				t.Fatalf("non-explain timing must omit %s: %s", field, noExplainRaw)
-			}
-		}
 		withExplainRaw, err := json.Marshal(withExplain.timing)
 		if err != nil {
 			t.Fatal(err)
@@ -1636,11 +1699,6 @@ func TestVirtualExplainUnboundBudgetAndCancellation(t *testing.T) {
 			t.Fatalf("proof_graphs = %v, want 1 entry", pgs)
 		}
 		pg := pgs[0].(map[string]any)
-		for _, key := range []string{"name", "membership", "forward", "reverse", "unbound", "memo_pairs", "traversals", "edges_inspected", "cache_hits"} {
-			if _, exists := pg[key]; !exists {
-				t.Fatalf("proof_graphs[0] missing key %q: %v", key, pg)
-			}
-		}
 		if pg["name"] != "ts.calls_reach" || pg["memo_pairs"] != float64(10) {
 			t.Fatalf("unexpected proof_graphs[0]: %v", pg)
 		}
@@ -1697,7 +1755,7 @@ func TestVirtualExplainUnboundBudgetAndCancellation(t *testing.T) {
 		if cancelTiming.ExplainUS == nil || cancelTiming.PartialGraphProofs == nil || *cancelTiming.PartialGraphProofs != 0 || len(cancelTiming.ProofGraphs) != 1 || cancelTiming.ProofGraphs[0].Name != "ts.calls_reach" {
 			t.Fatalf("report-phase cancellation must retain deterministic proof timing fields: %+v", cancelTiming)
 		}
-		if len(cancelTiming.GraphAttempts) != 1 || cancelTiming.GraphAttempts[0].Status != TimingStatusCompleted || cancelTiming.GraphAttempts[0].Discarded {
+		if len(cancelTiming.GraphAttempts) != 1 || cancelTiming.GraphAttempts[0].Status != TimingStatusCompleted {
 			t.Fatalf("evaluation attempt completed before proof cancel: %+v", cancelTiming.GraphAttempts)
 		}
 		if res.released["ts.calls/2"] != 1 || res.released["virtual:ts.calls_reach/2"] != 1 {

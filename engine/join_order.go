@@ -321,10 +321,6 @@ func reorderSegment(segment []ast.Term, initialBound map[ast.Variable]struct{}, 
 		case ast.Atom:
 			_, isVirtual := virtualPreds[p.Predicate]
 			count, hasCount := knownCounts[p.Predicate]
-			if isVirtual {
-				hasCount = false
-				count = 0
-			}
 			positives = append(positives, posCandidate{
 				atom:      p,
 				origIdx:   idx,
@@ -534,6 +530,9 @@ func shouldReplaceBestVirtual(m, best stepMetrics, tier int, restrictToComp bool
 		if m.isVirtual != best.isVirtual {
 			return !m.isVirtual
 		}
+	}
+	if tier == 3 && m.unboundPosCount == 0 && best.unboundPosCount == 0 && m.isVirtual != best.isVirtual {
+		return !m.isVirtual
 	}
 	return (m.hasCount == best.hasCount || tier == 1) && (tier != 3 || best.hasCount) && compareStepMetrics(m, best) < 0
 }

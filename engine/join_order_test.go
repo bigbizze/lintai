@@ -1379,7 +1379,7 @@ func TestJoinOrderVirtualTieBreaks(t *testing.T) {
 				reach(A, B) :- edge(A, B).
 				reach(A, C) :- edge(A, B), reach(B, C).
 				Decl out(A).
-				out(A) :- root(A), exported("a"), reach("a", "b").
+				out(A) :- root(A), reach("a", "b"), exported("a").
 			`,
 			counts: map[ast.PredicateSym]int{
 				{Symbol: "root", Arity: 1}:     2,

@@ -3,6 +3,7 @@ package engine
 import (
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -66,6 +67,8 @@ type fileIndex struct {
 	workspace []int
 }
 
+const maxFactLimit = math.MaxInt / 2
+
 // normalizeConfig detaches the session policy and resolves its paths once.
 func normalizeConfig(config Config) (Config, error) {
 	if config.RuleWorkers < 0 {
@@ -93,6 +96,8 @@ func normalizeConfig(config Config) (Config, error) {
 	}
 	if config.FactLimit <= 0 {
 		config.FactLimit = DefaultFactLimit
+	} else if config.FactLimit > maxFactLimit {
+		config.FactLimit = maxFactLimit
 	}
 	policies := make(map[string]RulePolicy, len(config.Rule))
 	for id, policy := range config.Rule {

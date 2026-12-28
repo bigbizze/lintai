@@ -15,11 +15,11 @@ type routedRelation struct {
 }
 
 type RoutedFactStore struct {
-	readOnly       map[ast.PredicateSym]routedRelation
-	readOnlyTotal  int
-	virtualOverlay map[ast.PredicateSym]factstore.ReadOnlyFactStore
-	virtualBudget  *virtualAttemptBudget
-	writable       factstore.FactStore
+	readOnly      map[ast.PredicateSym]routedRelation
+	readOnlyTotal int
+	readOverlay   map[ast.PredicateSym]factstore.ReadOnlyFactStore
+	virtualBudget *virtualAttemptBudget
+	writable      factstore.FactStore
 	// counts holds successful Add calls per non-internal writable predicate.
 	// Nil disables counting.
 	counts map[ast.PredicateSym]int
@@ -28,8 +28,8 @@ type RoutedFactStore struct {
 var _ factstore.FactStore = (*RoutedFactStore)(nil)
 
 func (s *RoutedFactStore) lookupReadOnly(pred ast.PredicateSym) (factstore.ReadOnlyFactStore, bool) {
-	if s.virtualOverlay != nil {
-		if store, ok := s.virtualOverlay[pred]; ok {
+	if s.readOverlay != nil {
+		if store, ok := s.readOverlay[pred]; ok {
 			return store, true
 		}
 	}
@@ -41,9 +41,6 @@ func (s *RoutedFactStore) lookupReadOnly(pred ast.PredicateSym) (factstore.ReadO
 
 func (s *RoutedFactStore) GetFacts(query ast.Atom, fn func(ast.Atom) error) error {
 	if store, ok := s.lookupReadOnly(query.Predicate); ok {
-		if store == nil {
-			return fmt.Errorf("virtual predicate %s has no bound view", query.Predicate)
-		}
 		return store.GetFacts(query, fn)
 	}
 	return s.writable.GetFacts(query, fn)
@@ -51,9 +48,6 @@ func (s *RoutedFactStore) GetFacts(query ast.Atom, fn func(ast.Atom) error) erro
 
 func (s *RoutedFactStore) Contains(a ast.Atom) bool {
 	if store, ok := s.lookupReadOnly(a.Predicate); ok {
-		if store == nil {
-			return false
-		}
 		return store.Contains(a)
 	}
 	return s.writable.Contains(a)
@@ -99,8 +93,8 @@ func (s *RoutedFactStore) EstimateFactCount() int {
 
 func (s *RoutedFactStore) ListPredicates() []ast.PredicateSym {
 	writablePreds := s.writable.ListPredicates()
-	seen := make(map[ast.PredicateSym]struct{}, len(s.readOnly)+len(s.virtualOverlay)+len(writablePreds))
-	preds := make([]ast.PredicateSym, 0, len(s.readOnly)+len(s.virtualOverlay)+len(writablePreds))
+	seen := make(map[ast.PredicateSym]struct{}, len(s.readOnly)+len(s.readOverlay)+len(writablePreds))
+	preds := make([]ast.PredicateSym, 0, len(s.readOnly)+len(s.readOverlay)+len(writablePreds))
 	add := func(pred ast.PredicateSym) {
 		if _, dup := seen[pred]; dup {
 			return
@@ -111,7 +105,7 @@ func (s *RoutedFactStore) ListPredicates() []ast.PredicateSym {
 	for pred := range s.readOnly {
 		add(pred)
 	}
-	for pred := range s.virtualOverlay {
+	for pred := range s.readOverlay {
 		add(pred)
 	}
 	for _, pred := range writablePreds {
@@ -123,11 +117,11 @@ func (s *RoutedFactStore) ListPredicates() []ast.PredicateSym {
 
 func (s *RoutedFactStore) hasVirtualNonEmpty(pred ast.PredicateSym) (nonEmpty bool, isVirtual bool) {
 	store, ok := s.lookupReadOnly(pred)
-	if !ok || store == nil {
+	if !ok {
 		return false, false
 	}
-	if edgeChecker, ok := store.(interface{ hasAnyEdge() bool }); ok {
-		return edgeChecker.hasAnyEdge(), true
+	if view, ok := store.(*virtualGraphView); ok {
+		return view.graph.hasAnyEdge(), true
 	}
 	return false, false
 }
@@ -196,30 +190,50 @@ func (r *routedReadSet) reserveVirtual(pred ast.PredicateSym) error {
 }
 
 func (r routedReadSet) store(writable factstore.FactStore) *RoutedFactStore {
+	store, err := r.storeWithReadOverlay(writable, nil, nil)
+	if err != nil {
+		panic("engine: " + err.Error())
+	}
+	return store
+}
+
+func (r routedReadSet) storeWithReadOverlay(writable factstore.FactStore, overlay map[ast.PredicateSym]factstore.ReadOnlyFactStore, budget *virtualAttemptBudget) (*RoutedFactStore, error) {
 	if writable == nil {
 		panic("engine: RoutedFactStore requires a non-nil writable store")
 	}
-	return &RoutedFactStore{
+	store := &RoutedFactStore{
 		readOnly:      r.readOnly,
 		readOnlyTotal: r.readOnlyTotal,
+		virtualBudget: budget,
 		writable:      writable,
 	}
-}
-
-func (r routedReadSet) storeWithVirtualOverlay(writable factstore.FactStore, views map[ast.PredicateSym]factstore.ReadOnlyFactStore, budget *virtualAttemptBudget) (*RoutedFactStore, error) {
-	store := r.store(writable)
-	store.virtualBudget = budget
-	if len(views) > 0 {
-		store.virtualOverlay = make(map[ast.PredicateSym]factstore.ReadOnlyFactStore, len(views))
-		for pred, view := range views {
-			if view == nil {
-				return nil, fmt.Errorf("virtual predicate %s requires a non-nil view", pred)
+	if len(overlay) > 0 {
+		store.readOverlay = make(map[ast.PredicateSym]factstore.ReadOnlyFactStore, len(overlay))
+		for pred, src := range overlay {
+			if src == nil {
+				return nil, fmt.Errorf("read overlay predicate %s requires a non-nil store", pred)
 			}
 			if rel, exists := r.readOnly[pred]; exists && rel.store != nil {
-				return nil, fmt.Errorf("virtual overlay cannot shadow materialized read-only predicate %s", pred)
+				return nil, fmt.Errorf("read overlay cannot shadow materialized read-only predicate %s", pred)
 			}
-			store.virtualOverlay[pred] = view
+			store.readOverlay[pred] = src
 		}
+	}
+	var missing ast.PredicateSym
+	hasMissing := false
+	for pred, rel := range r.readOnly {
+		if rel.store != nil {
+			continue
+		}
+		if _, bound := store.readOverlay[pred]; !bound {
+			if !hasMissing || comparePredicateSym(pred, missing) < 0 {
+				missing = pred
+				hasMissing = true
+			}
+		}
+	}
+	if hasMissing {
+		return nil, fmt.Errorf("virtual predicate %s has no bound view", missing)
 	}
 	return store, nil
 }
