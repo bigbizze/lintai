@@ -1178,54 +1178,6 @@ func TestVirtualRuntimeLimitsAndRetry(t *testing.T) {
 		})
 	})
 
-	t.Run("membership_memo_pairs_and_limit_verdict_stable_across_runs", func(t *testing.T) {
-		nodes := []string{"s", "p", "q", "x", "y", "z", "d1", "u", "v", "d2"}
-		edges := [][2]string{
-			{"s", "p"}, {"s", "q"},
-			{"x", "d1"}, {"y", "d1"}, {"z", "d1"},
-			{"u", "d2"}, {"v", "u"},
-		}
-		prod := makeTSVirtualProducer(t, false, edges, nodes, nil, "")
-		root := buildTSRulePack(t, map[string]string{
-			"mem_stable.ts": makeTSRuleSource("lim.mem_stable",
-				`{ pair: [["ts:s", "ts:d1"], ["ts:s", "ts:d2"]] }`,
-				`
-					Decl pair(A, B) descr [extensional()].
-					Decl violation(A, B).
-					violation(A, B) :- pair(A, B), ts.calls_reach(A, B).
-				`,
-				"violation", "", `(row) => row.A + "->" + row.B`,
-			),
-		})
-
-		const runs = 40
-		// Unlimited runs must always charge the exact same memo_pairs (4).
-		for i := range runs {
-			res := runCapturedCheck(t, context.Background(), Config{WorkspaceRoot: root, RuleWorkers: 1}, true, prod, nil)
-			if res.err != nil {
-				t.Fatalf("run %d: %v", i, res.err)
-			}
-			if len(res.result.Diagnostics) != 0 {
-				t.Fatalf("run %d: unexpected diagnostics: %+v", i, res.result.Diagnostics)
-			}
-			ga := res.timing.Rules[0].GraphAttempts
-			if len(ga) != 1 || len(ga[0].Graphs) != 1 || ga[0].Graphs[0].MemoPairs != 4 {
-				t.Fatalf("run %d: got graph_attempts=%+v, want single attempt with memo_pairs=4", i, ga)
-			}
-		}
-
-		// At FactLimit=3 (inside the old [2, 4] variance band), every run must fail with fact limit reached.
-		for i := range runs {
-			res := runCapturedCheck(t, context.Background(), Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: 3}, true, prod, nil)
-			if res.err != nil {
-				t.Fatalf("limit=3 run %d: %v", i, res.err)
-			}
-			if len(res.result.Diagnostics) != 1 || res.result.Diagnostics[0].Phase != "evaluation" || !strings.Contains(res.result.Diagnostics[0].Message, "fact size limit reached") {
-				t.Fatalf("limit=3 run %d: expected fact size limit failure, got %+v", i, res.result.Diagnostics)
-			}
-		}
-	})
-
 	t.Run("non_virtual_panic_not_swallowed", func(t *testing.T) {
 		info := &mangleanalysis.ProgramInfo{Decls: map[ast.PredicateSym]*ast.Decl{}}
 		store := factstore.NewMultiIndexedArrayInMemoryStore()

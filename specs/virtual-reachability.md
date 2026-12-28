@@ -189,6 +189,8 @@ ranking in candidate selection before the mixed known/unknown count shortcut
 in `pickNextCandidate`. Consider the connected component of potential binders
 so a selective two-hop binder can win. Prefer cheap ordinary indexed filters
 to uncached graph searches at equal connectivity. Retain stable written-order ties and avoid unrelated cross products.
+In a clause with a graph lookup, treat an atom whose arguments are all constants as fully bound,
+so that it runs once before traversals and unrelated scans.
 Do not assume a bound endpoint always makes traversal cheap.
 
 Constrain candidate selection to maintain the feasible order above. Preserve

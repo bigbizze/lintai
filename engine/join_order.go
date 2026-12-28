@@ -2,6 +2,7 @@ package engine
 
 import (
 	"math"
+	"slices"
 
 	mangleanalysis "codeberg.org/TauCeti/mangle-go/analysis"
 	"codeberg.org/TauCeti/mangle-go/ast"
@@ -477,6 +478,7 @@ func pickNextCandidate(positives []posCandidate, used []bool, bound map[ast.Vari
 	metrics := make([]stepMetrics, len(positives))
 	minTier := math.MaxInt
 	firstUnusedIdx := -1
+	hasVirtual := slices.ContainsFunc(positives, func(c posCandidate) bool { return c.isVirtual })
 	for i, c := range positives {
 		if used[i] {
 			continue
@@ -485,6 +487,11 @@ func pickNextCandidate(positives []posCandidate, used []bool, bound map[ast.Vari
 			firstUnusedIdx = i
 		}
 		m := measureStep(i, c, bound)
+		// A constant-only check runs at most once when it comes first, so it must
+		// not wait behind a graph search or an unrelated scan.
+		if hasVirtual && m.tier == 3 && m.unboundPosCount == 0 {
+			m.tier = 1
+		}
 		metrics[i] = m
 		if m.tier < minTier {
 			minTier = m.tier
@@ -530,9 +537,6 @@ func shouldReplaceBestVirtual(m, best stepMetrics, tier int, restrictToComp bool
 		if m.isVirtual != best.isVirtual {
 			return !m.isVirtual
 		}
-	}
-	if tier == 3 && m.unboundPosCount == 0 && best.unboundPosCount == 0 && m.isVirtual != best.isVirtual {
-		return !m.isVirtual
 	}
 	return (m.hasCount == best.hasCount || tier == 1) && (tier != 3 || best.hasCount) && compareStepMetrics(m, best) < 0
 }

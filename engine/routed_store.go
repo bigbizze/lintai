@@ -189,14 +189,6 @@ func (r *routedReadSet) reserveVirtual(pred ast.PredicateSym) error {
 	return nil
 }
 
-func (r routedReadSet) store(writable factstore.FactStore) *RoutedFactStore {
-	store, err := r.storeWithReadOverlay(writable, nil, nil)
-	if err != nil {
-		panic("engine: " + err.Error())
-	}
-	return store
-}
-
 func (r routedReadSet) storeWithReadOverlay(writable factstore.FactStore, overlay map[ast.PredicateSym]factstore.ReadOnlyFactStore, budget *virtualAttemptBudget) (*RoutedFactStore, error) {
 	if writable == nil {
 		panic("engine: RoutedFactStore requires a non-nil writable store")

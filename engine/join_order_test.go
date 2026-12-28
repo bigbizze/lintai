@@ -1385,7 +1385,43 @@ func TestJoinOrderVirtualTieBreaks(t *testing.T) {
 				{Symbol: "root", Arity: 1}:     2,
 				{Symbol: "exported", Arity: 1}: 500,
 			},
-			wantOrder: []string{"root(A)", `exported("a")`, `reach("a","b")`},
+			wantOrder: []string{`exported("a")`, `reach("a","b")`, "root(A)"},
+		},
+		{
+			name: "ground_filters_before_unconnected_scan_written_last",
+			prog: `
+				Decl edge(A, B) descr [extensional()].
+				Decl root(A) descr [extensional()].
+				Decl exported(A) descr [extensional()].
+				Decl reach(A, B).
+				reach(A, B) :- edge(A, B).
+				reach(A, C) :- edge(A, B), reach(B, C).
+				Decl out(A).
+				out(A) :- reach("a", "b"), exported("a"), root(A).
+			`,
+			counts: map[ast.PredicateSym]int{
+				{Symbol: "root", Arity: 1}:     2,
+				{Symbol: "exported", Arity: 1}: 500,
+			},
+			wantOrder: []string{`exported("a")`, `reach("a","b")`, "root(A)"},
+		},
+		{
+			name: "ordinary_ground_filter_before_constant_virtual_traversal",
+			prog: `
+				Decl edge(A, B) descr [extensional()].
+				Decl root(A) descr [extensional()].
+				Decl exported(A) descr [extensional()].
+				Decl reach(A, B).
+				reach(A, B) :- edge(A, B).
+				reach(A, C) :- edge(A, B), reach(B, C).
+				Decl out(A, B).
+				out(A, B) :- root(A), reach("a", B), exported("a").
+			`,
+			counts: map[ast.PredicateSym]int{
+				{Symbol: "root", Arity: 1}:     2,
+				{Symbol: "exported", Arity: 1}: 500,
+			},
+			wantOrder: []string{`exported("a")`, "root(A)", `reach("a",B)`},
 		},
 	}
 

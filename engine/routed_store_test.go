@@ -16,6 +16,15 @@ import (
 	"github.com/bigbizze/lintai/runtime"
 )
 
+func newTestRoutedStore(t testing.TB, reads routedReadSet, writable factstore.FactStore) *RoutedFactStore {
+	t.Helper()
+	store, err := reads.storeWithReadOverlay(writable, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
+
 type spyReadStore struct {
 	factstore.ReadOnlyFactStore
 	getCalls      atomic.Int64
@@ -177,7 +186,7 @@ func TestRoutedFactStoreExclusiveOwnershipAndNoRemove(t *testing.T) {
 			baseSpy.getCalls.Load(), sharedSpy.getCalls.Load())
 	}
 
-	store := reads.store(writable)
+	store := newTestRoutedStore(t, reads, writable)
 
 	if _, hasRemove := any(store).(factstore.FactStoreWithRemove); hasRemove {
 		t.Fatal("RoutedFactStore must not implement factstore.FactStoreWithRemove")
@@ -298,7 +307,7 @@ func TestRoutedFactStoreMergeSkipsRoutedPredicates(t *testing.T) {
 	}
 
 	rawWritable := factstore.NewMultiIndexedArrayInMemoryStore()
-	store := reads.store(rawWritable)
+	store := newTestRoutedStore(t, reads, rawWritable)
 	store.counts = make(map[ast.PredicateSym]int)
 
 	other := factstore.NewMultiIndexedArrayInMemoryStore()
@@ -531,7 +540,7 @@ func TestRoutedFactStoreDifferentialParityWithMergedStoreRace(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			store = reads.store(derived)
+			store = newTestRoutedStore(t, reads, derived)
 		} else {
 			readViews := []factstore.ReadOnlyFactStore{baseStore, plan.ruleFacts}
 			if withShared {

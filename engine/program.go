@@ -31,6 +31,17 @@ import (
 
 const DefaultFactLimit = 5_000_000
 
+// maxFactLimit leaves room for the base row estimate that Mangle adds to the
+// limit without an overflow check.
+const maxFactLimit = math.MaxInt / 2
+
+func effectiveFactLimit(limit int) int {
+	if limit <= 0 {
+		return DefaultFactLimit
+	}
+	return min(limit, maxFactLimit)
+}
+
 var globSym = ast.PredicateSym{Symbol: "lintai.glob", Arity: 2}
 
 // notGlobSym is the internal predicate that a negated glob premise becomes.
@@ -314,10 +325,7 @@ type evalAttempt struct {
 }
 
 func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult, error) {
-	effectiveLimit := params.factLimit
-	if effectiveLimit <= 0 {
-		effectiveLimit = DefaultFactLimit
-	}
+	effectiveLimit := effectiveFactLimit(params.factLimit)
 
 	evalInfo := params.info
 	var planned joinPlan
@@ -595,11 +603,7 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 				}
 			}
 			if len(virtualGraphs) > 0 {
-				effectiveLimit := options.factLimit
-				if effectiveLimit <= 0 {
-					effectiveLimit = DefaultFactLimit
-				}
-				proofBudget := newVirtualAttemptBudget(effectiveLimit, 0, nil)
+				proofBudget := newVirtualAttemptBudget(effectiveFactLimit(options.factLimit), 0, nil)
 				proofViews = make(map[ast.PredicateSym]*virtualGraphView, len(virtualGraphs))
 				for pred, graph := range virtualGraphs {
 					view := newVirtualGraphView(virtualGraphViewConfig{
