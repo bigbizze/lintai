@@ -729,14 +729,18 @@ Caveats:
 
 ## 16. Reachability without a closure
 
-`calls_reach`, `calls_or_refs_reach`, `imports_reach` and `type_contains` store one row for each pair of nodes that are connected, so they can have O(nodes²) rows on a large workspace. Do not join a closure with your own target relation:
+Bounded lookups of the virtual TypeScript catalog closures run on demand rather than computing all pairs, while unbound uses and private all-pairs closures still store up to O(nodes^2) pairs (see [Execution model and caveats](api.md#execution-model-and-caveats)). Even with virtual lookups, propagating a property needs far fewer rows than keeping all endpoint pairs. Do not write a private all-pairs closure and filter it afterward:
 
 ```
+Decl my_reach(A, B).
+my_reach(A, B) :- ts.calls(A, B).
+my_reach(A, C) :- ts.calls(A, B), my_reach(B, C).
+
 Decl slow(Fn).
-slow(Fn) :- ts.calls_reach(Fn, Callee), my_target(Callee).
+slow(Fn) :- my_reach(Fn, Callee), my_target(Callee).
 ```
 
-Propagate backward from the target, one edge at a time:
+Instead, propagate backward from the target, one edge at a time:
 
 ```
 Decl reaches_target(Fn).
@@ -744,7 +748,7 @@ reaches_target(Fn) :- my_target(Fn).
 reaches_target(Fn) :- ts.calls(Fn, Callee), reaches_target(Callee).
 ```
 
-The backward relation has at most one row for each node and target, because it never stores the pairs that do not lead to a target. The second form also includes `Fn` when `Fn` is a target. To exclude that case, require one edge first, as in section 1: `ts.calls(Fn, Callee), reaches_target(Callee)`. Use a closure only when the rule reports both ends of the pair. The prelude predicates `owner_reaches_ambient`, `owner_reaches_ambient_strict`, `owner_reaches_unresolved`, `module_reaches_ambient` and `type_reaches_incomplete` use the backward form.
+The second form also includes `Fn` when `Fn` is a target; require one edge first (`ts.calls(Fn, Callee), reaches_target(Callee)`) to exclude 0-step hits. Use `reachesFrom`, `reachesTarget`, or `typeReaches` for propagation, and see [Performance: avoid all-pairs closures](rule-design.md#performance-avoid-all-pairs-closures) for guidance. The prelude predicates `owner_reaches_ambient`, `owner_reaches_ambient_strict`, `owner_reaches_unresolved`, `module_reaches_ambient`, and `type_reaches_incomplete` use this backward form.
 
 ## 17. Public API types do not expose infrastructure types
 
@@ -2352,27 +2356,36 @@ List the rules by elapsed time, slowest first:
 jq -r '.rules | sort_by(-.elapsed_us)[] | "\(.elapsed_us / 1000 | floor) ms \(.id) \(.status)"' timings.json
 ```
 
-Then look at the strata of the slowest rule. This entry is from a rule that reports calls from domain code into a sink:
+Then look at the strata and graph counters of the slowest rule. This entry is from `perf.calls-domain-no-sink` on the default generated workload (`testdata/perf/generate.mjs`):
 
 ```json
 {
   "id": "perf.calls-domain-no-sink",
   "path": "rules/calls-domain-no-sink.ts",
   "status": "completed",
-  "elapsed_us": 749114,
-  "evaluation_us": 689071,
+  "elapsed_us": 733388,
+  "evaluation_us": 676851,
   "strata": [
     {"predicates": [{"name": "ts.calls", "arity": 2, "rows": 15003}], "elapsed_us": null, "strategy": "shared", "shared_id": "ts.calls/2", "recursive": false},
-    {"predicates": [{"name": "ts.calls_reach", "arity": 2, "rows": 394754}], "elapsed_us": null, "strategy": "shared", "shared_id": "ts.calls_reach/2", "recursive": true},
-    {"predicates": [{"name": "violation", "arity": 5, "rows": 1}], "elapsed_us": 689052, "strategy": "reordered", "recursive": false}
+    {"predicates": [{"name": "ts.calls_reach", "arity": 2, "rows": null}], "elapsed_us": null, "strategy": "virtual", "shared_id": "virtual:ts.calls_reach/2", "recursive": true},
+    {"predicates": [{"name": "violation", "arity": 5, "rows": 1}], "elapsed_us": 676828, "strategy": "reordered", "recursive": false}
+  ],
+  "graph_attempts": [
+    {
+      "status": "completed",
+      "discarded": false,
+      "graphs": [
+        {"name": "ts.calls_reach", "membership": 0, "forward": 680, "reverse": 0, "unbound": 0, "memo_pairs": 168697, "traversals": 672, "edges_inspected": 826697, "cache_hits": 0}
+      ]
+    }
   ]
 }
 ```
 
 Read it as follows:
 
-- The two `shared` strata were computed once across all planned rules that demand them, with a separate `shared[]` entry per catalog SCC unit. Their times are in `shared[].elapsed_us` for `ts.calls/2` and `ts.calls_reach/2`, not in this rule.
-- `ts.calls_reach` has 394,754 rows. It is the all-pairs call closure, so its size grows with the number of reachable function pairs.
-- The rule's own stratum took 689 ms to derive one `violation` row. The join planner changed its clause order (`reordered`).
+- `ts.calls` used `"strategy": "shared"` with 15,003 rows, computed once across all planned rules that demand it. Its duration is in `shared[]` under `"ts.calls/2"`.
+- `ts.calls_reach` used `"strategy": "virtual"` with `"rows": null` and `"shared_id": "virtual:ts.calls_reach/2"`. Its shared graph build (`"edges": 15003` and `"build_us"`) is in `shared[]`.
+- In `graph_attempts`, the rule ran 680 forward lookups and 672 traversals, memoizing 168,697 pairs and inspecting 826,697 edges to derive 1 `violation` row. The rule's own stratum took 677 ms with join reordering (`reordered`).
 
-A stratum with many rows and a small result usually means that the rule filters a large closure on one side. lintai prints a one-sided closure warning on stderr when a rule defines or uses a binary closure, including prelude closures such as `ts.calls_reach`, and every use filters or projects one side. Seed the recursion from the filtered side as shown in [Performance: avoid all-pairs closures](rule-design.md#performance-avoid-all-pairs-closures). For a type closure, use the `typeReaches` helper from `@lintai/sdk/ts`. If a rule fails with a fact-limit error, check `fallback_us`: when it is present, the reordered attempt went over `--fact-limit` and the rule was evaluated again in the written order. See [Timing report](api.md#timing-report) for every field.
+Many `memo_pairs` or a large materialized stratum for a small result usually means the rule searches from a broad side or computes an all-pairs closure. Seed the recursion from the small side with `reachesFrom`, `reachesTarget`, or `typeReaches` as shown in [Performance: avoid all-pairs closures](rule-design.md#performance-avoid-all-pairs-closures). On fact-limit failures check `fallback_us` and `graph_attempts`, and with `--explain` check `explain_us`, `proof_graphs`, and `partial_graph_proofs`; see [Timing report](api.md#timing-report) for every field.

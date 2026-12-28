@@ -30,7 +30,6 @@ type virtualRunCapture struct {
 	err      error
 	timing   *TimingReport
 	events   []virtualAttemptEvent
-	proofs   map[string]virtualProofStats
 	unitsRan map[string]int
 	released map[string]int
 }
@@ -208,14 +207,6 @@ func newCaptureHooks(enableVirtual bool, out *virtualRunCapture, mu *sync.Mutex,
 			out.events = append(out.events, ev)
 			mu.Unlock()
 		},
-		onVirtualProof: func(ruleID string, stats virtualProofStats) {
-			mu.Lock()
-			if out.proofs == nil {
-				out.proofs = make(map[string]virtualProofStats)
-			}
-			out.proofs[ruleID] = stats
-			mu.Unlock()
-		},
 	}
 	if setupHooks != nil {
 		setupHooks(&h)
@@ -252,6 +243,31 @@ func eventsForRule(events []virtualAttemptEvent, ruleID string) []virtualAttempt
 	return out
 }
 
+func ruleTimingByID(t *testing.T, rep *TimingReport, ruleID string) RuleTiming {
+	t.Helper()
+	if rep == nil {
+		t.Fatalf("missing timing report for %s", ruleID)
+	}
+	for _, r := range rep.Rules {
+		if r.ID == ruleID {
+			return r
+		}
+	}
+	t.Fatalf("rule %s not found in timing report: %+v", ruleID, rep.Rules)
+	return RuleTiming{}
+}
+
+func proofGraphByName(t *testing.T, rt RuleTiming, name string) GraphCountersTiming {
+	t.Helper()
+	for _, g := range rt.ProofGraphs {
+		if g.Name == name {
+			return g
+		}
+	}
+	t.Fatalf("proof graph %s not found in %+v", name, rt.ProofGraphs)
+	return GraphCountersTiming{}
+}
+
 func zeroTimingDurations(r *TimingReport) {
 	zero := int64(0)
 	r.TotalUS = 0
@@ -261,7 +277,7 @@ func zeroTimingDurations(r *TimingReport) {
 		}
 	}
 	for i := range r.Rules {
-		for _, p := range []**int64{&r.Rules[i].ElapsedUS, &r.Rules[i].EvaluationUS, &r.Rules[i].FallbackUS} {
+		for _, p := range []**int64{&r.Rules[i].ElapsedUS, &r.Rules[i].EvaluationUS, &r.Rules[i].ExplainUS, &r.Rules[i].FallbackUS} {
 			if *p != nil {
 				*p = &zero
 			}
@@ -275,6 +291,9 @@ func zeroTimingDurations(r *TimingReport) {
 	for i := range r.Shared {
 		if r.Shared[i].ElapsedUS != nil {
 			r.Shared[i].ElapsedUS = &zero
+		}
+		if r.Shared[i].BuildUS != nil {
+			r.Shared[i].BuildUS = &zero
 		}
 	}
 }
@@ -619,8 +638,13 @@ func TestVirtualRuntimeOwnership(t *testing.T) {
 			if err != nil {
 				t.Fatalf("step %s control RefreshAll: %v", step.name, err)
 			}
-			if !reflect.DeepEqual(vRes, cRes) {
+			vCmp, cCmp := vRes, cRes
+			vCmp.Warnings, cCmp.Warnings = nil, nil
+			if !reflect.DeepEqual(vCmp, cCmp) {
 				t.Fatalf("step %s FilesResult mismatch:\nvirt: %+v\nctrl: %+v", step.name, vRes, cRes)
+			}
+			if len(vRes.Warnings) != 0 {
+				t.Fatalf("step %s virtual RefreshAll expected no closure warnings, got %v", step.name, vRes.Warnings)
 			}
 			if !reflect.DeepEqual(cap.unitsRan, step.wantUnits) {
 				t.Fatalf("step %s units ran = %+v, want %+v", step.name, cap.unitsRan, step.wantUnits)
@@ -960,6 +984,29 @@ func TestVirtualRuntimeLimitsAndRetry(t *testing.T) {
 			if len(virt.events) != 2 || !virt.events[0].discarded || virt.events[0].memoPairs != 27 || virt.events[1].discarded || virt.events[1].memoPairs != 3 {
 				t.Fatalf("expected attempt 1 (discarded, M=27) then attempt 2 (kept, M=3), got %+v", virt.events)
 			}
+			rt := virt.timing.Rules[0]
+			if len(rt.GraphAttempts) != 2 {
+				t.Fatalf("expected 2 graph_attempts in execution order, got %+v", rt.GraphAttempts)
+			}
+			a0, a1 := rt.GraphAttempts[0], rt.GraphAttempts[1]
+			if a0.Status != TimingStatusFailed || !a0.Discarded || len(a0.Graphs) != 1 || a0.Graphs[0].Name != "ts.calls_reach" || a0.Graphs[0].Forward == 0 || a0.Graphs[0].MemoPairs != 27 || a0.Graphs[0].Traversals == 0 || a0.Graphs[0].EdgesInspected == 0 {
+				t.Fatalf("failed first attempt must retain counters: %+v", a0)
+			}
+			if a1.Status != TimingStatusCompleted || a1.Discarded || len(a1.Graphs) != 1 || a1.Graphs[0].Name != "ts.calls_reach" || a1.Graphs[0].Reverse == 0 || a1.Graphs[0].Forward != 0 || a1.Graphs[0].MemoPairs != 3 {
+				t.Fatalf("unexpected retry attempt counters: %+v", a1)
+			}
+			var foundVirt, foundOrig bool
+			for _, s := range rt.Strata {
+				if s.Strategy == TimingStrategyVirtual && s.SharedID == "virtual:ts.calls_reach/2" && len(s.Predicates) == 1 && s.Predicates[0].Rows == nil {
+					foundVirt = true
+				}
+				if s.Strategy == TimingStrategyOriginal && len(s.Predicates) == 1 && s.Predicates[0].Name == "hit" {
+					foundOrig = true
+				}
+			}
+			if !foundVirt || !foundOrig {
+				t.Fatalf("retried rule must preserve virtual stratum and mark retried private stratum original: %+v", rt.Strata)
+			}
 		})
 
 		t.Run("retry_succeeds_written_order_unbound_first", func(t *testing.T) {
@@ -1069,6 +1116,9 @@ func TestVirtualRuntimeLimitsAndRetry(t *testing.T) {
 			if len(virt.events) != 1 || !virt.events[0].discarded {
 				t.Fatalf("expected single discarded attempt on cancellation, got %+v", virt.events)
 			}
+			if ga := virt.timing.Rules[0].GraphAttempts; len(ga) != 1 || ga[0].Status != TimingStatusCancelled || !ga[0].Discarded {
+				t.Fatalf("expected single cancelled discarded graph_attempt, got %+v", ga)
+			}
 		})
 
 		t.Run("retry_also_fails_never_switches_to_ordinary", func(t *testing.T) {
@@ -1084,6 +1134,9 @@ func TestVirtualRuntimeLimitsAndRetry(t *testing.T) {
 			}
 			if len(virt.events) != 2 || !virt.events[0].discarded || !virt.events[1].discarded {
 				t.Fatalf("expected two discarded virtual attempts, got %+v", virt.events)
+			}
+			if ga := virt.timing.Rules[0].GraphAttempts; len(ga) != 2 || ga[0].Status != TimingStatusFailed || !ga[0].Discarded || ga[1].Status != TimingStatusFailed || !ga[1].Discarded {
+				t.Fatalf("expected two failed discarded graph_attempts, got %+v", ga)
 			}
 			if virt.events[0].memoPairs > 1 || virt.events[0].counters.MemoPairs > 1 {
 				t.Fatalf("oversized lookup retained excess pairs beyond L=1: %+v", virt.events[0])
@@ -1320,10 +1373,31 @@ func TestVirtualExplainMatchesOrdinaryControl(t *testing.T) {
 	if virtExplain.unitsRan["virtual:ts.calls_reach/2"] != 1 || virtExplain.unitsRan["ts.calls_reach/2"] != 0 {
 		t.Fatalf("explain must use virtual path, unitsRan=%+v", virtExplain.unitsRan)
 	}
+	noExpTiming := ruleTimingByID(t, virtNoExplain.timing, "exp.all")
+	if noExpTiming.ExplainUS != nil || noExpTiming.ProofGraphs != nil || noExpTiming.PartialGraphProofs != nil {
+		t.Fatalf("non-explain timing must omit proof fields: %+v", noExpTiming)
+	}
+	expTiming := ruleTimingByID(t, virtExplain.timing, "exp.all")
+	if expTiming.ExplainUS == nil {
+		t.Fatalf("expected non-nil explain_us: %+v", expTiming)
+	}
+	if expTiming.PartialGraphProofs == nil || *expTiming.PartialGraphProofs != 0 {
+		t.Fatalf("expected 0 partial_graph_proofs, got %+v", expTiming.PartialGraphProofs)
+	}
+	if c := proofGraphByName(t, expTiming, "ts.calls_reach"); c.Membership == 0 || c.MemoPairs == 0 {
+		t.Fatalf("expected non-zero proof counters for ts.calls_reach, got %+v", c)
+	}
+	explainCopy := *virtExplain.timing
+	explainCopy.Rules = slices.Clone(explainCopy.Rules)
+	for i := range explainCopy.Rules {
+		explainCopy.Rules[i].ExplainUS = nil
+		explainCopy.Rules[i].ProofGraphs = nil
+		explainCopy.Rules[i].PartialGraphProofs = nil
+	}
 	zeroTimingDurations(virtNoExplain.timing)
-	zeroTimingDurations(virtExplain.timing)
+	zeroTimingDurations(&explainCopy)
 	noExplainJSON, _ := json.Marshal(virtNoExplain.timing)
-	explainJSON, _ := json.Marshal(virtExplain.timing)
+	explainJSON, _ := json.Marshal(&explainCopy)
 	if string(explainJSON) != string(noExplainJSON) {
 		t.Fatalf("timing JSON mismatch between explain and non-explain:\nexplain:    %s\nno-explain: %s", explainJSON, noExplainJSON)
 	}
@@ -1351,18 +1425,9 @@ func TestVirtualExplainMatchesOrdinaryControl(t *testing.T) {
 	if !reflect.DeepEqual(virtExplain.events, virtNoExplain.events) {
 		t.Fatalf("proof lookups changed evaluation counters:\nexplain:    %+v\nno-explain: %+v", virtExplain.events, virtNoExplain.events)
 	}
-	proofStats := virtExplain.proofs["exp.all"]
-	callsReachSym := ast.PredicateSym{Symbol: "ts.calls_reach", Arity: 2}
-	if proofStats.partialProofs != 0 {
-		t.Fatalf("expected 0 partial proofs, got %d", proofStats.partialProofs)
-	}
-	if c := proofStats.graphs[callsReachSym]; c.Membership == 0 || c.MemoPairs == 0 {
-		t.Fatalf("expected non-zero proof counters for ts.calls_reach, got %+v", c)
-	}
 }
 
 func TestVirtualExplainUnboundBudgetAndCancellation(t *testing.T) {
-	callsReachSym := ast.PredicateSym{Symbol: "ts.calls_reach", Arity: 2}
 
 	t.Run("unbound_proof_read", func(t *testing.T) {
 		nodes := []string{"a", "b", "c", "x", "y"}
@@ -1405,13 +1470,14 @@ func TestVirtualExplainUnboundBudgetAndCancellation(t *testing.T) {
 		if virtExplain.events[0].counters.Unbound != 0 {
 			t.Fatalf("expected zero unbound evaluation lookups, got %+v", virtExplain.events[0])
 		}
-		if c := virtExplain.proofs["exp.unbound"].graphs[callsReachSym]; c.Unbound == 0 {
+		if c := proofGraphByName(t, ruleTimingByID(t, virtExplain.timing, "exp.unbound"), "ts.calls_reach"); c.Unbound == 0 {
 			t.Fatalf("expected unbound proof lookup, got %+v", c)
 		}
 	})
 
 	t.Run("exhausted_proof_budget_positive_and_negated", func(t *testing.T) {
 		// Base edge store (C=0).
+		// Complete direct proof: a -> m1 (1 memo pair <= L=10).
 		// Positive path: a -> m1 -> m2 -> dst (M=3 forward from a).
 		// Negated root:  n0 -> dead (M=1 forward from n0; outDeg(n0)=1 < inDeg(dst)=21).
 		// Huge fan-in:   p00..p19 -> dst (20 extra predecessors -> reverse from dst discovers 23 pairs > L=10).
@@ -1426,12 +1492,15 @@ func TestVirtualExplainUnboundBudgetAndCancellation(t *testing.T) {
 
 		root := buildTSRulePack(t, map[string]string{
 			"budget.ts": makeTSRuleSource("exp.budget",
-				`{ pos_root: [["ts:a"]], neg_root: [["ts:n0"]], target: [["ts:dst"]] }`,
+				`{ ok_root: [["ts:a"]], ok_target: [["ts:m1"]], pos_root: [["ts:a"]], neg_root: [["ts:n0"]], target: [["ts:dst"]] }`,
 				`
+					Decl ok_root(A) descr [extensional()].
+					Decl ok_target(B) descr [extensional()].
 					Decl pos_root(A) descr [extensional()].
 					Decl neg_root(A) descr [extensional()].
 					Decl target(B) descr [extensional()].
 					Decl violation(A, Kind, B).
+					violation(A, "0_ok", B) :- ok_root(A), ts.calls_reach(A, B), ok_target(B).
 					violation(A, "pos", B) :- pos_root(A), ts.calls_reach(A, B), target(B).
 					violation(A, "neg", B) :- neg_root(A), target(B), !ts.calls_reach(A, B).
 				`,
@@ -1445,8 +1514,8 @@ func TestVirtualExplainUnboundBudgetAndCancellation(t *testing.T) {
 		if noExplain.err != nil || withExplain.err != nil {
 			t.Fatalf("unexpected errors: noExplain=%v withExplain=%v", noExplain.err, withExplain.err)
 		}
-		if len(withExplain.result.Diagnostics) != 2 {
-			t.Fatalf("expected 2 findings, got %+v", withExplain.result.Diagnostics)
+		if len(withExplain.result.Diagnostics) != 3 {
+			t.Fatalf("expected 3 findings (1 complete + 2 partial), got %+v", withExplain.result.Diagnostics)
 		}
 		stripped := cloneDiagnostics(withExplain.result.Diagnostics)
 		for i := range stripped {
@@ -1458,7 +1527,16 @@ func TestVirtualExplainUnboundBudgetAndCancellation(t *testing.T) {
 		if !reflect.DeepEqual(withExplain.events, noExplain.events) {
 			t.Fatalf("evaluation counters differed on exhausted proof budget:\nexplain:    %+v\nno-explain: %+v", withExplain.events, noExplain.events)
 		}
+		var completeCount, partialCount int
 		for _, d := range withExplain.result.Diagnostics {
+			if strings.HasPrefix(d.Message, "0_ok:") {
+				completeCount++
+				if len(d.Explanation) <= 2 || !strings.Contains(strings.Join(d.Explanation, "\n"), "ts.calls_reach(") {
+					t.Fatalf("expected complete proof for %s, got %q", d.Message, d.Explanation)
+				}
+				continue
+			}
+			partialCount++
 			if len(d.Explanation) != 2 || d.Explanation[1] != partialGraphProofBudgetMarker {
 				t.Fatalf("expected exact two-line partial proof for %s, got %q", d.Message, d.Explanation)
 			}
@@ -1466,12 +1544,53 @@ func TestVirtualExplainUnboundBudgetAndCancellation(t *testing.T) {
 				t.Fatalf("first line should be ground goal, got %q", d.Explanation)
 			}
 		}
-		proofStats := withExplain.proofs["exp.budget"]
-		if proofStats.partialProofs != 2 {
-			t.Fatalf("partialProofs = %d, want 2", proofStats.partialProofs)
+		if completeCount != 1 || partialCount != 2 {
+			t.Fatalf("got %d complete and %d partial proofs, want 1 and 2", completeCount, partialCount)
 		}
-		if c := proofStats.graphs[callsReachSym]; c.MemoPairs != 10 {
-			t.Fatalf("proof MemoPairs = %d, want 10 (exact limit L)", c.MemoPairs)
+		noExplainRaw, err := json.Marshal(noExplain.timing)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, field := range []string{`"explain_us"`, `"proof_graphs"`, `"partial_graph_proofs"`} {
+			if strings.Contains(string(noExplainRaw), field) {
+				t.Fatalf("non-explain timing must omit %s: %s", field, noExplainRaw)
+			}
+		}
+		withExplainRaw, err := json.Marshal(withExplain.timing)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal(withExplainRaw, &decoded); err != nil {
+			t.Fatalf("unmarshal explain timing: %v", err)
+		}
+		ruleObj := decoded["rules"].([]any)[0].(map[string]any)
+		if explainUS, ok := ruleObj["explain_us"].(float64); !ok || explainUS < 0 {
+			t.Fatalf("explain_us = %v, want non-negative number", ruleObj["explain_us"])
+		}
+		if ruleObj["partial_graph_proofs"] != float64(2) {
+			t.Fatalf("partial_graph_proofs = %v, want 2", ruleObj["partial_graph_proofs"])
+		}
+		pgs := ruleObj["proof_graphs"].([]any)
+		if len(pgs) != 1 {
+			t.Fatalf("proof_graphs = %v, want 1 entry", pgs)
+		}
+		pg := pgs[0].(map[string]any)
+		for _, key := range []string{"name", "membership", "forward", "reverse", "unbound", "memo_pairs", "traversals", "edges_inspected", "cache_hits"} {
+			if _, exists := pg[key]; !exists {
+				t.Fatalf("proof_graphs[0] missing key %q: %v", key, pg)
+			}
+		}
+		if pg["name"] != "ts.calls_reach" || pg["memo_pairs"] != float64(10) {
+			t.Fatalf("unexpected proof_graphs[0]: %v", pg)
+		}
+		expTiming := ruleTimingByID(t, withExplain.timing, "exp.budget")
+		noExpTiming := ruleTimingByID(t, noExplain.timing, "exp.budget")
+		if !reflect.DeepEqual(expTiming.GraphAttempts, noExpTiming.GraphAttempts) {
+			t.Fatalf("graph_attempts differed with --explain:\nexplain:    %+v\nno-explain: %+v", expTiming.GraphAttempts, noExpTiming.GraphAttempts)
+		}
+		if len(withExplain.timing.Shared) != 1 || withExplain.timing.Shared[0].Rows != nil {
+			t.Fatalf("virtual shared rows must remain null with --explain: %+v", withExplain.timing.Shared)
 		}
 	})
 
@@ -1495,8 +1614,12 @@ func TestVirtualExplainUnboundBudgetAndCancellation(t *testing.T) {
 		if !errors.Is(res.err, context.Canceled) {
 			t.Fatalf("session cancel: err=%v result=%+v, want context.Canceled", res.err, res.result)
 		}
-		if res.proofs["exp.cancel"].partialProofs != 0 {
-			t.Fatalf("session cancel must not become a partial proof, got partialProofs=%d", res.proofs["exp.cancel"].partialProofs)
+		cancelTiming := ruleTimingByID(t, res.timing, "exp.cancel")
+		if cancelTiming.ExplainUS == nil || cancelTiming.PartialGraphProofs == nil || *cancelTiming.PartialGraphProofs != 0 || len(cancelTiming.ProofGraphs) != 1 || cancelTiming.ProofGraphs[0].Name != "ts.calls_reach" {
+			t.Fatalf("report-phase cancellation must retain deterministic proof timing fields: %+v", cancelTiming)
+		}
+		if len(cancelTiming.GraphAttempts) != 1 || cancelTiming.GraphAttempts[0].Status != TimingStatusCompleted || cancelTiming.GraphAttempts[0].Discarded {
+			t.Fatalf("evaluation attempt completed before proof cancel: %+v", cancelTiming.GraphAttempts)
 		}
 		if res.released["ts.calls/2"] != 1 || res.released["virtual:ts.calls_reach/2"] != 1 {
 			t.Fatalf("expected graph and edge stores released once on proof cancellation, got %+v", res.released)

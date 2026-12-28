@@ -57,6 +57,7 @@ func analyzeAllPairsClosures(
 	predToStratum map[ast.PredicateSym]int,
 	reportDecls []ast.Decl,
 	expectSyms []ast.PredicateSym,
+	virtualPreds map[ast.PredicateSym]struct{},
 ) []string {
 	if info == nil {
 		return nil
@@ -80,6 +81,9 @@ func analyzeAllPairsClosures(
 
 	var warned []string
 	for pred := range info.IdbPredicates {
+		if _, isVirtual := virtualPreds[pred]; isVirtual {
+			continue
+		}
 		if pred.Arity != 2 {
 			continue
 		}

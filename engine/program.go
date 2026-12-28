@@ -80,12 +80,6 @@ type virtualGraphBinding struct {
 	orientation virtualClosureOrientation
 }
 
-type virtualProofStats struct {
-	graphs          map[ast.PredicateSym]virtualGraphCounters
-	partialProofs   int
-	explainDuration time.Duration
-}
-
 type evalOptions struct {
 	// ctx stops the fact-limit retry after cancellation. Nil means no cancellation.
 	ctx       context.Context
@@ -96,7 +90,6 @@ type evalOptions struct {
 	// called from the production evaluator immediately before Mangle runs.
 	beforeEvaluation   func()
 	onVirtualAttempt   func(virtualAttemptEvent)
-	proofStats         *virtualProofStats
 	timing             *RuleTiming
 	disableJoinReorder bool
 	shared             map[string]consumerSharedInput
@@ -238,7 +231,11 @@ func prepareProgram(catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym
 	if perr != nil {
 		return nil, perr
 	}
-	allPairsClosures := analyzeAllPairsClosures(info, strata, predToStratum, reportDecls, expectSyms)
+	var selectedVirtual map[ast.PredicateSym]struct{}
+	if privatePlan != nil {
+		selectedVirtual = privatePlan.virtualPredicates
+	}
+	allPairsClosures := analyzeAllPairsClosures(info, strata, predToStratum, reportDecls, expectSyms, selectedVirtual)
 	return &rulePlan{
 		info: info, strata: strata, predToStratum: predToStratum,
 		private:        privatePlan,
@@ -325,6 +322,7 @@ type stratifiedEvalResult struct {
 	reorderedStrata  map[int]bool
 	evalDuration     time.Duration
 	fallbackDuration *time.Duration
+	graphAttempts    []GraphAttemptTiming
 }
 
 type evalAttempt struct {
@@ -333,25 +331,14 @@ type evalAttempt struct {
 	views  map[ast.PredicateSym]*virtualGraphView
 }
 
-func emitVirtualAttemptEvents(ruleID string, attempt evalAttempt, discarded bool, cb func(virtualAttemptEvent)) {
-	if cb == nil || len(attempt.views) == 0 {
-		return
+func virtualAttemptStatus(evalErr error) string {
+	if evalErr == nil {
+		return TimingStatusCompleted
 	}
-	preds := make([]ast.PredicateSym, 0, len(attempt.views))
-	for pred := range attempt.views {
-		preds = append(preds, pred)
+	if errors.Is(evalErr, context.Canceled) || errors.Is(evalErr, context.DeadlineExceeded) {
+		return TimingStatusCancelled
 	}
-	slices.SortFunc(preds, comparePredicateSym)
-	memoPairs := attempt.budget.MemoPairs()
-	for _, pred := range preds {
-		cb(virtualAttemptEvent{
-			ruleID:    ruleID,
-			predicate: pred,
-			counters:  attempt.views[pred].Counters(),
-			discarded: discarded,
-			memoPairs: memoPairs,
-		})
-	}
+	return TimingStatusFailed
 }
 
 func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult, error) {
@@ -430,11 +417,46 @@ func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult,
 		isFactLimitError(evalErr) &&
 		(evalFailedDuringRun || attempt.budget.MemoPairs() > 0)
 
+	var graphAttempts []GraphAttemptTiming
+	recordAttempt := func(att evalAttempt, status string, discarded bool) {
+		if len(att.views) == 0 {
+			return
+		}
+		preds := make([]ast.PredicateSym, 0, len(att.views))
+		for pred := range att.views {
+			preds = append(preds, pred)
+		}
+		slices.SortFunc(preds, comparePredicateSym)
+		if params.countRows {
+			graphs := make([]GraphCountersTiming, len(preds))
+			for i, pred := range preds {
+				graphs[i] = newGraphCountersTiming(pred, att.views[pred].Counters())
+			}
+			graphAttempts = append(graphAttempts, GraphAttemptTiming{
+				Status:    status,
+				Discarded: discarded,
+				Graphs:    graphs,
+			})
+		}
+		if params.onVirtualAttempt != nil {
+			memoPairs := att.budget.MemoPairs()
+			for _, pred := range preds {
+				params.onVirtualAttempt(virtualAttemptEvent{
+					ruleID:    params.ruleID,
+					predicate: pred,
+					counters:  att.views[pred].Counters(),
+					discarded: discarded,
+					memoPairs: memoPairs,
+				})
+			}
+		}
+	}
+
 	if shouldRetry {
-		emitVirtualAttemptEvents(params.ruleID, attempt, true, params.onVirtualAttempt)
+		recordAttempt(attempt, TimingStatusFailed, true)
 		attempt, err = newAttempt()
 		if err != nil {
-			return stratifiedEvalResult{evalDuration: time.Since(evalStart)}, err
+			return stratifiedEvalResult{evalDuration: time.Since(evalStart), graphAttempts: graphAttempts}, err
 		}
 		fallbackStart := time.Now()
 		stats, evalErr = runEvaluation(params.info, params.strata, params.predToStratum, attempt.store, effectiveLimit, nil)
@@ -445,8 +467,8 @@ func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult,
 		fallbackDuration = &d
 		reordered = nil
 	}
-	discarded := evalErr != nil || (params.ctx != nil && params.ctx.Err() != nil)
-	emitVirtualAttemptEvents(params.ruleID, attempt, discarded, params.onVirtualAttempt)
+	status := virtualAttemptStatus(evalErr)
+	recordAttempt(attempt, status, evalErr != nil)
 
 	evalDuration := time.Since(evalStart)
 	return stratifiedEvalResult{
@@ -455,6 +477,7 @@ func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult,
 		reorderedStrata:  reordered,
 		evalDuration:     evalDuration,
 		fallbackDuration: fallbackDuration,
+		graphAttempts:    graphAttempts,
 	}, evalErr
 }
 
@@ -557,11 +580,13 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 		if evalRes.fallbackDuration != nil {
 			options.timing.FallbackUS = durationUSPtr(*evalRes.fallbackDuration)
 		}
+		options.timing.GraphAttempts = evalRes.graphAttempts
 		if evaluationErr == nil {
 			recursiveStrata := computeRecursiveStrata(physInfo, physStrata, physPredToStratum)
 			if usedShared {
 				options.timing.Strata = buildMergedStrataTimings(
 					plan.private.stratumLayout,
+					virtualPreds,
 					sharedCounts,
 					evalRes.stats,
 					evalRes.store.counts,
@@ -650,16 +675,9 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 		} else {
 			proofStore = store
 		}
-		if options.proofStats != nil {
+		if options.timing != nil {
 			defer func() {
-				options.proofStats.partialProofs = partialProofs
-				options.proofStats.explainDuration = explainDuration
-				if len(proofViews) > 0 {
-					options.proofStats.graphs = make(map[ast.PredicateSym]virtualGraphCounters, len(proofViews))
-					for pred, view := range proofViews {
-						options.proofStats.graphs[pred] = view.Counters()
-					}
-				}
+				options.timing.setProofStats(explainDuration, partialProofs, proofViews)
 			}()
 		}
 	}

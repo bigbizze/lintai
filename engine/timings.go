@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	TimingReportVersion = 2
+	TimingReportVersion = 3
 
 	TimingStatusCompleted = "completed"
 	TimingStatusFailed    = "failed"
@@ -22,6 +22,7 @@ const (
 	TimingStrategyOriginal  = "original"
 	TimingStrategyReordered = "reordered"
 	TimingStrategyShared    = "shared"
+	TimingStrategyVirtual   = "virtual"
 )
 
 // TimingReport summarizes monotonic elapsed durations and relation sizes for
@@ -39,22 +40,49 @@ type TimingReport struct {
 }
 
 // PredicateTiming records a predicate's qualified name, arity and row count.
+// Rows is nil for virtual predicates, which are not materialized.
 type PredicateTiming struct {
 	Name  string `json:"name"`
 	Arity int    `json:"arity"`
-	Rows  int    `json:"rows"`
+	Rows  *int   `json:"rows"`
 }
 
 // RuleTiming records elapsed durations and stratum statistics for one planned
 // rule job.
 type RuleTiming struct {
-	ID           string          `json:"id"`
-	Path         string          `json:"path"`
-	Status       string          `json:"status"`
-	ElapsedUS    *int64          `json:"elapsed_us"`
-	EvaluationUS *int64          `json:"evaluation_us"`
-	FallbackUS   *int64          `json:"fallback_us,omitempty"`
-	Strata       []StratumTiming `json:"strata"`
+	ID                 string                `json:"id"`
+	Path               string                `json:"path"`
+	Status             string                `json:"status"`
+	ElapsedUS          *int64                `json:"elapsed_us"`
+	EvaluationUS       *int64                `json:"evaluation_us"`
+	ExplainUS          *int64                `json:"explain_us,omitempty"`
+	FallbackUS         *int64                `json:"fallback_us,omitempty"`
+	Strata             []StratumTiming       `json:"strata"`
+	GraphAttempts      []GraphAttemptTiming  `json:"graph_attempts,omitempty"`
+	ProofGraphs        []GraphCountersTiming `json:"proof_graphs,omitempty"`
+	PartialGraphProofs *int                  `json:"partial_graph_proofs,omitempty"`
+}
+
+// GraphAttemptTiming records virtual graph lookup counters for one evaluation
+// attempt of a rule.
+type GraphAttemptTiming struct {
+	Status    string                `json:"status"`
+	Discarded bool                  `json:"discarded"`
+	Graphs    []GraphCountersTiming `json:"graphs"`
+}
+
+// GraphCountersTiming records lookup and traversal counters for one virtual
+// closure within an evaluation attempt.
+type GraphCountersTiming struct {
+	Name           string `json:"name"`
+	Membership     int64  `json:"membership"`
+	Forward        int64  `json:"forward"`
+	Reverse        int64  `json:"reverse"`
+	Unbound        int64  `json:"unbound"`
+	MemoPairs      int64  `json:"memo_pairs"`
+	Traversals     int64  `json:"traversals"`
+	EdgesInspected int64  `json:"edges_inspected"`
+	CacheHits      int64  `json:"cache_hits"`
 }
 
 // StratumTiming records one evaluated Mangle stratum in execution order.
@@ -66,13 +94,15 @@ type StratumTiming struct {
 	Recursive  bool              `json:"recursive"`
 }
 
-// SharedTiming records a shared catalog SCC computation.
+// SharedTiming records a shared catalog SCC computation or virtual graph build.
 type SharedTiming struct {
 	ID         string            `json:"id"`
 	Status     string            `json:"status"`
 	Predicates []PredicateTiming `json:"predicates"`
 	Consumers  []string          `json:"consumers"`
-	Rows       int               `json:"rows"`
+	Rows       *int              `json:"rows"`
+	Edges      *int              `json:"edges,omitempty"`
+	BuildUS    *int64            `json:"build_us,omitempty"`
 	ElapsedUS  *int64            `json:"elapsed_us"`
 }
 
@@ -109,7 +139,7 @@ func (r *timingRecorder) setBase(counts map[ast.PredicateSym]int) {
 		base = append(base, PredicateTiming{
 			Name:  sym.Symbol,
 			Arity: sym.Arity,
-			Rows:  rows,
+			Rows:  intPtr(rows),
 		})
 	}
 	sortPredicateTimings(base)
@@ -131,18 +161,23 @@ func (r *timingRecorder) initJobs(jobs []*ruleRecord) {
 func (r *timingRecorder) setShared(units []*catalogUnitRun) {
 	r.report.Shared = make([]SharedTiming, len(units))
 	for i, run := range units {
+		isVirtual := run.unit.virtualDef != nil
 		preds := make([]PredicateTiming, 0, len(run.unit.preds))
 		totalRows := 0
 		for _, sym := range run.unit.preds {
-			rows := 0
-			if run.status == TimingStatusCompleted {
-				rows = run.counts[sym]
+			var predRows *int
+			if !isVirtual {
+				rows := 0
+				if run.status == TimingStatusCompleted {
+					rows = run.counts[sym]
+				}
+				totalRows += rows
+				predRows = intPtr(rows)
 			}
-			totalRows += rows
 			preds = append(preds, PredicateTiming{
 				Name:  sym.Symbol,
 				Arity: sym.Arity,
-				Rows:  rows,
+				Rows:  predRows,
 			})
 		}
 		sortPredicateTimings(preds)
@@ -154,14 +189,24 @@ func (r *timingRecorder) setShared(units []*catalogUnitRun) {
 		if run.elapsed != nil {
 			elapsedUS = durationUSPtr(*run.elapsed)
 		}
-		r.report.Shared[i] = SharedTiming{
+		entry := SharedTiming{
 			ID:         run.unit.id,
 			Status:     run.status,
 			Predicates: preds,
 			Consumers:  consumers,
-			Rows:       totalRows,
 			ElapsedUS:  elapsedUS,
 		}
+		if isVirtual {
+			if run.status == TimingStatusCompleted {
+				entry.Edges = intPtr(run.edges)
+				if run.elapsed != nil {
+					entry.BuildUS = durationUSPtr(*run.elapsed)
+				}
+			}
+		} else {
+			entry.Rows = intPtr(totalRows)
+		}
+		r.report.Shared[i] = entry
 	}
 }
 
@@ -179,9 +224,45 @@ func (r *timingRecorder) emit() {
 	r.sink(r.report)
 }
 
+func intPtr(v int) *int {
+	return &v
+}
+
 func durationUSPtr(d time.Duration) *int64 {
 	us := max(d.Microseconds(), 0)
 	return &us
+}
+
+func newGraphCountersTiming(pred ast.PredicateSym, c virtualGraphCounters) GraphCountersTiming {
+	return GraphCountersTiming{
+		Name:           pred.Symbol,
+		Membership:     c.Membership,
+		Forward:        c.Forward,
+		Reverse:        c.Reverse,
+		Unbound:        c.Unbound,
+		MemoPairs:      c.MemoPairs,
+		Traversals:     c.Traversals,
+		EdgesInspected: c.EdgesInspected,
+		CacheHits:      c.CacheHits,
+	}
+}
+
+func (rt *RuleTiming) setProofStats(explainDuration time.Duration, partialProofs int, proofViews map[ast.PredicateSym]*virtualGraphView) {
+	rt.ExplainUS = durationUSPtr(explainDuration)
+	if len(proofViews) == 0 {
+		return
+	}
+	preds := make([]ast.PredicateSym, 0, len(proofViews))
+	for pred := range proofViews {
+		preds = append(preds, pred)
+	}
+	slices.SortFunc(preds, comparePredicateSym)
+	graphs := make([]GraphCountersTiming, len(preds))
+	for i, pred := range preds {
+		graphs[i] = newGraphCountersTiming(pred, proofViews[pred].Counters())
+	}
+	rt.ProofGraphs = graphs
+	rt.PartialGraphProofs = intPtr(partialProofs)
 }
 
 func sortPredicateTimings(items []PredicateTiming) {
@@ -213,23 +294,35 @@ func computeRecursiveStrata(info *mangleanalysis.ProgramInfo, strata []mangleana
 	return rec
 }
 
-func buildMergedStrataTimings(layout []plannedStratumMeta, sharedCounts map[ast.PredicateSym]int, stats mangleengine.Stats, counts map[ast.PredicateSym]int, reorderedStrata map[int]bool, recursiveStrata map[int]bool) []StratumTiming {
+func buildMergedStrataTimings(layout []plannedStratumMeta, virtualPreds map[ast.PredicateSym]struct{}, sharedCounts map[ast.PredicateSym]int, stats mangleengine.Stats, counts map[ast.PredicateSym]int, reorderedStrata map[int]bool, recursiveStrata map[int]bool) []StratumTiming {
 	localStrata := buildStrataTimings(stats, counts, reorderedStrata, recursiveStrata)
 	strata := make([]StratumTiming, 0, len(layout))
 	for _, entry := range layout {
 		if entry.shared {
+			isVirtual := false
+			if len(entry.predicates) > 0 {
+				_, isVirtual = virtualPreds[entry.predicates[0]]
+			}
 			preds := make([]PredicateTiming, len(entry.predicates))
+			strategy := TimingStrategyShared
+			if isVirtual {
+				strategy = TimingStrategyVirtual
+			}
 			for i, sym := range entry.predicates {
+				var rows *int
+				if !isVirtual {
+					rows = intPtr(sharedCounts[sym])
+				}
 				preds[i] = PredicateTiming{
 					Name:  sym.Symbol,
 					Arity: sym.Arity,
-					Rows:  sharedCounts[sym],
+					Rows:  rows,
 				}
 			}
 			strata = append(strata, StratumTiming{
 				Predicates: preds,
 				ElapsedUS:  nil,
-				Strategy:   TimingStrategyShared,
+				Strategy:   strategy,
 				SharedID:   entry.sharedUnitID,
 				Recursive:  entry.recursive,
 			})
@@ -253,7 +346,7 @@ func buildStrataTimings(stats mangleengine.Stats, counts map[ast.PredicateSym]in
 			predicates = append(predicates, PredicateTiming{
 				Name:  sym.Symbol,
 				Arity: sym.Arity,
-				Rows:  counts[sym],
+				Rows:  intPtr(counts[sym]),
 			})
 		}
 		sortPredicateTimings(predicates)

@@ -340,6 +340,7 @@ type catalogUnitRun struct {
 	rootCauseErr error
 	counts       map[ast.PredicateSym]int
 	elapsed      *time.Duration
+	edges        int
 
 	// Store lifetime guarded by storeMu.
 	storeMu        sync.Mutex
@@ -817,6 +818,7 @@ func runCatalogUnit(
 		}
 		d := time.Since(start)
 		run.elapsed = &d
+		run.edges = graph.edgeCount
 		run.status = TimingStatusCompleted
 		run.publishGraph(graph)
 		return

@@ -298,12 +298,12 @@ func TestCatalogSCCMultiPredicateIndivisible(t *testing.T) {
 	if rep == nil || len(rep.Shared) != 1 || rep.Shared[0].ID != wantUnitID {
 		t.Fatalf("expected exactly 1 multi-predicate SCC unit %q (and no ineligible bad_a/bad_b), got %+v", wantUnitID, rep.Shared)
 	}
-	if rep.Shared[0].Status != TimingStatusCompleted || rep.Shared[0].Rows != 3 {
+	if rep.Shared[0].Status != TimingStatusCompleted || rep.Shared[0].Rows == nil || *rep.Shared[0].Rows != 3 {
 		t.Fatalf("unexpected multi-predicate shared entry: %+v", rep.Shared[0])
 	}
 	wantPreds := []PredicateTiming{
-		{Name: "demo.even_reach", Arity: 2, Rows: 1},
-		{Name: "demo.odd_reach", Arity: 2, Rows: 2},
+		{Name: "demo.even_reach", Arity: 2, Rows: intPtr(1)},
+		{Name: "demo.odd_reach", Arity: 2, Rows: intPtr(2)},
 	}
 	if !reflect.DeepEqual(rep.Shared[0].Predicates, wantPreds) {
 		t.Fatalf("predicates = %+v, want %+v", rep.Shared[0].Predicates, wantPreds)
@@ -458,14 +458,14 @@ export function loadSide(): number { return 1; }
 	for _, s := range rep.Shared {
 		sharedByID[s.ID] = s
 	}
-	if s := sharedByID["ts.import_has_symbols/1"]; s.Status != TimingStatusFailed || s.Rows != 0 || s.ElapsedUS == nil {
+	if s := sharedByID["ts.import_has_symbols/1"]; s.Status != TimingStatusFailed || s.Rows == nil || *s.Rows != 0 || s.ElapsedUS == nil {
 		t.Fatalf("import_has_symbols = %+v, want failed with rows=0 and non-nil elapsed_us", s)
 	}
-	if s := sharedByID["ts.calls_reach/2"]; s.Status != TimingStatusCompleted || s.Rows == 0 || s.ElapsedUS == nil {
+	if s := sharedByID["ts.calls_reach/2"]; s.Status != TimingStatusCompleted || s.Rows == nil || *s.Rows == 0 || s.ElapsedUS == nil {
 		t.Fatalf("unrelated shared unit ts.calls_reach/2 should succeed: %+v", s)
 	}
 	for _, skippedID := range []string{"ts.import_runtime/1", "ts.module_imports/2", "ts.imports_reach/2"} {
-		if s := sharedByID[skippedID]; s.Status != TimingStatusSkipped || s.ElapsedUS != nil || s.Rows != 0 {
+		if s := sharedByID[skippedID]; s.Status != TimingStatusSkipped || s.ElapsedUS != nil || s.Rows == nil || *s.Rows != 0 {
 			t.Fatalf("unit %s = %+v, want skipped with nil elapsed_us", skippedID, s)
 		}
 	}
@@ -647,7 +647,7 @@ func TestFactLimit4To1ProjectionWithLimit5(t *testing.T) {
 	if len(passRes.Diagnostics) != 1 || passRes.Diagnostics[0].DiagnosticKind != diagnostics.KindArchitectureViolation {
 		t.Fatalf("limit 5 should pass 4-to-1 projection, got %+v", passRes.Diagnostics)
 	}
-	if rep == nil || len(rep.Shared) != 1 || rep.Shared[0].Rows != 4 {
+	if rep == nil || len(rep.Shared) != 1 || rep.Shared[0].Rows == nil || *rep.Shared[0].Rows != 4 {
 		t.Fatalf("expected shared demo.tagged/2 with 4 rows, got %+v", rep)
 	}
 
@@ -942,17 +942,17 @@ export default rule("timing.v2-consumer").version(1).program(dl`+"`"+`
 	if _, err := session.Check(WithTimingSink(context.Background(), func(r TimingReport) { rep = &r })); err != nil {
 		t.Fatal(err)
 	}
-	if rep == nil || rep.Version != 2 || !rep.Complete {
-		t.Fatalf("unexpected v2 report header: %+v", rep)
+	if rep == nil || rep.Version != 3 || !rep.Complete {
+		t.Fatalf("unexpected v3 report header: %+v", rep)
 	}
 	raw, err := json.Marshal(rep)
 	if err != nil {
 		t.Fatal(err)
 	}
 	text := string(raw)
-	for _, want := range []string{`"version":2`, `"status":"completed"`, `"recursive":true`, `"recursive":false`} {
+	for _, want := range []string{`"version":3`, `"status":"completed"`, `"recursive":true`, `"recursive":false`} {
 		if !strings.Contains(text, want) {
-			t.Fatalf("v2 JSON missing %s:\n%s", want, text)
+			t.Fatalf("v3 JSON missing %s:\n%s", want, text)
 		}
 	}
 	if len(rep.Rules) != 1 || rep.Rules[0].ElapsedUS == nil {
@@ -1038,7 +1038,7 @@ func TestCatalogSCCUnitRetryAndPanicRecovery(t *testing.T) {
 		if len(res.Diagnostics) != 5 {
 			t.Fatalf("expected 5 findings after unit retry, got %d: %+v", len(res.Diagnostics), res.Diagnostics)
 		}
-		if rep == nil || len(rep.Shared) != 1 || rep.Shared[0].Status != TimingStatusCompleted || rep.Shared[0].Rows != 5 {
+		if rep == nil || len(rep.Shared) != 1 || rep.Shared[0].Status != TimingStatusCompleted || rep.Shared[0].Rows == nil || *rep.Shared[0].Rows != 5 {
 			t.Fatalf("unexpected shared timing after unit retry: %+v", rep)
 		}
 	})

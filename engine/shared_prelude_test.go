@@ -222,7 +222,7 @@ func TestSharedPreludeCallAndImportClosuresInWorkerPool(t *testing.T) {
 					t.Fatalf("shared unit %s ran %d times, want 1 (all=%+v)", id, sharedCounts[id], sharedCounts)
 				}
 			}
-			if report == nil || !report.Complete || report.Version != 2 || report.DispatchUS == nil {
+			if report == nil || !report.Complete || report.Version != 3 || report.DispatchUS == nil {
 				t.Fatalf("invalid timing report: %+v", report)
 			}
 			if len(report.Shared) != len(wantUnitIDs) {
@@ -242,10 +242,13 @@ func TestSharedPreludeCallAndImportClosuresInWorkerPool(t *testing.T) {
 				}
 				sum := 0
 				for _, p := range entry.Predicates {
-					sum += p.Rows
+					if p.Rows == nil {
+						t.Fatalf("shared entry %s predicate %+v has nil rows", entry.ID, p)
+					}
+					sum += *p.Rows
 				}
-				if entry.Rows != sum {
-					t.Fatalf("shared entry %s rows=%d, predicate sum=%d (%+v)", entry.ID, entry.Rows, sum, entry.Predicates)
+				if entry.Rows == nil || *entry.Rows != sum {
+					t.Fatalf("shared entry %s rows=%v, predicate sum=%d (%+v)", entry.ID, entry.Rows, sum, entry.Predicates)
 				}
 				sharedByID[entry.ID] = entry
 			}
@@ -255,7 +258,7 @@ func TestSharedPreludeCallAndImportClosuresInWorkerPool(t *testing.T) {
 				if !reflect.DeepEqual(sharedByID[id].Consumers, wantCallConsumers) {
 					t.Fatalf("%s consumers = %v, want %v", id, sharedByID[id].Consumers, wantCallConsumers)
 				}
-				if sharedByID[id].Rows == 0 {
+				if sharedByID[id].Rows == nil || *sharedByID[id].Rows == 0 {
 					t.Fatalf("%s expected non-zero rows", id)
 				}
 			}
@@ -426,7 +429,7 @@ export default rule("budget.independent")
 	if _, err := probeSession.Check(WithTimingSink(context.Background(), func(r TimingReport) { probe = &r })); err != nil {
 		t.Fatal(err)
 	}
-	if probe == nil || len(probe.Shared) != 2 || probe.Shared[0].Rows != 3 || probe.Shared[1].Rows != 6 {
+	if probe == nil || len(probe.Shared) != 2 || probe.Shared[0].Rows == nil || *probe.Shared[0].Rows != 3 || probe.Shared[1].Rows == nil || *probe.Shared[1].Rows != 6 {
 		t.Fatalf("expected 2 catalog SCC units (3 + 6 rows), got %+v", probe)
 	}
 
@@ -565,10 +568,10 @@ export default rule("budget.independent")
 		if rep == nil || len(rep.Shared) != 2 {
 			t.Fatalf("expected 2 shared entries, got %+v", rep)
 		}
-		if rep.Shared[0].ID != "ts.calls/2" || rep.Shared[0].Status != TimingStatusCompleted || rep.Shared[0].Rows != 3 {
+		if rep.Shared[0].ID != "ts.calls/2" || rep.Shared[0].Status != TimingStatusCompleted || rep.Shared[0].Rows == nil || *rep.Shared[0].Rows != 3 {
 			t.Fatalf("unexpected ts.calls/2 entry: %+v", rep.Shared[0])
 		}
-		if rep.Shared[1].ID != "ts.calls_reach/2" || rep.Shared[1].Status != TimingStatusFailed || rep.Shared[1].Rows != 0 {
+		if rep.Shared[1].ID != "ts.calls_reach/2" || rep.Shared[1].Status != TimingStatusFailed || rep.Shared[1].Rows == nil || *rep.Shared[1].Rows != 0 {
 			t.Fatalf("failed ts.calls_reach/2 must discard partial rows: %+v", rep.Shared[1])
 		}
 	})
@@ -856,8 +859,13 @@ func TestSharedPreludeOutputParityWithReferencePath(t *testing.T) {
 	for _, workers := range []int{1, 4} {
 		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
 			gotRes, gotInfo, gotEvidence := run(workers, false)
-			if !reflect.DeepEqual(gotRes, refRes) {
+			gotCmp, refCmp := gotRes, refRes
+			gotCmp.Warnings, refCmp.Warnings = nil, nil
+			if !reflect.DeepEqual(gotCmp, refCmp) {
 				t.Fatalf("Result differs from reference (workers=%d):\ngot:  %+v\nwant: %+v", workers, gotRes, refRes)
+			}
+			if len(gotRes.Warnings) != 0 {
+				t.Fatalf("expected virtual closure warnings to be suppressed (workers=%d), got %v", workers, gotRes.Warnings)
 			}
 			if !reflect.DeepEqual(gotInfo.coverage, refInfo.coverage) {
 				t.Fatalf("coverage differs: got=%+v want=%+v", gotInfo.coverage, refInfo.coverage)
