@@ -63,9 +63,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-go@v5
+      - uses: ./.github/actions/setup-go
         with:
-          go-version: "1.27.3"
+          profile: ${{ matrix.node && 'node-compat' || 'verify' }}
 
       - uses: actions/setup-node@v4
         with:
@@ -113,7 +113,7 @@ jobs:
 
       - name: Go tests
         if: ${{ !matrix.node }}
-        run: go test ./...
+        run: go test -count=1 ./...
 
       - name: TypeScript compiler copy matches sync script
         if: matrix.os == 'ubuntu-24.04' && !matrix.node
@@ -149,9 +149,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-go@v5
+      - uses: ./.github/actions/setup-go
         with:
-          go-version: "1.27.3"
+          profile: race
 
       - uses: actions/setup-node@v4
         with:
