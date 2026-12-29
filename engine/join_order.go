@@ -453,8 +453,10 @@ func runGreedyOrder(positives []posCandidate, initialBound map[ast.Variable]stru
 		addAtomBoundVars(positives[forcedFirst].atom, bound)
 	}
 
+	nextLookup := -1
 	for len(ordered) < n {
-		next := pickNextCandidate(positives, used, bound)
+		var next int
+		next, nextLookup = pickNextCandidate(positives, used, bound, nextLookup)
 		used[next] = true
 		ordered = append(ordered, positives[next])
 		addAtomBoundVars(positives[next].atom, bound)
@@ -474,7 +476,11 @@ type stepMetrics struct {
 	firstBoundIsVar bool
 }
 
-func pickNextCandidate(positives []posCandidate, used []bool, bound map[ast.Variable]struct{}) int {
+// pickNextCandidate returns the next atom to join. After a far-end binder, it also
+// returns the graph lookup that must run before any other graph search. The caller
+// passes that index back as nextLookup. It is -1 when no lookup was reserved.
+func pickNextCandidate(positives []posCandidate, used []bool, bound map[ast.Variable]struct{}, nextLookup int) (int, int) {
+	reserved := nextLookup >= 0 && !used[nextLookup]
 	metrics := make([]stepMetrics, len(positives))
 	minTier := math.MaxInt
 	firstUnusedIdx := -1
@@ -491,6 +497,9 @@ func pickNextCandidate(positives []posCandidate, used []bool, bound map[ast.Vari
 		// not wait behind a graph search or an unrelated scan.
 		if hasVirtual && m.tier == 3 && m.unboundPosCount == 0 {
 			m.tier = 1
+		}
+		if reserved && c.isVirtual && i != nextLookup && m.tier > 1 {
+			m.tier = math.MaxInt
 		}
 		metrics[i] = m
 		if m.tier < minTier {
@@ -530,13 +539,14 @@ func pickNextCandidate(positives []posCandidate, used []bool, bound map[ast.Vari
 		}
 	}
 	if binder, found := farEndBinder(positives, used, metrics, bound, best); found {
-		return binder
+		return binder, best.idx
 	}
-	return best.idx
+	return best.idx, nextLookup
 }
 
-// maxFarEndBinderRows bounds the cross product and the extra graph searches that
-// farEndBinder can add when the first lookup returns only a few rows.
+// maxFarEndBinderRows bounds the rows that one binder multiplies and the number of
+// extra graph searches. It does not bound their size: each search can visit every
+// vertex that reaches the far endpoint, or that it reaches.
 const maxFarEndBinderRows = 10
 
 // farEndBinder looks for an atom to place before the first graph lookup. In
