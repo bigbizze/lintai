@@ -49,7 +49,8 @@ Deliver one PR per stage. Enable only after the applicable §7 gates pass.
 1. Implement the graph store, planning, accounting, explanations and timing
    for the TypeScript catalog's `ts.imports_reach`, `ts.calls_reach`,
    `ts.calls_or_refs_reach` and `ts.type_contains`. Check the definitions as
-   well as the names. Use `module_imports`, `calls`, the union of `calls`
+   well as the names. Match the names under each configured producer
+   namespace, not only `ts`. Use `module_imports`, `calls`, the union of `calls`
    and `references`, and `type_child` respectively. For the union use the
    existing four clauses in `backend/typescript/prelude.mg`. Verify exactly
    one base and matching recursive step per named input, with the same

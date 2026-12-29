@@ -6,6 +6,8 @@ import (
 
 	"codeberg.org/TauCeti/mangle-go/ast"
 	"codeberg.org/TauCeti/mangle-go/parse"
+	"github.com/bigbizze/lintai/backend"
+	"github.com/bigbizze/lintai/backend/typescript"
 )
 
 func buildTestCatalogGraphFromSource(t *testing.T, namespace, declsSrc, preludeSrc string) *catalogGraph {
@@ -219,6 +221,24 @@ func TestRecognizeVirtualClosures(t *testing.T) {
 				t.Fatalf("orientation = %v, want %v", dir, tc.wantDir)
 			}
 		})
+	}
+}
+
+func TestVirtualClosuresUseProducerNamespace(t *testing.T) {
+	bound, err := bindProducers([]backend.Producer{
+		typescript.New(typescript.Options{Namespace: "ts"}),
+		typescript.New(typescript.Options{Namespace: "app"}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, namespace := range []string{"ts", "app"} {
+		for _, name := range []string{"imports_reach", "calls_reach", "calls_or_refs_reach", "type_contains"} {
+			sym := ast.PredicateSym{Symbol: namespace + "." + name, Arity: 2}
+			if _, ok := bound.graph.virtualClosures[sym]; !ok {
+				t.Errorf("%s is not eligible for virtual evaluation", sym)
+			}
+		}
 	}
 }
 
