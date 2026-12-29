@@ -453,8 +453,10 @@ func runGreedyOrder(positives []posCandidate, initialBound map[ast.Variable]stru
 		addAtomBoundVars(positives[forcedFirst].atom, bound)
 	}
 
+	nextLookup := -1
 	for len(ordered) < n {
-		next := pickNextCandidate(positives, used, bound)
+		var next int
+		next, nextLookup = pickNextCandidate(positives, used, bound, nextLookup)
 		used[next] = true
 		ordered = append(ordered, positives[next])
 		addAtomBoundVars(positives[next].atom, bound)
@@ -474,13 +476,20 @@ type stepMetrics struct {
 	firstBoundIsVar bool
 }
 
-func pickNextCandidate(positives []posCandidate, used []bool, bound map[ast.Variable]struct{}) int {
+// pickNextCandidate returns the next atom to join. After a far-end binder, it also
+// returns the graph lookup that must run before any other lookup. The caller
+// passes that index back as nextLookup until the lookup is placed. It is -1 when
+// no lookup is reserved.
+func pickNextCandidate(positives []posCandidate, used []bool, bound map[ast.Variable]struct{}, nextLookup int) (int, int) {
+	mustWait := func(i int) bool {
+		return nextLookup >= 0 && i != nextLookup && positives[i].isVirtual
+	}
 	metrics := make([]stepMetrics, len(positives))
 	minTier := math.MaxInt
 	firstUnusedIdx := -1
 	hasVirtual := slices.ContainsFunc(positives, func(c posCandidate) bool { return c.isVirtual })
 	for i, c := range positives {
-		if used[i] {
+		if used[i] || mustWait(i) {
 			continue
 		}
 		if firstUnusedIdx < 0 {
@@ -513,7 +522,7 @@ func pickNextCandidate(positives []posCandidate, used []bool, bound map[ast.Vari
 	hasBest := false
 	var best stepMetrics
 	for i := range positives {
-		if used[i] || metrics[i].tier != minTier {
+		if used[i] || mustWait(i) || metrics[i].tier != minTier {
 			continue
 		}
 		if restrictToComp && !compMask[i] {
@@ -530,13 +539,17 @@ func pickNextCandidate(positives []posCandidate, used []bool, bound map[ast.Vari
 		}
 	}
 	if binder, found := farEndBinder(positives, used, metrics, bound, best); found {
-		return binder
+		return binder, best.idx
 	}
-	return best.idx
+	if best.idx == nextLookup {
+		nextLookup = -1
+	}
+	return best.idx, nextLookup
 }
 
-// maxFarEndBinderRows bounds the cross product and the extra graph searches that
-// farEndBinder can add when the first lookup returns only a few rows.
+// maxFarEndBinderRows bounds the rows that one binder multiplies and the number of
+// extra graph searches. It does not bound their size: each search can visit every
+// vertex that reaches the far endpoint, or that it reaches.
 const maxFarEndBinderRows = 10
 
 // farEndBinder looks for an atom to place before the first graph lookup. In
