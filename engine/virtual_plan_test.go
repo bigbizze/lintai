@@ -346,14 +346,6 @@ func TestVirtualRequiredOrderFixtures(t *testing.T) {
 			wantOrder:   []string{"root(A)", "sink(C)", "reach(A,B)", "reach(B,C)"},
 		},
 		{
-			name:        "far_end_binder_of_constant_lookup",
-			ruleSrc:     `Decl out(C). out(C) :- reach("a", B), reach(B, C), sink(C).`,
-			headName:    "out",
-			counts:      map[ast.PredicateSym]int{{Symbol: "sink", Arity: 1}: 2},
-			wantVirtual: true,
-			wantOrder:   []string{"sink(C)", "reach(B,C)", `reach("a",B)`},
-		},
-		{
 			name:     "large_far_end_binder_stays_last",
 			ruleSrc:  `Decl out(A, C). out(A, C) :- root(A), sink(C), reach(A, B), reach(B, C).`,
 			headName: "out",

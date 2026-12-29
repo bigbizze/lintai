@@ -18,11 +18,8 @@ type RoutedFactStore struct {
 	readOnly      map[ast.PredicateSym]routedRelation
 	readOnlyTotal int
 	readOverlay   map[ast.PredicateSym]factstore.ReadOnlyFactStore
-	// membershipViews holds planner aliases of readOverlay predicates. They are
-	// not relations of the program, so ListPredicates omits them.
-	membershipViews map[ast.PredicateSym]factstore.ReadOnlyFactStore
-	virtualBudget   *virtualAttemptBudget
-	writable        factstore.FactStore
+	virtualBudget *virtualAttemptBudget
+	writable      factstore.FactStore
 	// counts holds successful Add calls per non-internal writable predicate.
 	// Nil disables counting.
 	counts map[ast.PredicateSym]int
@@ -38,9 +35,6 @@ func (s *RoutedFactStore) lookupReadOnly(pred ast.PredicateSym) (factstore.ReadO
 	}
 	if rel, ok := s.readOnly[pred]; ok {
 		return rel.store, true
-	}
-	if view, ok := s.membershipViews[pred]; ok {
-		return view, true
 	}
 	return nil, false
 }
@@ -111,8 +105,11 @@ func (s *RoutedFactStore) ListPredicates() []ast.PredicateSym {
 	for pred := range s.readOnly {
 		add(pred)
 	}
-	for pred := range s.readOverlay {
-		add(pred)
+	for pred, store := range s.readOverlay {
+		// A planner alias is not a relation of the program.
+		if _, isAlias := store.(virtualMembershipView); !isAlias {
+			add(pred)
+		}
 	}
 	for _, pred := range writablePreds {
 		add(pred)

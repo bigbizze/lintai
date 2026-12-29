@@ -455,8 +455,12 @@ func (v *virtualGraphView) EstimateFactCount() int {
 }
 
 func (v *virtualGraphView) Contains(a ast.Atom) bool {
+	return v.contains(a, v.membership)
+}
+
+func (v *virtualGraphView) contains(a ast.Atom, search membershipSearch) bool {
 	found := false
-	_ = v.GetFacts(a, func(ast.Atom) error {
+	_ = v.getFacts(a, search, func(ast.Atom) error {
 		found = true
 		return errVirtualStop
 	})
@@ -491,31 +495,16 @@ func (v *virtualGraphView) getFacts(query ast.Atom, search membershipSearch, cb 
 // virtualMembershipView reads a virtualGraphView, including its memo and budget,
 // with a different membership search endpoint.
 type virtualMembershipView struct {
-	view   *virtualGraphView
+	*virtualGraphView
 	search membershipSearch
 }
 
-var _ factstore.ReadOnlyFactStore = virtualMembershipView{}
-
 func (m virtualMembershipView) GetFacts(query ast.Atom, cb func(ast.Atom) error) error {
-	return m.view.getFacts(query, m.search, cb)
+	return m.getFacts(query, m.search, cb)
 }
 
 func (m virtualMembershipView) Contains(a ast.Atom) bool {
-	found := false
-	_ = m.GetFacts(a, func(ast.Atom) error {
-		found = true
-		return errVirtualStop
-	})
-	return found
-}
-
-func (m virtualMembershipView) ListPredicates() []ast.PredicateSym {
-	return m.view.ListPredicates()
-}
-
-func (m virtualMembershipView) EstimateFactCount() int {
-	return m.view.EstimateFactCount()
+	return m.contains(a, m.search)
 }
 
 func isBoundQueryTerm(term ast.BaseTerm) bool {

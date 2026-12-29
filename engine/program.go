@@ -365,16 +365,13 @@ func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult,
 				views[pred] = view
 				viewStores[pred] = view
 			}
+			for _, alias := range membership.aliases {
+				viewStores[alias.symbol()] = virtualMembershipView{virtualGraphView: views[alias.closure], search: alias.search}
+			}
 		}
 		store, err := params.reads.storeWithReadOverlay(writable, viewStores, budget)
 		if err != nil {
 			return evalAttempt{}, err
-		}
-		for _, alias := range membership.aliases {
-			if store.membershipViews == nil {
-				store.membershipViews = make(map[ast.PredicateSym]factstore.ReadOnlyFactStore, len(membership.aliases))
-			}
-			store.membershipViews[alias.symbol()] = virtualMembershipView{view: views[alias.closure], search: alias.search}
 		}
 		if params.countRows {
 			store.counts = make(map[ast.PredicateSym]int)
