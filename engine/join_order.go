@@ -529,7 +529,63 @@ func pickNextCandidate(positives []posCandidate, used []bool, bound map[ast.Vari
 			best = m
 		}
 	}
+	if binder, found := farEndBinder(positives, used, metrics, bound, best); found {
+		return binder
+	}
 	return best.idx
+}
+
+// maxFarEndBinderRows bounds the cross product and the extra graph searches that
+// farEndBinder can add when the first lookup returns only a few rows.
+const maxFarEndBinderRows = 10
+
+// farEndBinder looks for an atom to place before the first graph lookup. In
+// root(A), reach(A,B), reach(B,C), sink(C) the second lookup starts one search
+// per B. With sink(C) first, it is a membership check that needs one search per
+// C. The atom must have a small known count, because it multiplies the rows that
+// reach the lookups.
+func farEndBinder(positives []posCandidate, used []bool, metrics []stepMetrics, bound map[ast.Variable]struct{}, first stepMetrics) (int, bool) {
+	if !first.isVirtual || first.boundArgCount != 1 || first.unboundPosCount != 1 {
+		return 0, false
+	}
+	middle := make(map[ast.Variable]struct{}, 1)
+	for _, arg := range positives[first.idx].atom.Args {
+		if variable, ok := nonWildcardVar(arg); ok && !isEndpointBound(variable, bound) {
+			middle[variable] = struct{}{}
+		}
+	}
+	farEnds := make(map[ast.Variable]struct{})
+	for i, c := range positives {
+		if !c.isVirtual {
+			continue
+		}
+		if used[i] {
+			return 0, false
+		}
+		if i != first.idx && atomSharesAnyVar(c.atom, middle) {
+			addAtomBoundVars(c.atom, farEnds)
+		}
+	}
+	for variable := range middle {
+		delete(farEnds, variable)
+	}
+
+	var binder stepMetrics
+	found := false
+	for i, c := range positives {
+		if used[i] || c.isVirtual || metrics[i].tier != 3 || !atomSharesAnyVar(c.atom, farEnds) || atomSharesAnyVar(c.atom, middle) {
+			continue
+		}
+		m := metrics[i]
+		if !m.hasCount || m.estCost > maxFarEndBinderRows*rowCostScale {
+			continue
+		}
+		if !found || compareStepMetrics(m, binder) < 0 {
+			binder = m
+			found = true
+		}
+	}
+	return binder.idx, found
 }
 
 func shouldReplaceBestVirtual(m, best stepMetrics, tier int, restrictToComp bool) bool {
@@ -687,13 +743,15 @@ func compareStepMetrics(a, b stepMetrics) int {
 	return 0
 }
 
-// estimateScaledCost computes an integer selectivity score (scaled by 1000)
+const rowCostScale = 1000
+
+// estimateScaledCost computes an integer selectivity score (scaled by rowCostScale)
 // from a base relation's row count and number of bound argument positions.
 func estimateScaledCost(count int, boundArgs int) int64 {
 	if count <= 0 {
 		return 0
 	}
-	score := int64(count) * 1000
+	score := int64(count) * rowCostScale
 	for range boundArgs {
 		score = (score + 9) / 10
 		if score < 1 {

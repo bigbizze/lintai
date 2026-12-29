@@ -319,9 +319,10 @@ type stratifiedEvalResult struct {
 }
 
 type evalAttempt struct {
-	store  *RoutedFactStore
-	budget *virtualAttemptBudget
-	views  map[ast.PredicateSym]*virtualGraphView
+	store      *RoutedFactStore
+	budget     *virtualAttemptBudget
+	views      map[ast.PredicateSym]*virtualGraphView
+	membership membershipPlan
 }
 
 func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult, error) {
@@ -347,17 +348,18 @@ func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult,
 		budget := newVirtualAttemptBudget(effectiveLimit, params.priorRows, writable)
 		var views map[ast.PredicateSym]*virtualGraphView
 		var viewStores map[ast.PredicateSym]factstore.ReadOnlyFactStore
+		membership := membershipPlan{info: info}
 		if len(params.virtualGraphs) > 0 {
 			views = make(map[ast.PredicateSym]*virtualGraphView, len(params.virtualGraphs))
 			viewStores = make(map[ast.PredicateSym]factstore.ReadOnlyFactStore, len(params.virtualGraphs))
-			membership := planMembershipSearch(info, virtualPreds, knownCounts)
+			membership = planMembershipSearch(info, virtualPreds, knownCounts)
 			for pred, graph := range params.virtualGraphs {
 				view := newVirtualGraphView(virtualGraphViewConfig{
 					ctx:          params.ctx,
 					pred:         pred,
 					graph:        graph,
 					budget:       budget,
-					membership:   membership[pred],
+					membership:   membership.search[pred],
 					abortOnError: true,
 				})
 				views[pred] = view
@@ -368,6 +370,12 @@ func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult,
 		if err != nil {
 			return evalAttempt{}, err
 		}
+		for _, alias := range membership.aliases {
+			if store.membershipViews == nil {
+				store.membershipViews = make(map[ast.PredicateSym]factstore.ReadOnlyFactStore, len(membership.aliases))
+			}
+			store.membershipViews[alias.symbol()] = virtualMembershipView{view: views[alias.closure], search: alias.search}
+		}
 		if params.countRows {
 			store.counts = make(map[ast.PredicateSym]int)
 		}
@@ -375,7 +383,7 @@ func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult,
 			store.Add(fact)
 		}
 		budget.initialWritableRows = writable.EstimateFactCount()
-		return evalAttempt{store: store, budget: budget, views: views}, nil
+		return evalAttempt{store: store, budget: budget, views: views, membership: membership}, nil
 	}
 
 	attempt, err := newAttempt(evalInfo)
@@ -387,7 +395,8 @@ func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult,
 	}
 
 	evalStart := time.Now()
-	stats, evalErr := runEvaluation(evalInfo, params.strata, params.predToStratum, attempt.store, effectiveLimit, params.beforeEvaluation)
+	stats, evalErr := runEvaluation(attempt.membership.info, params.strata, params.predToStratum, attempt.store, effectiveLimit, params.beforeEvaluation)
+	evalErr = attempt.membership.withoutAliases(evalErr)
 	evalFailedDuringRun := evalErr != nil
 	if evalErr == nil {
 		evalErr = attempt.budget.CheckFinal()
@@ -420,7 +429,8 @@ func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult,
 			return stratifiedEvalResult{evalDuration: time.Since(evalStart), graphAttempts: graphAttempts}, err
 		}
 		fallbackStart := time.Now()
-		stats, evalErr = runEvaluation(params.info, params.strata, params.predToStratum, attempt.store, effectiveLimit, nil)
+		stats, evalErr = runEvaluation(attempt.membership.info, params.strata, params.predToStratum, attempt.store, effectiveLimit, nil)
+		evalErr = attempt.membership.withoutAliases(evalErr)
 		if evalErr == nil {
 			evalErr = attempt.budget.CheckFinal()
 		}
