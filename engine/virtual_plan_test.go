@@ -366,6 +366,39 @@ func TestVirtualRequiredOrderFixtures(t *testing.T) {
 			wantOrder:   []string{"root(A)", "sink(C)", "reach(A,B)", "reach(B,C)"},
 		},
 		{
+			name:     "far_end_binder_with_second_lookup_written_first",
+			ruleSrc:  `Decl out(A, C). out(A, C) :- root(A), reach(B, C), reach(A, B), sink(C).`,
+			headName: "out",
+			counts: map[ast.PredicateSym]int{
+				{Symbol: "root", Arity: 1}: 1,
+				{Symbol: "sink", Arity: 1}: 2,
+			},
+			wantVirtual: true,
+			wantOrder:   []string{"root(A)", "sink(C)", "reach(A,B)", "reach(B,C)"},
+		},
+		{
+			name:     "far_end_binder_with_constant_root_and_far_end_filter",
+			ruleSrc:  `Decl out(C). out(C) :- reach("a", B), reach(B, C), sink(C), other(C).`,
+			headName: "out",
+			counts: map[ast.PredicateSym]int{
+				{Symbol: "sink", Arity: 1}:  2,
+				{Symbol: "other", Arity: 1}: 5000,
+			},
+			wantVirtual: true,
+			wantOrder:   []string{"sink(C)", "other(C)", `reach("a",B)`, "reach(B,C)"},
+		},
+		{
+			name:     "far_end_binder_then_membership_check_before_first_search",
+			ruleSrc:  `Decl out(A, C). out(A, C) :- root(A), reach(A, B), reach(B, C), sink(C), reach(C, "k").`,
+			headName: "out",
+			counts: map[ast.PredicateSym]int{
+				{Symbol: "root", Arity: 1}: 1,
+				{Symbol: "sink", Arity: 1}: 2,
+			},
+			wantVirtual: true,
+			wantOrder:   []string{"root(A)", "sink(C)", `reach(C,"k")`, "reach(A,B)", "reach(B,C)"},
+		},
+		{
 			name:     "large_far_end_binder_stays_last",
 			ruleSrc:  `Decl out(A, C). out(A, C) :- root(A), sink(C), reach(A, B), reach(B, C).`,
 			headName: "out",

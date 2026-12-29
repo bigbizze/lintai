@@ -210,12 +210,20 @@ When the next atom is the first graph lookup of a segment, it has one bound
 endpoint, and its other endpoint feeds a second graph lookup, first place an
 ordinary atom that binds the far endpoint of the second lookup. The second
 lookup is then a membership check with one search per far endpoint, not one
-search per middle vertex. Do this only when the binder has a known estimate of
-at most 10 rows, because it multiplies the rows that reach the lookups. On
-generated graphs with 10 binder rows this reduced evaluation from 480 ms to
-10 ms when the middle vertices had long tails, and added less than 0.5 ms when
-they had short tails. With 100 rows the worst case added 15 ms and 50,000
-charged pairs. A binder with an unknown count keeps its ordinary rank.
+search per middle vertex. After the binder is placed, the original first lookup
+must run before any other lookup that enumerates vertices. Otherwise the second
+lookup can run first, enumerate every vertex that reaches the far endpoint, and
+pass each one to the first lookup. Ordinary atoms and membership checks keep
+their rank and can still run before the first lookup.
+
+Do this only when the binder has a known estimate of at most 10 rows, because it
+multiplies the rows that reach the lookups. A binder with an unknown count keeps
+its ordinary rank. On generated graphs with 10 binder rows this reduced
+evaluation from 480 ms to 10 ms when the middle vertices had long tails. The
+row limit does not bound the size of each search. When the root reached 2
+functions and 9 of the 10 sinks had 20,000 callers each, evaluation increased
+from 0.15 ms to 8 ms and from 3 to 180,003 charged pairs. The extra pairs can
+make a rule exceed a low fact limit.
 
 Constrain candidate selection to maintain the feasible order above. Preserve
 barriers, binding requirements, negation and filter placement. A graph lookup
