@@ -1198,17 +1198,24 @@ func TestVirtualMembershipSearchesOncePerRoot(t *testing.T) {
 	}{
 		{"return_paths_to_hub", `violation(B, A) :- root(A), ts.calls_reach(A, B), ts.calls_reach(B, A).`, 2, 4*paths + 1, 2*paths + 1},
 		{"negated_from_hub", `violation(B, A) :- root(A), ts.fn(B, _, _), !ts.calls_reach(A, B).`, 1, 2*paths + 1, paths + 1},
+		{"rules_search_from_different_endpoints", `
+			violation(B, A) :- root(A), ts.fn(B, _, _), !ts.calls_reach(A, B).
+			violation(A, B) :- sink(B), ts.fn(A, _, _), !ts.calls_reach(A, B).
+		`, 2, 4*paths + 1, paths + 1},
+		{"premises_search_from_different_endpoints", `violation(B, A) :- root(A), ts.fn(B, _, _), !ts.calls_reach(A, B), !ts.calls_reach(B, A).`, 2, 4*paths + 1, paths + 1},
+		{"two_lookups_to_far_sink", `violation(C, A) :- root(A), ts.calls_reach(A, B), ts.calls_reach(B, C), sink(C).`, 2, 4*paths + 1, 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			root := buildTSRulePack(t, map[string]string{
-				"r.ts": makeTSRuleSource("membership.hub", `{ root: [["ts:r"]] }`, `
+				"r.ts": makeTSRuleSource("membership.hub", `{ root: [["ts:r"]], sink: [["ts:r"]] }`, `
 					Decl root(A) descr [extensional()].
+					Decl sink(A) descr [extensional()].
 					Decl violation(B, A).
 					`+tc.clause, "violation", "", `(row) => row.B`),
 			})
 			prod := makeTSVirtualProducer(t, false, edges, nodes, nil, "")
-			cfg := Config{WorkspaceRoot: root, RuleWorkers: 1}
+			cfg := Config{WorkspaceRoot: root, RuleWorkers: 1, Explain: true}
 			ctrl := runCapturedCheck(t, context.Background(), cfg, false, prod, nil)
 			virt := runCapturedCheck(t, context.Background(), cfg, true, prod, nil)
 			if ctrl.err != nil || virt.err != nil {
@@ -1222,6 +1229,39 @@ func TestVirtualMembershipSearchesOncePerRoot(t *testing.T) {
 				t.Fatalf("traversals=%d memo_pairs=%d, want %d and %d", graph.Traversals, graph.MemoPairs, tc.wantTraversals, tc.wantMemoPairs)
 			}
 		})
+	}
+}
+
+func TestVirtualFactLimitErrorUsesRulePredicateNames(t *testing.T) {
+	nodes := []string{"r", "m"}
+	for i := range 30 {
+		nodes = append(nodes, fmt.Sprintf("x%d", i))
+	}
+	step := func(kind string) string {
+		return fmt.Sprintf(`
+			step(%q, B, C) :-
+				step("start", _, _), root(A), ts.fn(B, _, _),
+				!ts.calls_reach(A, B), !ts.calls_reach(B, A), ts.fn(C, _, _).
+		`, kind)
+	}
+	root := buildTSRulePack(t, map[string]string{
+		"r.ts": makeTSRuleSource("membership.limit", `{ root: [["ts:r"]] }`, `
+			Decl root(A) descr [extensional()].
+			Decl step(Kind, B, C).
+			step("start", A, A) :- root(A).
+		`+step("first")+step("second")+`
+			Decl violation(B).
+			violation(B) :- step("first", B, _).
+		`, "violation", "", ""),
+	})
+	prod := makeTSVirtualProducer(t, false, [][2]string{{"r", "m"}}, nodes, nil, "")
+	virt := runCapturedCheck(t, context.Background(), Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: 1500}, true, prod, nil)
+	if virt.err != nil || len(virt.result.Diagnostics) != 1 {
+		t.Fatalf("err=%v diagnostics=%+v, want one fact limit failure", virt.err, virt.result.Diagnostics)
+	}
+	message := virt.result.Diagnostics[0].Message
+	if !strings.Contains(message, "fact size limit reached evaluating") || !strings.Contains(message, "!ts.calls_reach(A,B)") || strings.Contains(message, "#") {
+		t.Fatalf("message = %q, want the failing clause with the names from the rule", message)
 	}
 }
 

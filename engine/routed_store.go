@@ -105,8 +105,11 @@ func (s *RoutedFactStore) ListPredicates() []ast.PredicateSym {
 	for pred := range s.readOnly {
 		add(pred)
 	}
-	for pred := range s.readOverlay {
-		add(pred)
+	for pred, store := range s.readOverlay {
+		// A planner alias is not a relation of the program.
+		if _, isAlias := store.(virtualMembershipView); !isAlias {
+			add(pred)
+		}
 	}
 	for _, pred := range writablePreds {
 		add(pred)
