@@ -355,6 +355,47 @@ func TestVirtualRequiredOrderFixtures(t *testing.T) {
 			wantOrder:   []string{`reach("a",B)`},
 		},
 		{
+			name:     "far_end_binder_before_first_lookup",
+			ruleSrc:  `Decl out(A, C). out(A, C) :- root(A), reach(A, B), reach(B, C), sink(C).`,
+			headName: "out",
+			counts: map[ast.PredicateSym]int{
+				{Symbol: "root", Arity: 1}: 1,
+				{Symbol: "sink", Arity: 1}: 2,
+			},
+			wantVirtual: true,
+			wantOrder:   []string{"root(A)", "sink(C)", "reach(A,B)", "reach(B,C)"},
+		},
+		{
+			name:     "large_far_end_binder_stays_last",
+			ruleSrc:  `Decl out(A, C). out(A, C) :- root(A), sink(C), reach(A, B), reach(B, C).`,
+			headName: "out",
+			counts: map[ast.PredicateSym]int{
+				{Symbol: "root", Arity: 1}: 1,
+				{Symbol: "sink", Arity: 1}: 5000,
+			},
+			wantVirtual: true,
+			wantOrder:   []string{"root(A)", "reach(A,B)", "reach(B,C)", "sink(C)"},
+		},
+		{
+			name:        "unknown_far_end_binder_stays_last",
+			ruleSrc:     `Decl out(A, C). out(A, C) :- root(A), derived(C), reach(A, B), reach(B, C).`,
+			headName:    "out",
+			counts:      map[ast.PredicateSym]int{{Symbol: "root", Arity: 1}: 1},
+			wantVirtual: true,
+			wantOrder:   []string{"root(A)", "reach(A,B)", "reach(B,C)", "derived(C)"},
+		},
+		{
+			name:     "near_end_filter_does_not_move",
+			ruleSrc:  `Decl out(A, B). out(A, B) :- root(A), reach(A, B), sink(B).`,
+			headName: "out",
+			counts: map[ast.PredicateSym]int{
+				{Symbol: "root", Arity: 1}: 1,
+				{Symbol: "sink", Arity: 1}: 2,
+			},
+			wantVirtual: true,
+			wantOrder:   []string{"root(A)", "reach(A,B)", "sink(B)"},
+		},
+		{
 			name:        "10_no_endpoint_binder_materialized",
 			ruleSrc:     `Decl out(A, B, X). out(A, B, X) :- reach(A, B), other(X).`,
 			headName:    "out",
@@ -452,11 +493,6 @@ func TestPlanMembershipSearch(t *testing.T) {
 		{"equality_with_constant", `out(B) :- node(B), A = "r", !reach(A, B).`, membershipFromSource},
 		{"equality_keeps_estimate_of_other_side", `out(B) :- node(B), root(A), X = A, !reach(X, B).`, membershipFromSource},
 		{"both_from_one_premise_uses_degree", `out(A) :- pair(A, B), reach(A, B).`, membershipByDegree},
-		{"conflicting_uses_use_degree", `
-			out(B) :- root(A), node(B), !reach(A, B).
-			out(A) :- root(B), node(A), !reach(A, B).
-			out(B) :- root(A), node(B), reach(A, B).
-		`, membershipByDegree},
 		{"use_without_preference_does_not_vote", `
 			out(A) :- pair(A, B), reach(A, B).
 			out(B) :- root(A), node(B), !reach(A, B).
@@ -479,7 +515,7 @@ func TestPlanMembershipSearch(t *testing.T) {
 				derived(A) :- root(A).
 				Decl out(A).
 			`+tc.rule)
-			got := planMembershipSearch(info, map[ast.PredicateSym]struct{}{reachSym: {}}, counts)[reachSym]
+			got := planMembershipSearch(info, map[ast.PredicateSym]struct{}{reachSym: {}}, counts).search[reachSym]
 			if got != tc.want {
 				t.Fatalf("membership search = %d, want %d", got, tc.want)
 			}

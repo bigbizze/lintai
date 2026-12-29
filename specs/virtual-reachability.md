@@ -17,7 +17,8 @@ can then search from each entrypoint. An unrestricted query still asks for all
 pairs. A graph with N vertices can have N² reachable pairs.
 
 Do not infer seeds from consumer expressions, move guards into recursion,
-generate a second logical program or introduce another retry. PR #62 showed
+generate a second logical program or introduce another retry. (The direction
+aliases in §3 change only which endpoint a lookup searches from.) PR #62 showed
 that restricting the logical relation can hide a failing expression or expose
 one after negation. Every lookup here must answer the full relation for its
 actual arguments. Keep Mangle unmodified. Verify the integration before
@@ -138,12 +139,18 @@ strategies after a traversal error.
 
 For membership, reject a missing outgoing source or incoming target immediately.
 The store has no clause context for two runtime constants, so choose the search
-direction per rule and closure from the premise order of the attempt, before its
+direction per use from the premise order of the attempt, before its
 first lookup, and again for the written order on a retry. For each use, positive
 or negated, with both endpoints bound, a constant endpoint wins, then the
 endpoint whose binding premise has the smaller known row estimate, then the
-endpoint bound by the earlier premise. A use with no preference does not vote.
-When uses of a closure disagree, or no use has a preference, choose per lookup using the smaller starting degree, breaking
+endpoint bound by the earlier premise. When all uses with a preference agree,
+give the closure's view that direction. When they disagree, rename those
+premises in a private copy of the attempt's program to one alias per direction.
+All aliases of a closure read the same view, memo and budget. The aliases exist
+only during evaluation: do not list them as predicates, and restore the logical
+names in evaluation errors. Reports, proofs and timings use the logical program.
+When no use has a preference, and for a use without one in a rule whose other
+uses disagree, choose per lookup using the smaller starting degree, breaking
 ties in favor of reverse for right recursion and forward for left recursion.
 Check only that direction's completed search (not the opposite
 direction or the pair memo) before adjacency and traversal, so the set of
@@ -199,6 +206,17 @@ In a premise segment with a positive graph lookup, treat an atom whose arguments
 so that it runs once before traversals and unrelated scans.
 Do not assume a bound endpoint always makes traversal cheap.
 
+When the next atom is the first graph lookup of a segment, it has one bound
+endpoint, and its other endpoint feeds a second graph lookup, first place an
+ordinary atom that binds the far endpoint of the second lookup. The second
+lookup is then a membership check with one search per far endpoint, not one
+search per middle vertex. Do this only when the binder has a known estimate of
+at most 10 rows, because it multiplies the rows that reach the lookups. On
+generated graphs with 10 binder rows this reduced evaluation from 480 ms to
+10 ms when the middle vertices had long tails, and added less than 0.5 ms when
+they had short tails. With 100 rows the worst case added 15 ms and 50,000
+charged pairs. A binder with an unknown count keeps its ordinary rank.
+
 Constrain candidate selection to maintain the feasible order above. Preserve
 barriers, binding requirements, negation and filter placement. A graph lookup
 must never evaluate consumer expressions. Keep unbound graph enumeration
@@ -222,6 +240,8 @@ shared materialization. For M the ordinary planner applies.
 | `reach(A,B), owner(S,B), use(S)` | owner 50,000, use 2 | V · `use(S), owner(S,B), reach(A,B)` |
 | `root(A), reach(A,B), exported(A)` | root 2, exported 500 | V · `root(A), exported(A), reach(A,B)` |
 | `root(A), reach(A,B), reach(B,A)` | root 1 | V · written order, then membership on the second lookup |
+| `root(A), reach(A,B), reach(B,C), sink(C)` | root 1, sink 2 | V · `root(A), sink(C), reach(A,B), reach(B,C)` |
+| `root(A), sink(C), reach(A,B), reach(B,C)` | root 1, sink 5,000 | V · `root(A), reach(A,B), reach(B,C), sink(C)` |
 | `reach("a",B)` | none | V · written order |
 | `reach(A,B), other(X)` | other 1 | M · no endpoint binder |
 | `reach(A,B), lintai.glob(A,"*"), sink(B)` | sink 2 | M · written order, barrier blocks sink |

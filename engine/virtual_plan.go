@@ -2,6 +2,8 @@ package engine
 
 import (
 	"cmp"
+	"errors"
+	"slices"
 	"strings"
 
 	mangleanalysis "codeberg.org/TauCeti/mangle-go/analysis"
@@ -443,18 +445,112 @@ type endpointBinding struct {
 	known   bool
 }
 
-// planMembershipSearch chooses, for each virtual closure, the endpoint that
-// membership lookups search from. One search from the endpoint with fewer
-// distinct values can answer every row of a rule, while a choice made per lookup
-// can start one search per row. Closures whose uses disagree, or for which no
-// use has a preference, keep membershipByDegree.
+// membershipAlias names a closure whose membership lookups search from a fixed
+// endpoint. Rule authors cannot write these names, because # starts a comment.
+type membershipAlias struct {
+	closure ast.PredicateSym
+	search  membershipSearch
+}
+
+func (a membershipAlias) symbol() ast.PredicateSym {
+	suffix := "#from_source"
+	if a.search == membershipFromTarget {
+		suffix = "#from_target"
+	}
+	return ast.PredicateSym{Symbol: a.closure.Symbol + suffix, Arity: a.closure.Arity}
+}
+
+// membershipPlan is the program to evaluate and the search endpoint of each
+// closure. A closure whose uses prefer different endpoints has no entry in
+// search. The program reads it through one alias per preferred endpoint.
+type membershipPlan struct {
+	info    *mangleanalysis.ProgramInfo
+	search  map[ast.PredicateSym]membershipSearch
+	aliases []membershipAlias
+}
+
+// withoutAliases restores the names from the rule in an evaluation error,
+// because Mangle prints the clause that exceeded the fact limit.
+func (p membershipPlan) withoutAliases(err error) error {
+	if err == nil {
+		return nil
+	}
+	message := err.Error()
+	for _, alias := range p.aliases {
+		message = strings.ReplaceAll(message, alias.symbol().Symbol, alias.closure.Symbol)
+	}
+	if message == err.Error() {
+		return err
+	}
+	return errors.New(message)
+}
+
+type membershipUse struct {
+	rule    int
+	premise int
+	alias   membershipAlias
+}
+
+// planMembershipSearch chooses the endpoint that membership lookups search from.
+// One search from the endpoint with fewer distinct values can answer every row
+// of a rule, while a choice made per lookup can start one search per row. The
+// input info is never mutated.
 func planMembershipSearch(
 	info *mangleanalysis.ProgramInfo,
 	virtualPreds map[ast.PredicateSym]struct{},
 	knownCounts map[ast.PredicateSym]int,
-) map[ast.PredicateSym]membershipSearch {
-	choices := make(map[ast.PredicateSym]membershipSearch, len(virtualPreds))
-	for _, clause := range info.Rules {
+) membershipPlan {
+	uses := collectMembershipUses(info, virtualPreds, knownCounts)
+	plan := membershipPlan{info: info, search: make(map[ast.PredicateSym]membershipSearch, len(virtualPreds))}
+	conflicting := make(map[ast.PredicateSym]struct{})
+	for _, use := range uses {
+		if previous, seen := plan.search[use.alias.closure]; seen && previous != use.alias.search {
+			conflicting[use.alias.closure] = struct{}{}
+		}
+		plan.search[use.alias.closure] = use.alias.search
+	}
+	if len(conflicting) == 0 {
+		return plan
+	}
+
+	copied := *info
+	copied.Rules = slices.Clone(info.Rules)
+	plan.info = &copied
+	rewrittenRule := -1
+	for _, use := range uses {
+		if _, conflicts := conflicting[use.alias.closure]; !conflicts {
+			continue
+		}
+		delete(plan.search, use.alias.closure)
+		if !slices.Contains(plan.aliases, use.alias) {
+			plan.aliases = append(plan.aliases, use.alias)
+		}
+		clause := &copied.Rules[use.rule]
+		if use.rule != rewrittenRule {
+			clause.Premises = slices.Clone(clause.Premises)
+			rewrittenRule = use.rule
+		}
+		switch premise := clause.Premises[use.premise].(type) {
+		case ast.Atom:
+			premise.Predicate = use.alias.symbol()
+			clause.Premises[use.premise] = premise
+		case ast.NegAtom:
+			premise.Atom.Predicate = use.alias.symbol()
+			clause.Premises[use.premise] = premise
+		}
+	}
+	return plan
+}
+
+// collectMembershipUses lists the membership lookups that prefer an endpoint,
+// in rule and premise order.
+func collectMembershipUses(
+	info *mangleanalysis.ProgramInfo,
+	virtualPreds map[ast.PredicateSym]struct{},
+	knownCounts map[ast.PredicateSym]int,
+) []membershipUse {
+	var uses []membershipUse
+	for ruleIdx, clause := range info.Rules {
 		if !clauseReferencesAny(clause, virtualPreds) {
 			continue
 		}
@@ -467,10 +563,11 @@ func planMembershipSearch(
 			}
 			if _, isVirtual := virtualPreds[atom.Predicate]; isVirtual {
 				if choice := chooseMembershipSearch(atom, bindings); choice != membershipByDegree {
-					if previous, seen := choices[atom.Predicate]; seen && previous != choice {
-						choice = membershipByDegree
-					}
-					choices[atom.Predicate] = choice
+					uses = append(uses, membershipUse{
+						rule:    ruleIdx,
+						premise: idx,
+						alias:   membershipAlias{closure: atom.Predicate, search: choice},
+					})
 				}
 			}
 			count, known := knownCounts[atom.Predicate]
@@ -504,7 +601,7 @@ func planMembershipSearch(
 			}
 		}
 	}
-	return choices
+	return uses
 }
 
 func chooseMembershipSearch(atom ast.Atom, bindings map[ast.Variable]endpointBinding) membershipSearch {

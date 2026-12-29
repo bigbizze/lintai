@@ -455,8 +455,12 @@ func (v *virtualGraphView) EstimateFactCount() int {
 }
 
 func (v *virtualGraphView) Contains(a ast.Atom) bool {
+	return v.contains(a, v.membership)
+}
+
+func (v *virtualGraphView) contains(a ast.Atom, search membershipSearch) bool {
 	found := false
-	_ = v.GetFacts(a, func(ast.Atom) error {
+	_ = v.getFacts(a, search, func(ast.Atom) error {
 		found = true
 		return errVirtualStop
 	})
@@ -464,6 +468,10 @@ func (v *virtualGraphView) Contains(a ast.Atom) bool {
 }
 
 func (v *virtualGraphView) GetFacts(query ast.Atom, cb func(ast.Atom) error) error {
+	return v.getFacts(query, v.membership, cb)
+}
+
+func (v *virtualGraphView) getFacts(query ast.Atom, search membershipSearch, cb func(ast.Atom) error) error {
 	if err := checkContextDone(v.ctx, v.done); err != nil {
 		return v.fail(err)
 	}
@@ -473,15 +481,30 @@ func (v *virtualGraphView) GetFacts(query ast.Atom, cb func(ast.Atom) error) err
 
 	switch {
 	case srcBound && dstBound:
-		return v.lookupMembership(query.Args[0], query.Args[1], cb)
+		return v.lookupMembership(query.Args[0], query.Args[1], search, cb)
 	case srcBound:
 		return v.lookupForward(query.Args[0], cb)
 	case dstBound:
 		return v.lookupReverse(query.Args[1], cb)
 	default:
 		sameVar := isSameNamedVar(query.Args[0], query.Args[1])
-		return v.lookupUnbound(sameVar, cb)
+		return v.lookupUnbound(sameVar, search, cb)
 	}
+}
+
+// virtualMembershipView reads a virtualGraphView, including its memo and budget,
+// with a different membership search endpoint.
+type virtualMembershipView struct {
+	*virtualGraphView
+	search membershipSearch
+}
+
+func (m virtualMembershipView) GetFacts(query ast.Atom, cb func(ast.Atom) error) error {
+	return m.getFacts(query, m.search, cb)
+}
+
+func (m virtualMembershipView) Contains(a ast.Atom) bool {
+	return m.contains(a, m.search)
 }
 
 func isBoundQueryTerm(term ast.BaseTerm) bool {
@@ -540,7 +563,7 @@ func (v *virtualGraphView) recordPair(srcID, dstID uint32) error {
 	return nil
 }
 
-func (v *virtualGraphView) lookupMembership(srcTerm, dstTerm ast.BaseTerm, cb func(ast.Atom) error) error {
+func (v *virtualGraphView) lookupMembership(srcTerm, dstTerm ast.BaseTerm, search membershipSearch, cb func(ast.Atom) error) error {
 	v.counters.Membership++
 	srcID, okSrc := v.graph.lookup(srcTerm)
 	if !okSrc || v.graph.outDegree(srcID) == 0 {
@@ -550,11 +573,11 @@ func (v *virtualGraphView) lookupMembership(srcTerm, dstTerm ast.BaseTerm, cb fu
 	if !okDst || v.graph.inDegree(dstID) == 0 {
 		return nil
 	}
-	return v.checkMembership(srcID, dstID, cb)
+	return v.checkMembership(srcID, dstID, search, cb)
 }
 
-func (v *virtualGraphView) searchesFromTarget(srcID, dstID uint32) bool {
-	switch v.membership {
+func (v *virtualGraphView) searchesFromTarget(srcID, dstID uint32, search membershipSearch) bool {
+	switch search {
 	case membershipFromSource:
 		return false
 	case membershipFromTarget:
@@ -568,9 +591,9 @@ func (v *virtualGraphView) searchesFromTarget(srcID, dstID uint32) bool {
 // checkMembership reuses only the chosen direction's completed search. Reusing
 // the other direction or the pair memo would make the charged pairs, and so the
 // fact-limit result, depend on Mangle's random probe order.
-func (v *virtualGraphView) checkMembership(srcID, dstID uint32, cb func(ast.Atom) error) error {
+func (v *virtualGraphView) checkMembership(srcID, dstID uint32, search membershipSearch, cb func(ast.Atom) error) error {
 	rootID, completed := srcID, v.forwardComplete
-	reverse := v.searchesFromTarget(srcID, dstID)
+	reverse := v.searchesFromTarget(srcID, dstID, search)
 	if reverse {
 		rootID, completed = dstID, v.reverseComplete
 	}
@@ -618,7 +641,7 @@ func (v *virtualGraphView) lookupReverse(dstTerm ast.BaseTerm, cb func(ast.Atom)
 	return v.scanFrom(dstID, true, cb)
 }
 
-func (v *virtualGraphView) lookupUnbound(sameVar bool, cb func(ast.Atom) error) error {
+func (v *virtualGraphView) lookupUnbound(sameVar bool, search membershipSearch, cb func(ast.Atom) error) error {
 	v.counters.Unbound++
 	for _, srcID := range v.graph.sources {
 		if err := checkContextDone(v.ctx, v.done); err != nil {
@@ -628,7 +651,7 @@ func (v *virtualGraphView) lookupUnbound(sameVar bool, cb func(ast.Atom) error) 
 			if v.graph.inDegree(srcID) == 0 {
 				continue
 			}
-			if err := v.checkMembership(srcID, srcID, cb); err != nil {
+			if err := v.checkMembership(srcID, srcID, search, cb); err != nil {
 				return err
 			}
 			continue

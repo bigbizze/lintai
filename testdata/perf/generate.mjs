@@ -1226,6 +1226,18 @@ const VR_WORKLOAD_SPECS = [
 				message: "Two-hop chain reach from ${row.A} to ${row.B}",
 			},
 			{
+				name: "vr-chain-far-end-binder",
+				program: `
+		Decl violation(A, C).
+		violation(A, C) :-
+			ts.fn(A, "src/chain/chain_00.ts", "chain000"),
+			ts.calls_reach(A, Mid),
+			ts.calls_reach(Mid, C),
+			ts.fn(C, "src/chain/chain_11.ts", "chain239").
+	`,
+				message: "Two-hop chain reach from ${row.A} to chain end ${row.C}",
+			},
+			{
 				name: "vr-chain-multihop-binder",
 				program: `
 		Decl violation(A, B, S).
