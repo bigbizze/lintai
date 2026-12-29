@@ -28,7 +28,8 @@ import_runtime(Imp) :- import_edge(Imp, _, _, _), !import_type_only(Imp), !impor
 import_runtime(Imp) :- import_retained(Imp).
 import_runtime(Imp) :- import_symbol(Imp, Name, _), !import_type_only(Imp), !import_symbol_type_only(Imp, Name).
 Decl module_imports(From, To).
-module_imports(From, To) :- import_runtime(Imp), import_edge(Imp, From, To, _).
+# --explain reads conditions in written order. Starting with import_edge avoids a scan of every runtime import.
+module_imports(From, To) :- import_edge(Imp, From, To, _), import_runtime(Imp).
 Decl imports_reach(From, To).
 imports_reach(From, To) :- module_imports(From, To).
 imports_reach(From, To) :- module_imports(From, Mid), imports_reach(Mid, To).
