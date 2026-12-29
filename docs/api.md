@@ -407,6 +407,8 @@ Four TypeScript catalog closures support virtual evaluation by default:
 - `ts.calls_or_refs_reach` over the union of `ts.calls` and `ts.references`
 - `ts.type_contains` over `ts.type_child`
 
+This applies under any producer namespace. With `[producers.app]`, for example, `app.calls_reach` over `app.calls` is virtual.
+
 For a virtual closure, the engine computes the underlying edge relation completely and builds one shared immutable forward and reverse adjacency graph per run and closure instead of materializing all reachable pairs. Each eligible rule answers lookups on demand through a per-attempt memoized view over that graph.
 
 Selection is decided independently per compiled rule and per closure; adding or removing another rule never changes strategy, warnings, or budget for this rule. A rule keeps shared materialization for a closure when any of the following holds:

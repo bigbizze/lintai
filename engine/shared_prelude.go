@@ -269,7 +269,7 @@ func buildCatalogGraph(sources []parse.SourceUnit, schemaDecls map[ast.Predicate
 		}
 	}
 
-	if closures := recognizeVirtualClosures(empty, catalogVirtualClosures); len(closures) > 0 {
+	if closures := recognizeVirtualClosures(empty, virtualClosureSpecs(empty)); len(closures) > 0 {
 		empty.virtualClosures = closures
 		for sym, orientation := range closures {
 			orig := empty.predToUnit[sym]

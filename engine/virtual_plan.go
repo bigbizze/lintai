@@ -2,6 +2,7 @@ package engine
 
 import (
 	"cmp"
+	"strings"
 
 	mangleanalysis "codeberg.org/TauCeti/mangle-go/analysis"
 	"codeberg.org/TauCeti/mangle-go/ast"
@@ -14,26 +15,30 @@ type virtualClosureSpec struct {
 	edges  []ast.PredicateSym
 }
 
-var catalogVirtualClosures = []virtualClosureSpec{
-	{
-		symbol: ast.PredicateSym{Symbol: "ts.imports_reach", Arity: 2},
-		edges:  []ast.PredicateSym{{Symbol: "ts.module_imports", Arity: 2}},
-	},
-	{
-		symbol: ast.PredicateSym{Symbol: "ts.calls_reach", Arity: 2},
-		edges:  []ast.PredicateSym{{Symbol: "ts.calls", Arity: 2}},
-	},
-	{
-		symbol: ast.PredicateSym{Symbol: "ts.calls_or_refs_reach", Arity: 2},
-		edges: []ast.PredicateSym{
-			{Symbol: "ts.calls", Arity: 2},
-			{Symbol: "ts.references", Arity: 2},
-		},
-	},
-	{
-		symbol: ast.PredicateSym{Symbol: "ts.type_contains", Arity: 2},
-		edges:  []ast.PredicateSym{{Symbol: "ts.type_child", Arity: 2}},
-	},
+// catalogVirtualClosures maps each closure to its edges. The names have no
+// producer namespace, because the namespace is configurable.
+var catalogVirtualClosures = map[string][]string{
+	"imports_reach":       {"module_imports"},
+	"calls_reach":         {"calls"},
+	"calls_or_refs_reach": {"calls", "references"},
+	"type_contains":       {"type_child"},
+}
+
+func virtualClosureSpecs(graph *catalogGraph) []virtualClosureSpec {
+	var specs []virtualClosureSpec
+	for pred := range graph.predToUnit {
+		namespace, name, _ := strings.Cut(pred.Symbol, ".")
+		edges, known := catalogVirtualClosures[name]
+		if !known || pred.Arity != 2 {
+			continue
+		}
+		spec := virtualClosureSpec{symbol: pred}
+		for _, edge := range edges {
+			spec.edges = append(spec.edges, ast.PredicateSym{Symbol: qualifyPredicate(namespace, edge), Arity: 2})
+		}
+		specs = append(specs, spec)
+	}
+	return specs
 }
 
 func isVirtualLookupBound(atom ast.Atom, bound map[ast.Variable]struct{}) bool {
