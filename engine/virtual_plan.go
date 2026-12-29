@@ -2,6 +2,7 @@ package engine
 
 import (
 	"cmp"
+	"strings"
 
 	mangleanalysis "codeberg.org/TauCeti/mangle-go/analysis"
 	"codeberg.org/TauCeti/mangle-go/ast"
@@ -14,26 +15,38 @@ type virtualClosureSpec struct {
 	edges  []ast.PredicateSym
 }
 
-var catalogVirtualClosures = []virtualClosureSpec{
-	{
-		symbol: ast.PredicateSym{Symbol: "ts.imports_reach", Arity: 2},
-		edges:  []ast.PredicateSym{{Symbol: "ts.module_imports", Arity: 2}},
-	},
-	{
-		symbol: ast.PredicateSym{Symbol: "ts.calls_reach", Arity: 2},
-		edges:  []ast.PredicateSym{{Symbol: "ts.calls", Arity: 2}},
-	},
-	{
-		symbol: ast.PredicateSym{Symbol: "ts.calls_or_refs_reach", Arity: 2},
-		edges: []ast.PredicateSym{
-			{Symbol: "ts.calls", Arity: 2},
-			{Symbol: "ts.references", Arity: 2},
-		},
-	},
-	{
-		symbol: ast.PredicateSym{Symbol: "ts.type_contains", Arity: 2},
-		edges:  []ast.PredicateSym{{Symbol: "ts.type_child", Arity: 2}},
-	},
+// catalogVirtualClosures names each closure and its edges without a producer
+// namespace. The namespace is configurable, so virtualClosureSpecs adds it.
+var catalogVirtualClosures = []struct {
+	name  string
+	edges []string
+}{
+	{name: "imports_reach", edges: []string{"module_imports"}},
+	{name: "calls_reach", edges: []string{"calls"}},
+	{name: "calls_or_refs_reach", edges: []string{"calls", "references"}},
+	{name: "type_contains", edges: []string{"type_child"}},
+}
+
+func virtualClosureSpecs(graph *catalogGraph) []virtualClosureSpec {
+	namespaces := make(map[string]struct{})
+	for pred := range graph.predToUnit {
+		if namespace, _, ok := strings.Cut(pred.Symbol, "."); ok {
+			namespaces[namespace] = struct{}{}
+		}
+	}
+	specs := make([]virtualClosureSpec, 0, len(namespaces)*len(catalogVirtualClosures))
+	for namespace := range namespaces {
+		for _, closure := range catalogVirtualClosures {
+			spec := virtualClosureSpec{
+				symbol: ast.PredicateSym{Symbol: qualifyPredicate(namespace, closure.name), Arity: 2},
+			}
+			for _, edge := range closure.edges {
+				spec.edges = append(spec.edges, ast.PredicateSym{Symbol: qualifyPredicate(namespace, edge), Arity: 2})
+			}
+			specs = append(specs, spec)
+		}
+	}
+	return specs
 }
 
 func isVirtualLookupBound(atom ast.Atom, bound map[ast.Variable]struct{}) bool {
