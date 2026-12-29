@@ -15,36 +15,28 @@ type virtualClosureSpec struct {
 	edges  []ast.PredicateSym
 }
 
-// catalogVirtualClosures names each closure and its edges without a producer
-// namespace. The namespace is configurable, so virtualClosureSpecs adds it.
-var catalogVirtualClosures = []struct {
-	name  string
-	edges []string
-}{
-	{name: "imports_reach", edges: []string{"module_imports"}},
-	{name: "calls_reach", edges: []string{"calls"}},
-	{name: "calls_or_refs_reach", edges: []string{"calls", "references"}},
-	{name: "type_contains", edges: []string{"type_child"}},
+// catalogVirtualClosures maps each closure to its edges. The names have no
+// producer namespace, because the namespace is configurable.
+var catalogVirtualClosures = map[string][]string{
+	"imports_reach":       {"module_imports"},
+	"calls_reach":         {"calls"},
+	"calls_or_refs_reach": {"calls", "references"},
+	"type_contains":       {"type_child"},
 }
 
 func virtualClosureSpecs(graph *catalogGraph) []virtualClosureSpec {
-	namespaces := make(map[string]struct{})
+	var specs []virtualClosureSpec
 	for pred := range graph.predToUnit {
-		if namespace, _, ok := strings.Cut(pred.Symbol, "."); ok {
-			namespaces[namespace] = struct{}{}
+		namespace, name, _ := strings.Cut(pred.Symbol, ".")
+		edges, known := catalogVirtualClosures[name]
+		if !known || pred.Arity != 2 {
+			continue
 		}
-	}
-	specs := make([]virtualClosureSpec, 0, len(namespaces)*len(catalogVirtualClosures))
-	for namespace := range namespaces {
-		for _, closure := range catalogVirtualClosures {
-			spec := virtualClosureSpec{
-				symbol: ast.PredicateSym{Symbol: qualifyPredicate(namespace, closure.name), Arity: 2},
-			}
-			for _, edge := range closure.edges {
-				spec.edges = append(spec.edges, ast.PredicateSym{Symbol: qualifyPredicate(namespace, edge), Arity: 2})
-			}
-			specs = append(specs, spec)
+		spec := virtualClosureSpec{symbol: pred}
+		for _, edge := range edges {
+			spec.edges = append(spec.edges, ast.PredicateSym{Symbol: qualifyPredicate(namespace, edge), Arity: 2})
 		}
+		specs = append(specs, spec)
 	}
 	return specs
 }
