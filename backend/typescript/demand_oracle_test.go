@@ -158,31 +158,31 @@ export const bound = apply(helper);
 						reasons[row[1]] = true
 					}
 				}
-				// A preceding selection must not supply tracking keys to this one.
-				producer.current = nil
-				selected, err := inspectEmission(context.Background(), producer, backend.CollectionRequest{WorkspaceRoot: fixture.root, Predicates: []facts.Predicate{predicate}})
-				if err != nil {
-					t.Errorf("%s: %v", predicate, err)
-					continue
-				}
-				gotBytes, gotErr := json.Marshal(selected.Relations[predicate])
-				wantBytes, wantErr := json.Marshal(want)
-				if gotErr != nil || wantErr != nil || !bytes.Equal(gotBytes, wantBytes) {
-					t.Errorf("%s rows differ: selected=%s full=%s (errors %v, %v)", predicate, gotBytes, wantBytes, gotErr, wantErr)
-				}
-				for _, row := range want {
-					for index, argument := range relation.Arguments {
-						if argument.Role != facts.EntityRole {
-							continue
-						}
-						id := row[index].String
-						got, gotOK := selected.Anchors[id]
-						want, wantOK := fullAnchors[id]
-						if gotOK != wantOK || !reflect.DeepEqual(got, want) {
-							t.Errorf("%s entity %q support differs: selected=%+v/%t full=%+v/%t", predicate, id, got, gotOK, want, wantOK)
+				t.Run(predicate.Name, func(t *testing.T) {
+					t.Parallel()
+					selected, err := inspectEmission(context.Background(), New(fixture.options), backend.CollectionRequest{WorkspaceRoot: fixture.root, Predicates: []facts.Predicate{predicate}})
+					if err != nil {
+						t.Fatal(err)
+					}
+					gotBytes, gotErr := json.Marshal(selected.Relations[predicate])
+					wantBytes, wantErr := json.Marshal(want)
+					if gotErr != nil || wantErr != nil || !bytes.Equal(gotBytes, wantBytes) {
+						t.Errorf("%s rows differ: selected=%s full=%s (errors %v, %v)", predicate, gotBytes, wantBytes, gotErr, wantErr)
+					}
+					for _, row := range want {
+						for index, argument := range relation.Arguments {
+							if argument.Role != facts.EntityRole {
+								continue
+							}
+							id := row[index].String
+							got, gotOK := selected.Anchors[id]
+							want, wantOK := fullAnchors[id]
+							if gotOK != wantOK || !reflect.DeepEqual(got, want) {
+								t.Errorf("%s entity %q support differs: selected=%+v/%t full=%+v/%t", predicate, id, got, gotOK, want, wantOK)
+							}
 						}
 					}
-				}
+				})
 			}
 			t.Logf("%d/%d relations populated", populated, len(description.BaseRelations))
 		})
