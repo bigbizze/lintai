@@ -477,19 +477,16 @@ type stepMetrics struct {
 }
 
 // pickNextCandidate returns the next atom to join. After a far-end binder, it also
-// returns the graph lookup that must run before any other lookup. The caller
-// passes that index back as nextLookup until the lookup is placed. It is -1 when
-// no lookup is reserved.
+// returns the graph lookup that must run before any other graph search. The caller
+// passes that index back as nextLookup. It is -1 when no lookup was reserved.
 func pickNextCandidate(positives []posCandidate, used []bool, bound map[ast.Variable]struct{}, nextLookup int) (int, int) {
-	mustWait := func(i int) bool {
-		return nextLookup >= 0 && i != nextLookup && positives[i].isVirtual
-	}
+	reserved := nextLookup >= 0 && !used[nextLookup]
 	metrics := make([]stepMetrics, len(positives))
 	minTier := math.MaxInt
 	firstUnusedIdx := -1
 	hasVirtual := slices.ContainsFunc(positives, func(c posCandidate) bool { return c.isVirtual })
 	for i, c := range positives {
-		if used[i] || mustWait(i) {
+		if used[i] {
 			continue
 		}
 		if firstUnusedIdx < 0 {
@@ -500,6 +497,9 @@ func pickNextCandidate(positives []posCandidate, used []bool, bound map[ast.Vari
 		// not wait behind a graph search or an unrelated scan.
 		if hasVirtual && m.tier == 3 && m.unboundPosCount == 0 {
 			m.tier = 1
+		}
+		if reserved && c.isVirtual && i != nextLookup && m.tier > 1 {
+			m.tier = math.MaxInt
 		}
 		metrics[i] = m
 		if m.tier < minTier {
@@ -522,7 +522,7 @@ func pickNextCandidate(positives []posCandidate, used []bool, bound map[ast.Vari
 	hasBest := false
 	var best stepMetrics
 	for i := range positives {
-		if used[i] || mustWait(i) || metrics[i].tier != minTier {
+		if used[i] || metrics[i].tier != minTier {
 			continue
 		}
 		if restrictToComp && !compMask[i] {
@@ -540,9 +540,6 @@ func pickNextCandidate(positives []posCandidate, used []bool, bound map[ast.Vari
 	}
 	if binder, found := farEndBinder(positives, used, metrics, bound, best); found {
 		return binder, best.idx
-	}
-	if best.idx == nextLookup {
-		nextLookup = -1
 	}
 	return best.idx, nextLookup
 }

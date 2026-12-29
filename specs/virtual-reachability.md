@@ -211,9 +211,10 @@ endpoint, and its other endpoint feeds a second graph lookup, first place an
 ordinary atom that binds the far endpoint of the second lookup. The second
 lookup is then a membership check with one search per far endpoint, not one
 search per middle vertex. After the binder is placed, the original first lookup
-must run before any other graph lookup. Otherwise the second lookup can run
-first, enumerate every vertex that reaches the far endpoint, and pass each one
-to the first lookup. Ordinary filters can still run before the first lookup.
+must run before any other lookup that enumerates vertices. Otherwise the second
+lookup can run first, enumerate every vertex that reaches the far endpoint, and
+pass each one to the first lookup. Ordinary atoms and membership checks keep
+their rank and can still run before the first lookup.
 
 Do this only when the binder has a known estimate of at most 10 rows, because it
 multiplies the rows that reach the lookups. A binder with an unknown count keeps
