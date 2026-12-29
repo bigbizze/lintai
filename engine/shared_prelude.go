@@ -15,20 +15,27 @@ import (
 )
 
 type catalogSCCUnit struct {
-	id            string
-	preds         []ast.PredicateSym
-	predSet       map[ast.PredicateSym]struct{}
-	info          *mangleanalysis.ProgramInfo
-	strata        []mangleanalysis.Nodeset
-	predToStratum map[ast.PredicateSym]int
-	recursive     bool
-	baseDeps      map[ast.PredicateSym]struct{}
-	unitDeps      []string
+	id                 string
+	preds              []ast.PredicateSym
+	predSet            map[ast.PredicateSym]struct{}
+	info               *mangleanalysis.ProgramInfo
+	strata             []mangleanalysis.Nodeset
+	predToStratum      map[ast.PredicateSym]int
+	recursive          bool
+	baseDeps           map[ast.PredicateSym]struct{}
+	unitDeps           []string
+	virtual            bool
+	virtualOrientation virtualClosureOrientation
 }
 
 type catalogGraph struct {
-	units      map[string]*catalogSCCUnit
-	predToUnit map[ast.PredicateSym]*catalogSCCUnit
+	units           map[string]*catalogSCCUnit
+	predToUnit      map[ast.PredicateSym]*catalogSCCUnit
+	virtualClosures map[ast.PredicateSym]virtualClosureOrientation
+}
+
+func virtualUnitID(ordinaryUnitID string) string {
+	return "virtual:" + ordinaryUnitID
 }
 
 func premisePredicate(premise ast.Term) (ast.PredicateSym, bool) {
@@ -262,6 +269,25 @@ func buildCatalogGraph(sources []parse.SourceUnit, schemaDecls map[ast.Predicate
 		}
 	}
 
+	if closures := recognizeVirtualClosures(empty, catalogVirtualClosures); len(closures) > 0 {
+		empty.virtualClosures = closures
+		for sym, orientation := range closures {
+			orig := empty.predToUnit[sym]
+			vID := virtualUnitID(orig.id)
+			empty.units[vID] = &catalogSCCUnit{
+				id:                 vID,
+				preds:              orig.preds,
+				predSet:            orig.predSet,
+				info:               orig.info,
+				recursive:          true,
+				baseDeps:           orig.baseDeps,
+				unitDeps:           orig.unitDeps,
+				virtual:            true,
+				virtualOrientation: orientation,
+			}
+		}
+	}
+
 	return empty
 }
 
@@ -315,10 +341,12 @@ type catalogUnitRun struct {
 	rootCauseErr error
 	counts       map[ast.PredicateSym]int
 	elapsed      *time.Duration
+	edges        int
 
 	// Store lifetime guarded by storeMu.
 	storeMu        sync.Mutex
 	store          factstore.ReadOnlyFactStore
+	graph          *virtualGraph
 	remainingUsers int
 	released       bool
 	onReleased     func(unitID string)
@@ -339,6 +367,21 @@ func (u *catalogUnitRun) loadStore() factstore.ReadOnlyFactStore {
 	return s
 }
 
+func (u *catalogUnitRun) publishGraph(g *virtualGraph) {
+	u.storeMu.Lock()
+	if !u.released {
+		u.graph = g
+	}
+	u.storeMu.Unlock()
+}
+
+func (u *catalogUnitRun) loadGraph() *virtualGraph {
+	u.storeMu.Lock()
+	g := u.graph
+	u.storeMu.Unlock()
+	return g
+}
+
 func (u *catalogUnitRun) releaseUser() {
 	notify := false
 	u.storeMu.Lock()
@@ -346,6 +389,7 @@ func (u *catalogUnitRun) releaseUser() {
 	if u.remainingUsers <= 0 && !u.released {
 		u.released = true
 		u.store = nil
+		u.graph = nil
 		notify = u.onReleased != nil
 	}
 	u.storeMu.Unlock()
@@ -368,16 +412,17 @@ type sharedPlan struct {
 
 type consumerSharedInput struct {
 	store      factstore.ReadOnlyFactStore
+	virtual    *virtualGraph
 	predicates map[ast.PredicateSym]struct{}
 	counts     map[ast.PredicateSym]int
 }
 
 type plannedStratumMeta struct {
-	shared       bool
+	strategy     string
 	sharedUnitID string
 	recursive    bool
-	predicates   []ast.PredicateSym // sorted non-internal predicates when shared == true
-	physIdx      int                // index into private strata when shared == false
+	predicates   []ast.PredicateSym // sorted non-internal predicates when strategy != ""
+	physIdx      int                // index into private strata when strategy == ""
 }
 
 type privateRulePlan struct {
@@ -388,6 +433,7 @@ type privateRulePlan struct {
 	directUnitIDs     []string // sorted
 	transitiveUnitIDs []string // topological order; used for budget & explain
 	sharedPredicates  map[ast.PredicateSym]struct{}
+	virtualPredicates map[ast.PredicateSym]struct{}
 }
 
 func buildPrivateRulePlan(
@@ -395,9 +441,21 @@ func buildPrivateRulePlan(
 	strata []mangleanalysis.Nodeset,
 	expectSyms []ast.PredicateSym,
 	graph *catalogGraph,
+	virtualSyms map[ast.PredicateSym]struct{},
 ) (*privateRulePlan, *phaseError) {
 	if graph == nil || len(graph.units) == 0 || info == nil {
 		return nil, nil
+	}
+
+	unitForPred := func(pred ast.PredicateSym) (*catalogSCCUnit, bool) {
+		u, isShared := graph.predToUnit[pred]
+		if !isShared {
+			return nil, false
+		}
+		if _, isVirt := virtualSyms[pred]; isVirt {
+			return graph.units[virtualUnitID(u.id)], true
+		}
+		return u, true
 	}
 
 	directUnitSet := make(map[string]struct{})
@@ -410,13 +468,13 @@ func buildPrivateRulePlan(
 			if !ok {
 				continue
 			}
-			if u, isShared := graph.predToUnit[pred]; isShared {
+			if u, isShared := unitForPred(pred); isShared {
 				directUnitSet[u.id] = struct{}{}
 			}
 		}
 	}
 	for _, sym := range expectSyms {
-		if u, isShared := graph.predToUnit[sym]; isShared {
+		if u, isShared := unitForPred(sym); isShared {
 			directUnitSet[u.id] = struct{}{}
 		}
 	}
@@ -475,6 +533,7 @@ func buildPrivateRulePlan(
 	for origIdx, nodeset := range strata {
 		sharedCount := 0
 		sharedUnitID := ""
+		strategy := ""
 		recursive := len(nodeset) > 1
 		for sym := range nodeset {
 			u, isShared := predToUnit[sym]
@@ -484,6 +543,11 @@ func buildPrivateRulePlan(
 			sharedCount++
 			if sharedUnitID == "" {
 				sharedUnitID = u.id
+				if u.virtual {
+					strategy = TimingStrategyVirtual
+				} else {
+					strategy = TimingStrategyShared
+				}
 			} else if sharedUnitID != u.id {
 				return nil, failPhase("program_analysis", "stratum mixes distinct catalog units %s and %s", sharedUnitID, u.id)
 			}
@@ -498,7 +562,6 @@ func buildPrivateRulePlan(
 				physPredToStratum[sym] = physIdx
 			}
 			stratumLayout[origIdx] = plannedStratumMeta{
-				shared:  false,
 				physIdx: physIdx,
 			}
 			continue
@@ -514,7 +577,7 @@ func buildPrivateRulePlan(
 		}
 		slices.SortFunc(preds, comparePredicateSym)
 		stratumLayout[origIdx] = plannedStratumMeta{
-			shared:       true,
+			strategy:     strategy,
 			sharedUnitID: sharedUnitID,
 			recursive:    recursive,
 			predicates:   preds,
@@ -554,6 +617,7 @@ func buildPrivateRulePlan(
 		directUnitIDs:     directUnitIDs,
 		transitiveUnitIDs: transitiveUnitIDs,
 		sharedPredicates:  sharedPredicates,
+		virtualPredicates: virtualSyms,
 	}, nil
 }
 
@@ -749,6 +813,35 @@ func runCatalogUnit(
 				return
 			}
 		}
+	}
+
+	if run.unit.virtual {
+		edgePreds := make([]ast.PredicateSym, 0, len(run.unit.info.EdbPredicates))
+		for edgePred := range run.unit.info.EdbPredicates {
+			edgePreds = append(edgePreds, edgePred)
+		}
+		slices.SortFunc(edgePreds, comparePredicateSym)
+		sources := make([]virtualEdgeSource, 0, len(edgePreds))
+		for _, edgePred := range edgePreds {
+			sources = append(sources, virtualEdgeSource{
+				store: unitReads.readOnly[edgePred].store,
+				pred:  edgePred,
+			})
+		}
+		graph, buildErr := buildVirtualGraph(ctx, sources, run.unit.virtualOrientation)
+		if ctx.Err() != nil {
+			return
+		}
+		if buildErr != nil {
+			fail(buildErr)
+			return
+		}
+		d := time.Since(start)
+		run.elapsed = &d
+		run.edges = graph.edgeCount
+		run.status = TimingStatusCompleted
+		run.publishGraph(graph)
+		return
 	}
 
 	res, evalErr := evalStratifiedWithRetry(stratifiedEvalParams{

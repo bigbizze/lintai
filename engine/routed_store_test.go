@@ -16,6 +16,15 @@ import (
 	"github.com/bigbizze/lintai/runtime"
 )
 
+func newTestRoutedStore(t testing.TB, reads routedReadSet, writable factstore.FactStore) *RoutedFactStore {
+	t.Helper()
+	store, err := reads.storeWithReadOverlay(writable, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
+
 type spyReadStore struct {
 	factstore.ReadOnlyFactStore
 	getCalls      atomic.Int64
@@ -86,7 +95,7 @@ func TestPrepareProgramRejectsFunDepsAndMergePredicates(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, perr := prepareProgram(catalog, schemaDecls, nil, []string{"ts"}, runtime.ProgramOutput{Text: tc.text}, []string{"violation"}, nil, nil, nil)
+			_, perr := prepareProgram(catalog, schemaDecls, nil, []string{"ts"}, runtime.ProgramOutput{Text: tc.text}, []string{"violation"}, nil, nil, nil, false)
 			if perr == nil {
 				t.Fatalf("expected program_analysis error for %s, got nil", tc.name)
 			}
@@ -122,7 +131,7 @@ best(K, V) :- item(K, V).
 		_, perr := prepareProgram([]parse.SourceUnit{unit}, decls, nil, []string{"demo"}, runtime.ProgramOutput{Text: `
 			Decl violation(K, V).
 			violation(K, V) :- demo.best(K, V).
-		`}, []string{"violation"}, nil, nil, nil)
+		`}, []string{"violation"}, nil, nil, nil, false)
 		if perr == nil {
 			t.Fatal("expected program_analysis error for namespaced fundep, got nil")
 		}
@@ -177,7 +186,7 @@ func TestRoutedFactStoreExclusiveOwnershipAndNoRemove(t *testing.T) {
 			baseSpy.getCalls.Load(), sharedSpy.getCalls.Load())
 	}
 
-	store := reads.store(writable)
+	store := newTestRoutedStore(t, reads, writable)
 
 	if _, hasRemove := any(store).(factstore.FactStoreWithRemove); hasRemove {
 		t.Fatal("RoutedFactStore must not implement factstore.FactStoreWithRemove")
@@ -298,7 +307,7 @@ func TestRoutedFactStoreMergeSkipsRoutedPredicates(t *testing.T) {
 	}
 
 	rawWritable := factstore.NewMultiIndexedArrayInMemoryStore()
-	store := reads.store(rawWritable)
+	store := newTestRoutedStore(t, reads, rawWritable)
 	store.counts = make(map[ast.PredicateSym]int)
 
 	other := factstore.NewMultiIndexedArrayInMemoryStore()
@@ -390,7 +399,7 @@ func TestRoutedFactStorePlanningRejectsWritesToRoutedPredicates(t *testing.T) {
 				cp.DeclaredAtom.Predicate = key
 				schemaDecls[key] = cp
 			}
-			_, perr := prepareProgram([]parse.SourceUnit{unit}, schemaDecls, nil, []string{"demo"}, tc.output, []string{"violation"}, nil, nil, nil)
+			_, perr := prepareProgram([]parse.SourceUnit{unit}, schemaDecls, nil, []string{"demo"}, tc.output, []string{"violation"}, nil, nil, nil, false)
 			if perr == nil {
 				t.Fatalf("expected program_analysis error for %s, got nil", tc.name)
 			}
@@ -461,7 +470,7 @@ func TestRoutedFactStoreDifferentialParityWithMergedStoreRace(t *testing.T) {
 		},
 	}
 
-	plan, perr := prepareProgram(cat.sources, cat.schemaDecls, cat.graph, cat.namespaces, output, []string{"violation"}, nil, []string{"demo.calls_reach"}, nil)
+	plan, perr := prepareProgram(cat.sources, cat.schemaDecls, cat.graph, cat.namespaces, output, []string{"violation"}, nil, []string{"demo.calls_reach"}, nil, false)
 	if perr != nil {
 		t.Fatalf("prepareProgram failed (%s): %v", perr.phase, perr)
 	}
@@ -531,7 +540,7 @@ func TestRoutedFactStoreDifferentialParityWithMergedStoreRace(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			store = reads.store(derived)
+			store = newTestRoutedStore(t, reads, derived)
 		} else {
 			readViews := []factstore.ReadOnlyFactStore{baseStore, plan.ruleFacts}
 			if withShared {
@@ -647,5 +656,142 @@ func TestRoutedFactStoreDifferentialParityWithMergedStoreRace(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		t.Fatal(err)
+	}
+}
+
+func TestRoutedFactStoreVirtualRegistrationOverlayAndEstimate(t *testing.T) {
+	baseRaw := factstore.NewMultiIndexedArrayInMemoryStore()
+	baseRaw.Add(ast.NewAtom("base_a", ast.String("b1")))
+	baseSym := ast.PredicateSym{Symbol: "base_a", Arity: 1}
+	virtualSym := ast.PredicateSym{Symbol: "calls_reach", Arity: 2}
+	reservedSym := ast.PredicateSym{Symbol: "imports_reach", Arity: 2}
+
+	edgeRaw := buildEdgeStore("edge", strEdges(
+		[2]string{"a", "b"},
+		[2]string{"b", "c"},
+	))
+	graph, err := buildVirtualGraph(nil, []virtualEdgeSource{
+		{store: edgeRaw, pred: ast.PredicateSym{Symbol: "edge", Arity: 2}},
+	}, virtualRightRecursive)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	virtualSpy := &spyReadStore{
+		ReadOnlyFactStore: newVirtualGraphView(virtualGraphViewConfig{
+			pred:  virtualSym,
+			graph: graph,
+		}),
+	}
+
+	reads, err := newRoutedReadSet(baseRaw, map[ast.PredicateSym]struct{}{baseSym: {}}, map[ast.PredicateSym]int{baseSym: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reads.reserveVirtual(virtualSym); err != nil {
+		t.Fatal(err)
+	}
+	if err := reads.reserveVirtual(reservedSym); err != nil {
+		t.Fatal(err)
+	}
+	if err := reads.reserveVirtual(baseSym); err == nil {
+		t.Fatal("expected duplicate virtual registration on base predicate to fail")
+	}
+
+	// Store construction fails when any reserved virtual slot lacks a bound view.
+	writable1 := factstore.NewMultiIndexedArrayInMemoryStore()
+	budget1 := newVirtualAttemptBudget(10, 0, writable1)
+	view1 := newVirtualGraphView(virtualGraphViewConfig{pred: reservedSym, graph: graph, budget: budget1})
+
+	if _, err := reads.storeWithReadOverlay(writable1, nil, nil); err == nil {
+		t.Fatal("expected storeWithReadOverlay without views for reserved virtual predicates to fail")
+	}
+	if _, err := reads.storeWithReadOverlay(writable1, map[ast.PredicateSym]factstore.ReadOnlyFactStore{
+		reservedSym: view1,
+	}, budget1); err == nil {
+		t.Fatal("expected partial overlay missing a reserved virtual predicate to fail")
+	}
+	if _, err := reads.storeWithReadOverlay(writable1, map[ast.PredicateSym]factstore.ReadOnlyFactStore{
+		reservedSym: nil,
+		virtualSym:  virtualSpy,
+	}, budget1); err == nil {
+		t.Fatal("expected nil store in read overlay to fail")
+	}
+	if _, err := reads.storeWithReadOverlay(writable1, map[ast.PredicateSym]factstore.ReadOnlyFactStore{
+		baseSym:     view1,
+		reservedSym: view1,
+		virtualSym:  virtualSpy,
+	}, budget1); err == nil {
+		t.Fatal("expected read overlay shadowing materialized predicate to fail")
+	}
+
+	store1, err := reads.storeWithReadOverlay(writable1, map[ast.PredicateSym]factstore.ReadOnlyFactStore{
+		reservedSym: view1,
+		virtualSym:  virtualSpy,
+	}, budget1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Shared reads.readOnly must remain unmutated (virtual slots keep nil store).
+	if reads.readOnly[virtualSym].store != nil || reads.readOnly[reservedSym].store != nil {
+		t.Fatal("per-attempt overlay mutated shared reads.readOnly map")
+	}
+	if virtualSpy.getCalls.Load() != 0 || virtualSpy.containsCalls.Load() != 0 || virtualSpy.listCalls.Load() != 0 || virtualSpy.estimateCalls.Load() != 0 {
+		t.Fatalf("overlay binding scanned virtualSpy: get=%d contains=%d list=%d est=%d",
+			virtualSpy.getCalls.Load(), virtualSpy.containsCalls.Load(), virtualSpy.listCalls.Load(), virtualSpy.estimateCalls.Load())
+	}
+
+	// Add and Merge skip virtual predicates without scanning them.
+	if store1.Add(ast.NewAtom("imports_reach", ast.String("x"), ast.String("y"))) {
+		t.Fatal("Add on virtual overlay predicate returned true, want false")
+	}
+	other := factstore.NewMultiIndexedArrayInMemoryStore()
+	other.Add(ast.NewAtom("imports_reach", ast.String("x"), ast.String("y")))
+	other.Add(ast.NewAtom("priv", ast.String("p1")))
+	store1.Merge(other)
+	if writable1.Contains(ast.NewAtom("imports_reach", ast.String("x"), ast.String("y"))) {
+		t.Fatal("Merge leaked virtual predicate into writable")
+	}
+	if !store1.Contains(ast.NewAtom("priv", ast.String("p1"))) {
+		t.Fatal("Merge did not copy non-routed predicate")
+	}
+
+	// ListPredicates deduplicates across readOnly, readOverlay, and writable in sorted order
+	// without querying any virtual or read-only store.
+	wantPreds := []ast.PredicateSym{
+		baseSym,
+		virtualSym,
+		reservedSym,
+		{Symbol: "priv", Arity: 1},
+	}
+	slices.SortFunc(wantPreds, comparePredicateSym)
+	if got := store1.ListPredicates(); !reflect.DeepEqual(got, wantPreds) {
+		t.Fatalf("ListPredicates = %v, want %v", got, wantPreds)
+	}
+	if virtualSpy.getCalls.Load() != 0 || virtualSpy.listCalls.Load() != 0 {
+		t.Fatalf("ListPredicates/Merge scanned virtualSpy: get=%d list=%d",
+			virtualSpy.getCalls.Load(), virtualSpy.listCalls.Load())
+	}
+
+	// hasVirtualNonEmpty answers without traversing.
+	if nonEmpty, isVirt := store1.hasVirtualNonEmpty(reservedSym); !isVirt || !nonEmpty {
+		t.Fatalf("hasVirtualNonEmpty(reservedSym) = (%v, %v), want (true, true)", nonEmpty, isVirt)
+	}
+	if view1.Counters().Traversals != 0 || budget1.MemoPairs() != 0 {
+		t.Fatalf("hasVirtualNonEmpty traversed graph: counters=%+v M=%d", view1.Counters(), budget1.MemoPairs())
+	}
+
+	// EstimateFactCount starts at readOnlyTotal(1) + writable(1) + M(0) = 2.
+	if got := store1.EstimateFactCount(); got != 2 {
+		t.Fatalf("EstimateFactCount before queries = %d, want 2", got)
+	}
+	// Querying through store1 updates M and is reflected immediately in EstimateFactCount.
+	if !store1.Contains(ast.NewAtom("imports_reach", ast.String("a"), ast.String("c"))) {
+		t.Fatal("expected Contains(imports_reach(a, c)) to be true")
+	}
+	// Right-recursive membership for (a, c) runs reverse from c -> discovers (b, c) and (a, c) => M=2.
+	if got := store1.EstimateFactCount(); got != 4 {
+		t.Fatalf("EstimateFactCount after membership = %d, want 4 (1 base + 1 priv + 2 memo)", got)
 	}
 }

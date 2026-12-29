@@ -31,6 +31,17 @@ import (
 
 const DefaultFactLimit = 5_000_000
 
+// maxFactLimit leaves room for the base row estimate that Mangle adds to the
+// limit without an overflow check.
+const maxFactLimit = math.MaxInt / 2
+
+func effectiveFactLimit(limit int) int {
+	if limit <= 0 {
+		return DefaultFactLimit
+	}
+	return min(limit, maxFactLimit)
+}
+
 var globSym = ast.PredicateSym{Symbol: "lintai.glob", Arity: 2}
 
 // notGlobSym is the internal predicate that a negated glob premise becomes.
@@ -107,7 +118,7 @@ type rulePlan struct {
 }
 
 func evaluateProgram(base factstore.ReadOnlyFactStore, catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym]ast.Decl, anchors map[string]facts.AnchorSupport, reportable map[facts.Predicate]map[string]struct{}, namespaces []string, output runtime.ProgramOutput, report, expectNonEmpty []string, options evalOptions) ([]violation, *phaseError) {
-	plan, perr := prepareProgram(catalog, schemaDecls, nil, namespaces, output, report, nil, expectNonEmpty, nil)
+	plan, perr := prepareProgram(catalog, schemaDecls, nil, namespaces, output, report, nil, expectNonEmpty, nil, false)
 	if perr != nil {
 		return nil, perr
 	}
@@ -117,7 +128,7 @@ func evaluateProgram(base factstore.ReadOnlyFactStore, catalog []parse.SourceUni
 // prepareProgram compiles a generated program. reportConfig lists the
 // reported predicates that are configuration predicates; each one is also in
 // report.
-func prepareProgram(catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym]ast.Decl, graph *catalogGraph, namespaces []string, output runtime.ProgramOutput, report, reportConfig, expectNonEmpty []string, suppressionDeclarations []runtime.SuppressionDeclaration) (*rulePlan, *phaseError) {
+func prepareProgram(catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym]ast.Decl, graph *catalogGraph, namespaces []string, output runtime.ProgramOutput, report, reportConfig, expectNonEmpty []string, suppressionDeclarations []runtime.SuppressionDeclaration, enableVirtual bool) (*rulePlan, *phaseError) {
 	unit, err := parse.Unit(strings.NewReader(splitConstantTerminators(output.Text)))
 	if err != nil {
 		return nil, failPhase("program_parse", "%v", err)
@@ -208,11 +219,19 @@ func prepareProgram(catalog []parse.SourceUnit, schemaDecls map[ast.PredicateSym
 			return nil, failPhase("program_analysis", "fact %s targets read-only base predicate", fact)
 		}
 	}
-	privatePlan, perr := buildPrivateRulePlan(info, strata, expectSyms, graph)
+	var virtualSyms map[ast.PredicateSym]struct{}
+	if enableVirtual && graph != nil && len(graph.virtualClosures) > 0 {
+		virtualSyms = selectVirtualClosures(info, predToStratum, reportDecls, expectSyms, graph.virtualClosures)
+	}
+	privatePlan, perr := buildPrivateRulePlan(info, strata, expectSyms, graph, virtualSyms)
 	if perr != nil {
 		return nil, perr
 	}
-	allPairsClosures := analyzeAllPairsClosures(info, strata, predToStratum, reportDecls, expectSyms)
+	var selectedVirtual map[ast.PredicateSym]struct{}
+	if privatePlan != nil {
+		selectedVirtual = privatePlan.virtualPredicates
+	}
+	allPairsClosures := analyzeAllPairsClosures(info, strata, predToStratum, reportDecls, expectSyms, selectedVirtual)
 	return &rulePlan{
 		info: info, strata: strata, predToStratum: predToStratum,
 		private:        privatePlan,
@@ -282,6 +301,7 @@ type stratifiedEvalParams struct {
 	strata             []mangleanalysis.Nodeset
 	predToStratum      map[ast.PredicateSym]int
 	reads              routedReadSet
+	virtualGraphs      map[ast.PredicateSym]*virtualGraph
 	factLimit          int
 	priorRows          int
 	disableJoinReorder bool
@@ -295,62 +315,129 @@ type stratifiedEvalResult struct {
 	reorderedStrata  map[int]bool
 	evalDuration     time.Duration
 	fallbackDuration *time.Duration
+	graphAttempts    []GraphAttemptTiming
+}
+
+type evalAttempt struct {
+	store  *RoutedFactStore
+	budget *virtualAttemptBudget
+	views  map[ast.PredicateSym]*virtualGraphView
 }
 
 func evalStratifiedWithRetry(params stratifiedEvalParams) (stratifiedEvalResult, error) {
-	effectiveLimit := params.factLimit
-	if effectiveLimit <= 0 {
-		effectiveLimit = DefaultFactLimit
-	}
-	if params.priorRows > effectiveLimit {
-		return stratifiedEvalResult{}, fmt.Errorf("fact size limit reached %d > %d", params.priorRows, effectiveLimit)
-	}
+	effectiveLimit := effectiveFactLimit(params.factLimit)
 
 	evalInfo := params.info
 	var planned joinPlan
+	knownCounts := collectKnownEDBCounts(params.info, params.reads)
+	var virtualPreds map[ast.PredicateSym]struct{}
+	if len(params.virtualGraphs) > 0 {
+		virtualPreds = make(map[ast.PredicateSym]struct{}, len(params.virtualGraphs))
+		for pred := range params.virtualGraphs {
+			virtualPreds[pred] = struct{}{}
+		}
+	}
 	if !params.disableJoinReorder {
-		knownCounts := collectKnownEDBCounts(params.info, params.reads)
-		planned = planJoinOrder(params.info, params.predToStratum, knownCounts)
+		planned = planJoinOrder(params.info, params.predToStratum, knownCounts, virtualPreds)
 		evalInfo = planned.info
 	}
 
-	newAttemptStore := func() (*RoutedFactStore, int) {
-		store := params.reads.store(factstore.NewMultiIndexedArrayInMemoryStore())
+	newAttempt := func(info *mangleanalysis.ProgramInfo) (evalAttempt, error) {
+		writable := factstore.NewMultiIndexedArrayInMemoryStore()
+		budget := newVirtualAttemptBudget(effectiveLimit, params.priorRows, writable)
+		var views map[ast.PredicateSym]*virtualGraphView
+		var viewStores map[ast.PredicateSym]factstore.ReadOnlyFactStore
+		if len(params.virtualGraphs) > 0 {
+			views = make(map[ast.PredicateSym]*virtualGraphView, len(params.virtualGraphs))
+			viewStores = make(map[ast.PredicateSym]factstore.ReadOnlyFactStore, len(params.virtualGraphs))
+			membership := planMembershipSearch(info, virtualPreds, knownCounts)
+			for pred, graph := range params.virtualGraphs {
+				view := newVirtualGraphView(virtualGraphViewConfig{
+					ctx:          params.ctx,
+					pred:         pred,
+					graph:        graph,
+					budget:       budget,
+					membership:   membership[pred],
+					abortOnError: true,
+				})
+				views[pred] = view
+				viewStores[pred] = view
+			}
+		}
+		store, err := params.reads.storeWithReadOverlay(writable, viewStores, budget)
+		if err != nil {
+			return evalAttempt{}, err
+		}
 		if params.countRows {
 			store.counts = make(map[ast.PredicateSym]int)
 		}
 		for _, fact := range params.info.InitialFacts {
 			store.Add(fact)
 		}
-		return store, store.writable.EstimateFactCount()
+		budget.initialWritableRows = writable.EstimateFactCount()
+		return evalAttempt{store: store, budget: budget, views: views}, nil
 	}
 
-	store, initialWritableRows := newAttemptStore()
+	attempt, err := newAttempt(evalInfo)
+	if err != nil {
+		return stratifiedEvalResult{}, err
+	}
+	if err := attempt.budget.Preflight(attempt.store.EstimateFactCount()); err != nil {
+		return stratifiedEvalResult{}, err
+	}
+
 	evalStart := time.Now()
-	stats, evalErr := runEvaluation(evalInfo, params.strata, params.predToStratum, store, effectiveLimit, params.beforeEvaluation)
+	stats, evalErr := runEvaluation(evalInfo, params.strata, params.predToStratum, attempt.store, effectiveLimit, params.beforeEvaluation)
+	evalFailedDuringRun := evalErr != nil
+	if evalErr == nil {
+		evalErr = attempt.budget.CheckFinal()
+	}
+
 	reordered := planned.reorderedStrata
 	var fallbackDuration *time.Duration
-	if evalErr != nil && planned.changed && isFactLimitError(evalErr) && (params.ctx == nil || params.ctx.Err() == nil) {
-		store, initialWritableRows = newAttemptStore()
+	liveCtx := params.ctx == nil || params.ctx.Err() == nil
+	shouldRetry := evalErr != nil &&
+		planned.changed &&
+		liveCtx &&
+		isFactLimitError(evalErr) &&
+		(evalFailedDuringRun || attempt.budget.MemoPairs() > 0)
+
+	var graphAttempts []GraphAttemptTiming
+	recordAttempt := func(att evalAttempt, status string) {
+		if !params.countRows || len(att.views) == 0 {
+			return
+		}
+		graphAttempts = append(graphAttempts, GraphAttemptTiming{
+			Status: status,
+			Graphs: sortedGraphCounters(att.views),
+		})
+	}
+
+	if shouldRetry {
+		recordAttempt(attempt, TimingStatusFailed)
+		attempt, err = newAttempt(params.info)
+		if err != nil {
+			return stratifiedEvalResult{evalDuration: time.Since(evalStart), graphAttempts: graphAttempts}, err
+		}
 		fallbackStart := time.Now()
-		stats, evalErr = runEvaluation(params.info, params.strata, params.predToStratum, store, effectiveLimit, nil)
+		stats, evalErr = runEvaluation(params.info, params.strata, params.predToStratum, attempt.store, effectiveLimit, nil)
+		if evalErr == nil {
+			evalErr = attempt.budget.CheckFinal()
+		}
 		d := time.Since(fallbackStart)
 		fallbackDuration = &d
 		reordered = nil
 	}
-	if evalErr == nil {
-		derivedRows := store.writable.EstimateFactCount() - initialWritableRows
-		if totalRows := params.priorRows + derivedRows; totalRows > effectiveLimit {
-			evalErr = fmt.Errorf("fact size limit reached %d > %d", totalRows, effectiveLimit)
-		}
-	}
+	recordAttempt(attempt, timingStatusForError(evalErr))
+
 	evalDuration := time.Since(evalStart)
 	return stratifiedEvalResult{
-		store:            store,
+		store:            attempt.store,
 		stats:            stats,
 		reorderedStrata:  reordered,
 		evalDuration:     evalDuration,
 		fallbackDuration: fallbackDuration,
+		graphAttempts:    graphAttempts,
 	}, evalErr
 }
 
@@ -371,6 +458,7 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 	usedShared := false
 	catalogRows := 0
 	var sharedCounts map[ast.PredicateSym]int
+	var virtualGraphs map[ast.PredicateSym]*virtualGraph
 
 	if plan.private != nil && len(options.shared) > 0 {
 		if options.timing != nil {
@@ -381,7 +469,25 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 			if !ok {
 				return nil, failPhase("evaluation", "shared unit %s input is unavailable", unitID)
 			}
-			if input.store == nil && (slices.Contains(plan.private.directUnitIDs, unitID) || options.explain) {
+			if input.virtual != nil {
+				for sym := range input.predicates {
+					if err := reads.reserveVirtual(sym); err != nil {
+						return nil, failPhase("evaluation", "%v", err)
+					}
+					if virtualGraphs == nil {
+						virtualGraphs = make(map[ast.PredicateSym]*virtualGraph, len(plan.private.virtualPredicates))
+					}
+					virtualGraphs[sym] = input.virtual
+				}
+				continue
+			}
+			for sym := range input.predicates {
+				if _, isVirtual := plan.private.virtualPredicates[sym]; isVirtual {
+					return nil, failPhase("evaluation", "shared unit %s graph is unavailable", unitID)
+				}
+			}
+			isDirect := slices.Contains(plan.private.directUnitIDs, unitID)
+			if input.store == nil && (isDirect || options.explain) {
 				return nil, failPhase("evaluation", "shared unit %s store is unavailable", unitID)
 			}
 			for sym := range input.predicates {
@@ -389,7 +495,7 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 					continue
 				}
 				var n int
-				if input.store != nil {
+				if isDirect {
 					n, err = reads.addOne(sym, input.store, input.counts)
 					if err != nil {
 						return nil, failPhase("evaluation", "%v", err)
@@ -397,7 +503,11 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 				} else {
 					n = input.counts[sym]
 				}
-				catalogRows += n
+				var ok bool
+				catalogRows, ok = addIntChecked(catalogRows, n)
+				if !ok {
+					return nil, failPhase("evaluation", "fact size limit reached: catalog rows exceed int range")
+				}
 				if sharedCounts != nil {
 					sharedCounts[sym] = n
 				}
@@ -415,6 +525,7 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 		strata:             physStrata,
 		predToStratum:      physPredToStratum,
 		reads:              reads,
+		virtualGraphs:      virtualGraphs,
 		factLimit:          options.factLimit,
 		priorRows:          catalogRows,
 		disableJoinReorder: options.disableJoinReorder,
@@ -426,6 +537,7 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 		if evalRes.fallbackDuration != nil {
 			options.timing.FallbackUS = durationUSPtr(*evalRes.fallbackDuration)
 		}
+		options.timing.GraphAttempts = evalRes.graphAttempts
 		if evaluationErr == nil {
 			recursiveStrata := computeRecursiveStrata(physInfo, physStrata, physPredToStratum)
 			if usedShared {
@@ -443,7 +555,7 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 		}
 	}
 	if evaluationErr != nil {
-		return nil, failPhase("evaluation", "%v", evaluationErr)
+		return nil, failPhase("evaluation", "%w", evaluationErr)
 	}
 	store := evalRes.store
 
@@ -465,6 +577,63 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 			if _, exists := anchors[id]; exists {
 				eligibleAnchors[id] = struct{}{}
 			}
+		}
+	}
+
+	var proofStore factstore.ReadOnlyFactStore
+	var proofViews map[ast.PredicateSym]*virtualGraphView
+	var explainDuration time.Duration
+	partialProofs := 0
+	if options.explain {
+		if usedShared {
+			proofOverlay := make(map[ast.PredicateSym]factstore.ReadOnlyFactStore, len(plan.private.sharedPredicates))
+			for _, unitID := range plan.private.transitiveUnitIDs {
+				input := options.shared[unitID]
+				if input.virtual != nil {
+					continue
+				}
+				for sym := range input.predicates {
+					if _, needed := plan.private.sharedPredicates[sym]; !needed {
+						continue
+					}
+					if _, exists := reads.readOnly[sym]; exists {
+						continue
+					}
+					proofOverlay[sym] = input.store
+				}
+			}
+			if len(virtualGraphs) > 0 {
+				proofBudget := newVirtualAttemptBudget(effectiveFactLimit(options.factLimit), 0, nil)
+				proofViews = make(map[ast.PredicateSym]*virtualGraphView, len(virtualGraphs))
+				for pred, graph := range virtualGraphs {
+					membership := membershipFromSource
+					if graph.orientation == virtualRightRecursive {
+						membership = membershipFromTarget
+					}
+					view := newVirtualGraphView(virtualGraphViewConfig{
+						ctx:          options.ctx,
+						pred:         pred,
+						graph:        graph,
+						budget:       proofBudget,
+						membership:   membership,
+						abortOnError: true,
+					})
+					proofViews[pred] = view
+					proofOverlay[pred] = view
+				}
+			}
+			var err error
+			proofStore, err = reads.storeWithReadOverlay(store.writable, proofOverlay, nil)
+			if err != nil {
+				return nil, failPhase("evaluation", "%v", err)
+			}
+		} else {
+			proofStore = store
+		}
+		if options.timing != nil {
+			defer func() {
+				options.timing.setProofStats(explainDuration, partialProofs, proofViews)
+			}()
 		}
 	}
 
@@ -539,7 +708,16 @@ func (plan *rulePlan) evaluate(base factstore.ReadOnlyFactStore, factCounts map[
 			}
 			item := violation{predicate: sym.Symbol, anchor: anchor, location: location, row: row, typedRow: typedRow, columns: append([]string(nil), argNames...), by: by, config: config, pointer: pointer}
 			if options.explain {
-				item.explanation = explain(plan.info, store, atom)
+				stepStart := time.Now()
+				lines, partialBudget, err := explainGoal(options.ctx, plan.info, proofStore, atom)
+				explainDuration += time.Since(stepStart)
+				if err != nil {
+					return nil, failPhase("report", "%w", err)
+				}
+				if partialBudget {
+					partialProofs++
+				}
+				item.explanation = lines
 			}
 			violations = append(violations, item)
 		}
@@ -551,6 +729,10 @@ func runEvaluation(info *mangleanalysis.ProgramInfo, strata []mangleanalysis.Nod
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			stats = mangleengine.Stats{}
+			if abort, ok := recovered.(virtualAbortPanic); ok {
+				err = abort.err
+				return
+			}
 			err = fmt.Errorf("evaluation failed: %v", recovered)
 		}
 	}()
@@ -1218,6 +1400,11 @@ func anchorString(constant ast.Constant) string {
 }
 
 func hasFacts(store factstore.ReadOnlyFactStore, sym ast.PredicateSym) bool {
+	if routed, ok := store.(*RoutedFactStore); ok {
+		if nonEmpty, isVirtual := routed.hasVirtualNonEmpty(sym); isVirtual {
+			return nonEmpty
+		}
+	}
 	errFound := errors.New("found")
 	err := store.GetFacts(ast.NewQuery(sym), func(ast.Atom) error {
 		return errFound
@@ -1252,39 +1439,71 @@ func findSym(decls map[ast.PredicateSym]*ast.Decl, name string) (ast.PredicateSy
 // for several proofs of the reported goal.
 type explanationFactStore struct {
 	factstore.ReadOnlyFactStore
+	ctx  context.Context
+	done <-chan struct{}
+}
+
+func newExplanationFactStore(ctx context.Context, store factstore.ReadOnlyFactStore) explanationFactStore {
+	var done <-chan struct{}
+	if ctx != nil {
+		done = ctx.Done()
+	}
+	return explanationFactStore{
+		ReadOnlyFactStore: store,
+		ctx:               ctx,
+		done:              done,
+	}
+}
+
+func (store explanationFactStore) Contains(atom ast.Atom) bool {
+	if err := checkContextDone(store.ctx, store.done); err != nil {
+		panic(virtualAbortPanic{err: err})
+	}
+	return store.ReadOnlyFactStore.Contains(atom)
 }
 
 func (store explanationFactStore) GetFacts(query ast.Atom, callback func(ast.Atom) error) error {
+	if err := checkContextDone(store.ctx, store.done); err != nil {
+		panic(virtualAbortPanic{err: err})
+	}
 	var matches []ast.Atom
 	if err := store.ReadOnlyFactStore.GetFacts(query, func(atom ast.Atom) error {
+		if err := checkContextDone(store.ctx, store.done); err != nil {
+			panic(virtualAbortPanic{err: err})
+		}
 		matches = append(matches, atom)
 		return nil
 	}); err != nil {
 		return err
 	}
-	slices.SortFunc(matches, func(a, b ast.Atom) int {
-		if order := strings.Compare(a.String(), b.String()); order != 0 {
-			return order
-		}
-		// Distinct Mangle values can have the same printed form, such as 0
-		// and 0.0. Break those ties by their actual values.
-		for i := range a.Args {
-			left, leftOK := a.Args[i].(ast.Constant)
-			right, rightOK := b.Args[i].(ast.Constant)
-			if leftOK && rightOK {
-				if order := compareExplanationConstants(left, right); order != 0 {
-					return order
-				}
-			}
-		}
-		return 0
-	})
+	slices.SortFunc(matches, compareExplanationAtoms)
 	for _, atom := range matches {
+		if err := checkContextDone(store.ctx, store.done); err != nil {
+			panic(virtualAbortPanic{err: err})
+		}
 		if err := callback(atom); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func compareExplanationAtoms(a, b ast.Atom) int {
+	if order := strings.Compare(a.String(), b.String()); order != 0 {
+		return order
+	}
+	// Distinct Mangle values can have the same printed form, such as 0
+	// and 0.0. Break those ties by their actual values.
+	for i := range a.Args {
+		left, leftOK := a.Args[i].(ast.Constant)
+		right, rightOK := b.Args[i].(ast.Constant)
+		if leftOK && rightOK {
+			if order := compareExplanationConstants(left, right); order != 0 {
+				return order
+			}
+		}
+	}
+	return 0
 }
 
 func compareExplanationConstants(a, b ast.Constant) int {
@@ -1332,22 +1551,47 @@ func explanationEntries(value ast.Constant) []ast.Constant {
 	return entries
 }
 
-// explain renders a proof as ground atoms in depth-first rule-premise order.
-// Of the proofs provenance returns, the smallest rendering is kept.
-func explain(info *mangleanalysis.ProgramInfo, store factstore.ReadOnlyFactStore, goal ast.Atom) []string {
-	proofs, err := provenance.Explain(info, explanationFactStore{store}, goal, provenance.Options{MaxProofs: 16})
-	if err != nil || len(proofs) == 0 {
-		return []string{goal.String()}
+func explainGoal(ctx context.Context, info *mangleanalysis.ProgramInfo, store factstore.ReadOnlyFactStore, goal ast.Atom) (lines []string, partialBudget bool, err error) {
+	if ctx != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, false, ctxErr
+		}
+	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			abort, ok := recovered.(virtualAbortPanic)
+			if !ok {
+				panic(recovered)
+			}
+			if ctx != nil && ctx.Err() != nil {
+				lines, partialBudget, err = nil, false, ctx.Err()
+				return
+			}
+			if isFactLimitError(abort.err) {
+				lines, partialBudget, err = []string{goal.String(), partialGraphProofBudgetMarker}, true, nil
+				return
+			}
+			lines, partialBudget, err = nil, false, abort.err
+		}
+	}()
+	proofs, provErr := provenance.Explain(info, newExplanationFactStore(ctx, store), goal, provenance.Options{MaxProofs: 16})
+	if ctx != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, false, ctxErr
+		}
+	}
+	if provErr != nil || len(proofs) == 0 {
+		return []string{goal.String()}, false, nil
 	}
 	var best []string
 	for _, proof := range proofs {
-		lines := make([]string, 0)
-		renderProof(proof, &lines)
-		if best == nil || len(lines) < len(best) || (len(lines) == len(best) && strings.Join(lines, "\n") < strings.Join(best, "\n")) {
-			best = lines
+		rendered := make([]string, 0)
+		renderProof(proof, &rendered)
+		if best == nil || len(rendered) < len(best) || (len(rendered) == len(best) && strings.Join(rendered, "\n") < strings.Join(best, "\n")) {
+			best = rendered
 		}
 	}
-	return best
+	return best, false, nil
 }
 
 func renderProof(node *provenance.ProofNode, lines *[]string) {

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"math"
+	"slices"
 
 	mangleanalysis "codeberg.org/TauCeti/mangle-go/analysis"
 	"codeberg.org/TauCeti/mangle-go/ast"
@@ -15,9 +16,9 @@ type joinPlan struct {
 }
 
 // planJoinOrder builds a per-analysis execution copy of info with reordered
-// nonrecursive clauses based on current EDB row counts and variable
-// connectivity. The input info is never mutated.
-func planJoinOrder(info *mangleanalysis.ProgramInfo, predToStratum map[ast.PredicateSym]int, knownCounts map[ast.PredicateSym]int) joinPlan {
+// nonrecursive clauses based on current EDB row counts, variable connectivity,
+// and optional virtual closure symbols. The input info is never mutated.
+func planJoinOrder(info *mangleanalysis.ProgramInfo, predToStratum map[ast.PredicateSym]int, knownCounts map[ast.PredicateSym]int, virtualPreds map[ast.PredicateSym]struct{}) joinPlan {
 	if info == nil || len(info.Rules) == 0 {
 		return joinPlan{info: info}
 	}
@@ -26,7 +27,7 @@ func planJoinOrder(info *mangleanalysis.ProgramInfo, predToStratum map[ast.Predi
 	var reorderedStrata map[int]bool
 
 	for i, clause := range info.Rules {
-		rewritten, clauseChanged := reorderClause(clause, info, predToStratum, knownCounts)
+		rewritten, clauseChanged := reorderClause(clause, info, predToStratum, knownCounts, virtualPreds)
 		plannedRules[i] = rewritten
 		if clauseChanged {
 			changed = true
@@ -59,7 +60,11 @@ func collectKnownEDBCounts(info *mangleanalysis.ProgramInfo, reads routedReadSet
 		if isExternalPredicate(info, pred) {
 			continue
 		}
-		counts[pred] = reads.readOnly[pred].rows
+		rel, ok := reads.readOnly[pred]
+		if ok && rel.store == nil {
+			continue
+		}
+		counts[pred] = rel.rows
 	}
 	for _, fact := range info.InitialFacts {
 		if _, ok := counts[fact.Predicate]; ok {
@@ -147,7 +152,7 @@ func isRecursiveClause(clause ast.Clause, predToStratum map[ast.PredicateSym]int
 	return false
 }
 
-func reorderClause(clause ast.Clause, info *mangleanalysis.ProgramInfo, predToStratum map[ast.PredicateSym]int, knownCounts map[ast.PredicateSym]int) (ast.Clause, bool) {
+func reorderClause(clause ast.Clause, info *mangleanalysis.ProgramInfo, predToStratum map[ast.PredicateSym]int, knownCounts map[ast.PredicateSym]int, virtualPreds map[ast.PredicateSym]struct{}) (ast.Clause, bool) {
 	if len(clause.Premises) <= 1 {
 		return clause, false
 	}
@@ -174,7 +179,7 @@ func reorderClause(clause ast.Clause, info *mangleanalysis.ProgramInfo, predToSt
 		}
 		if i > segStart {
 			seg := clause.Premises[segStart:i]
-			reorderedSeg, ok := reorderSegment(seg, bound, knownCounts)
+			reorderedSeg, ok := reorderSegment(seg, bound, knownCounts, virtualPreds)
 			if !ok {
 				return clause, false
 			}
@@ -295,11 +300,12 @@ func isInputOnlyMode(mode ast.Mode) bool {
 }
 
 type posCandidate struct {
-	atom     ast.Atom
-	origIdx  int
-	posIdx   int
-	hasCount bool
-	count    int
+	atom      ast.Atom
+	origIdx   int
+	posIdx    int
+	hasCount  bool
+	count     int
+	isVirtual bool
 }
 
 type filterItem struct {
@@ -307,20 +313,22 @@ type filterItem struct {
 	reqVars []ast.Variable
 }
 
-func reorderSegment(segment []ast.Term, initialBound map[ast.Variable]struct{}, knownCounts map[ast.PredicateSym]int) ([]ast.Term, bool) {
+func reorderSegment(segment []ast.Term, initialBound map[ast.Variable]struct{}, knownCounts map[ast.PredicateSym]int, virtualPreds map[ast.PredicateSym]struct{}) ([]ast.Term, bool) {
 	var positives []posCandidate
 	var filters []filterItem
 
 	for idx, term := range segment {
 		switch p := term.(type) {
 		case ast.Atom:
+			_, isVirtual := virtualPreds[p.Predicate]
 			count, hasCount := knownCounts[p.Predicate]
 			positives = append(positives, posCandidate{
-				atom:     p,
-				origIdx:  idx,
-				posIdx:   len(positives),
-				hasCount: hasCount,
-				count:    count,
+				atom:      p,
+				origIdx:   idx,
+				posIdx:    len(positives),
+				hasCount:  hasCount,
+				count:     count,
+				isVirtual: isVirtual,
 			})
 		case ast.NegAtom:
 			filters = append(filters, filterItem{
@@ -458,6 +466,7 @@ type stepMetrics struct {
 	idx             int
 	origIdx         int
 	tier            int
+	isVirtual       bool
 	hasCount        bool
 	estCost         int64
 	boundArgCount   int
@@ -466,22 +475,104 @@ type stepMetrics struct {
 }
 
 func pickNextCandidate(positives []posCandidate, used []bool, bound map[ast.Variable]struct{}) int {
-	bestTier := math.MaxInt
-	var best stepMetrics
-
+	metrics := make([]stepMetrics, len(positives))
+	minTier := math.MaxInt
+	firstUnusedIdx := -1
+	hasVirtual := slices.ContainsFunc(positives, func(c posCandidate) bool { return c.isVirtual })
 	for i, c := range positives {
 		if used[i] {
 			continue
 		}
+		if firstUnusedIdx < 0 {
+			firstUnusedIdx = i
+		}
 		m := measureStep(i, c, bound)
-		if m.tier < bestTier {
-			bestTier = m.tier
+		// A constant-only check runs at most once when it comes first, so it must
+		// not wait behind a graph search or an unrelated scan.
+		if hasVirtual && m.tier == 3 && m.unboundPosCount == 0 {
+			m.tier = 1
+		}
+		metrics[i] = m
+		if m.tier < minTier {
+			minTier = m.tier
+		}
+	}
+
+	var compMask []bool
+	restrictToComp := false
+	if minTier == 3 && firstUnusedIdx >= 0 && metrics[firstUnusedIdx].tier == 4 {
+		compMask = unusedConnectedComponent(positives, used, firstUnusedIdx)
+		for i, inComp := range compMask {
+			if inComp && !used[i] && metrics[i].tier == 3 {
+				restrictToComp = true
+				break
+			}
+		}
+	}
+
+	hasBest := false
+	var best stepMetrics
+	for i := range positives {
+		if used[i] || metrics[i].tier != minTier {
+			continue
+		}
+		if restrictToComp && !compMask[i] {
+			continue
+		}
+		m := metrics[i]
+		if !hasBest {
 			best = m
-		} else if m.tier == bestTier && (m.hasCount == best.hasCount || bestTier == 1) && (bestTier != 3 || best.hasCount) && compareStepMetrics(m, best) < 0 {
+			hasBest = true
+			continue
+		}
+		if shouldReplaceBestVirtual(m, best, minTier, restrictToComp) {
 			best = m
 		}
 	}
 	return best.idx
+}
+
+func shouldReplaceBestVirtual(m, best stepMetrics, tier int, restrictToComp bool) bool {
+	if tier == 1 || tier == 2 || (tier == 3 && restrictToComp) {
+		if m.isVirtual != best.isVirtual {
+			return !m.isVirtual
+		}
+	}
+	return (m.hasCount == best.hasCount || tier == 1) && (tier != 3 || best.hasCount) && compareStepMetrics(m, best) < 0
+}
+
+func unusedConnectedComponent(positives []posCandidate, used []bool, startIdx int) []bool {
+	inComp := make([]bool, len(positives))
+	inComp[startIdx] = true
+	compVars := make(map[ast.Variable]struct{}, len(positives[startIdx].atom.Args))
+	addAtomBoundVars(positives[startIdx].atom, compVars)
+
+	for changed := true; changed; {
+		changed = false
+		for i, c := range positives {
+			if used[i] || inComp[i] {
+				continue
+			}
+			if !atomSharesAnyVar(c.atom, compVars) {
+				continue
+			}
+			inComp[i] = true
+			addAtomBoundVars(c.atom, compVars)
+			changed = true
+		}
+	}
+	return inComp
+}
+
+func atomSharesAnyVar(atom ast.Atom, vars map[ast.Variable]struct{}) bool {
+	for _, arg := range atom.Args {
+		if v, ok := nonWildcardVar(arg); ok {
+			if _, exists := vars[v]; exists {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func measureStep(idx int, c posCandidate, bound map[ast.Variable]struct{}) stepMetrics {
@@ -520,6 +611,8 @@ func measureStep(idx int, c posCandidate, bound map[ast.Variable]struct{}) stepM
 	// bound position when boundArgs > 0 (or constants map when arity == 0).
 	tier := 3
 	switch {
+	case c.isVirtual && (boundArgs == 0 || arity != 2):
+		tier = 4
 	case c.hasCount && c.count == 0:
 		tier = 0
 	case (connected || arity == 0) && unboundPos == 0:
@@ -537,6 +630,7 @@ func measureStep(idx int, c posCandidate, bound map[ast.Variable]struct{}) stepM
 		idx:             idx,
 		origIdx:         c.origIdx,
 		tier:            tier,
+		isVirtual:       c.isVirtual,
 		hasCount:        c.hasCount,
 		estCost:         estCost,
 		boundArgCount:   boundArgs,

@@ -13,7 +13,7 @@ import (
 	"github.com/bigbizze/lintai/runtime"
 )
 
-func runClosureRules(t *testing.T, tsSource string, ruleSources ...string) (Result, TimingReport) {
+func runClosureRulesWithHooks(t *testing.T, tsSource string, setupHooks func(*testHooks), ruleSources ...string) (Result, TimingReport) {
 	t.Helper()
 	repoRoot, err := filepath.Abs("..")
 	if err != nil {
@@ -29,6 +29,9 @@ func runClosureRules(t *testing.T, tsSource string, ruleSources ...string) (Resu
 	session := openTestSession(t, Config{
 		WorkspaceRoot: testpack.Build(t, repoRoot, root, rulePaths...),
 	}, typescript.New(typescript.Options{Files: typescript.FileScopeWalk}))
+	if setupHooks != nil {
+		setupHooks(&session.hooks)
+	}
 	var report *TimingReport
 	result, err := session.Check(WithTimingSink(t.Context(), func(r TimingReport) {
 		report = &r
@@ -40,6 +43,11 @@ func runClosureRules(t *testing.T, tsSource string, ruleSources ...string) (Resu
 		t.Fatal("expected timing report from session.Check")
 	}
 	return result, *report
+}
+
+func runClosureRules(t *testing.T, tsSource string, ruleSources ...string) (Result, TimingReport) {
+	t.Helper()
+	return runClosureRulesWithHooks(t, tsSource, nil, ruleSources...)
 }
 
 func runClosureRule(t *testing.T, tsSource, ruleSource string) Result {
@@ -333,6 +341,7 @@ func TestAnalyzeAllPairsClosures(t *testing.T) {
 				nil,
 				tc.expectNonEmpty,
 				nil,
+				false,
 			)
 			if perr != nil {
 				t.Fatalf("prepareProgram failed in phase %s: %v", perr.phase, perr)
@@ -456,7 +465,10 @@ export default rule(%q).version(1).program(dl`+"`"+`
 	ruleOne := callsReachRule("test.calls-reach-one", "bad")
 	ruleTwo := callsReachRule("test.calls-reach-two", "otherBad")
 
-	singleResult, singleReport := runClosureRules(t, tsSource, ruleOne)
+	ordinary := func(h *testHooks) {
+		h.disableVirtualReachability = true
+	}
+	singleResult, singleReport := runClosureRulesWithHooks(t, tsSource, ordinary, ruleOne)
 	singleIdx := slices.IndexFunc(singleReport.Shared, func(entry SharedTiming) bool {
 		return entry.ID == "ts.calls_reach/2"
 	})
@@ -468,7 +480,7 @@ export default rule(%q).version(1).program(dl`+"`"+`
 	}
 	assertClosureWarning(t, singleResult.Warnings, "test.calls-reach-one", "ts.calls_reach")
 
-	sharedResult, sharedReport := runClosureRules(t, tsSource, ruleOne, ruleTwo)
+	sharedResult, sharedReport := runClosureRulesWithHooks(t, tsSource, ordinary, ruleOne, ruleTwo)
 	idx := slices.IndexFunc(sharedReport.Shared, func(entry SharedTiming) bool {
 		return entry.ID == "ts.calls_reach/2"
 	})
@@ -476,7 +488,7 @@ export default rule(%q).version(1).program(dl`+"`"+`
 		t.Fatalf("expected shared timing entry for ts.calls_reach/2, got %+v", sharedReport.Shared)
 	}
 	entry := sharedReport.Shared[idx]
-	if entry.Rows == 0 {
+	if entry.Rows == nil || *entry.Rows == 0 {
 		t.Fatalf("expected non-zero shared rows for ts.calls_reach/2, got %+v", entry)
 	}
 	wantConsumers := []string{"test.calls-reach-one", "test.calls-reach-two"}
@@ -515,7 +527,7 @@ export default rule("test.single-fn-warning").version(1).program(dl`+"`"+`
 	target(Fn) :- ts.fn(Fn, _, "only").
 
 	Decl violation(Fn).
-	violation(Fn) :- ts.calls_reach(Fn, Target), target(Target).
+	violation(Fn) :- ts.calls_reach(Fn, Target), lintai.glob(Fn, "*"), target(Target).
 `+"`"+`).report("violation").message(() => "reaches only");
 `)
 	if len(result.Diagnostics) != 0 {
@@ -650,5 +662,59 @@ export default rule("test.reaches-target-inclusive-carry").version(1).program(dl
 				t.Fatalf("got %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestClosureWarningSuppressedOnlyForVirtualSelection(t *testing.T) {
+	const tsSource = `export function bad() {}
+export function helper() { bad(); }
+export function entry() { helper(); }
+`
+	result, report := runClosureRules(t, tsSource,
+		`import { dl, rule } from "@lintai/sdk";
+export default rule("warn.virtual").version(1).program(dl`+"`"+`
+	Decl target(Fn).
+	target(Fn) :- ts.fn(Fn, _, "bad").
+	Decl violation(Fn).
+	violation(Fn) :- ts.calls_reach(Fn, Target), target(Target).
+`+"`"+`).report("violation").message(() => "virtual");
+`,
+		`import { dl, rule } from "@lintai/sdk";
+export default rule("warn.materialized").version(1).program(dl`+"`"+`
+	Decl target(Fn).
+	target(Fn) :- ts.fn(Fn, _, "bad").
+	Decl violation(Fn).
+	violation(Fn) :- ts.calls_reach(Fn, Target), lintai.glob(Fn, "*"), target(Target).
+`+"`"+`).report("violation").message(() => "materialized");
+`,
+		`import { dl, rule } from "@lintai/sdk";
+export default rule("warn.mixed-private").version(1).program(dl`+"`"+`
+	Decl local_reach(A, B).
+	local_reach(A, B) :- ts.calls(A, B).
+	local_reach(A, C) :- ts.calls(A, B), local_reach(B, C).
+	Decl target(Fn).
+	target(Fn) :- ts.fn(Fn, _, "bad").
+	Decl via_virtual(Fn).
+	via_virtual(Fn) :- ts.calls_reach(Fn, Target), target(Target).
+	Decl via_private(Fn).
+	via_private(Fn) :- local_reach(Fn, Target), target(Target).
+`+"`"+`).report("via_virtual", "via_private").message(() => "mixed");
+`,
+	)
+
+	wantWarnings := []string{
+		formatAllPairsClosureWarning("warn.materialized", "ts.calls_reach"),
+		formatAllPairsClosureWarning("warn.mixed-private", "local_reach"),
+	}
+	if !slices.Equal(result.Warnings, wantWarnings) {
+		t.Fatalf("warnings =\n%v\nwant:\n%v", result.Warnings, wantWarnings)
+	}
+
+	sharedIDs := make([]string, len(report.Shared))
+	for i, s := range report.Shared {
+		sharedIDs[i] = s.ID
+	}
+	if !slices.Contains(sharedIDs, "virtual:ts.calls_reach/2") || !slices.Contains(sharedIDs, "ts.calls_reach/2") {
+		t.Fatalf("expected both virtual and materialized ts.calls_reach units, got %v", sharedIDs)
 	}
 }

@@ -125,14 +125,19 @@ type Session struct {
 
 // testHooks are in-package synchronization points for tests.
 type testHooks struct {
-	beforeCollect          func()
-	beforeEvaluation       func()
-	beforeSharedEvaluation func(id string) error
-	onUnitStoreReleased    func(id string)
-	afterDispatch          func()
-	beforeWrite            func()
-	disableJoinReorder     bool
-	disableSharedPrelude   bool
+	beforeCollect              func()
+	beforeEvaluation           func()
+	beforeSharedEvaluation     func(id string) error
+	onUnitStoreReleased        func(id string)
+	afterDispatch              func()
+	beforeWrite                func()
+	disableJoinReorder         bool
+	disableSharedPrelude       bool
+	disableVirtualReachability bool
+}
+
+func virtualReachabilityEnabled(hooks testHooks) bool {
+	return !hooks.disableSharedPrelude && !hooks.disableVirtualReachability
 }
 
 // Open binds each producer's validated description once. On success, the
@@ -513,7 +518,7 @@ func (e *Session) analyzeWithEvidence(ctx context.Context, mode observe.Mode, st
 			run.complete = false
 		}
 	}
-	prepareRulePlans(ruleCatalog, producerCatalog)
+	prepareRulePlans(ruleCatalog, producerCatalog, virtualReachabilityEnabled(e.hooks))
 	jobs, requested := ruleRelationDemand(ruleCatalog)
 	if recorder != nil {
 		recorder.report.PrepareUS = durationUSPtr(time.Since(prepareStart))
@@ -853,11 +858,15 @@ func awaitConsumerInputs(ctx context.Context, cp consumerRulePlan) (map[string]c
 	loadAll := len(cp.heldDeps) == len(cp.transitiveDeps)
 	for _, u := range cp.transitiveDeps {
 		var store factstore.ReadOnlyFactStore
-		if loadAll || slices.Contains(cp.heldDeps, u) {
+		var virtual *virtualGraph
+		if u.unit.virtual {
+			virtual = u.loadGraph()
+		} else if loadAll || slices.Contains(cp.heldDeps, u) {
 			store = u.loadStore()
 		}
 		inputs[u.unit.id] = consumerSharedInput{
 			store:      store,
+			virtual:    virtual,
 			predicates: u.unit.predSet,
 			counts:     u.counts,
 		}
@@ -866,11 +875,14 @@ func awaitConsumerInputs(ctx context.Context, cp consumerRulePlan) (map[string]c
 }
 
 func runPreparedRule(ctx context.Context, rule *ruleRecord, assembled composedFacts, options Config, hooks testHooks, jobTiming *RuleTiming, sharedInputs map[string]consumerSharedInput) (outcome ruleOutcome) {
+	var perr *phaseError
 	if jobTiming != nil {
 		jobStart := time.Now()
 		defer func() {
 			if outcome.completed {
 				jobTiming.Status = TimingStatusCompleted
+			} else if perr != nil {
+				jobTiming.Status = timingStatusForError(perr.err)
 			} else {
 				jobTiming.Status = TimingStatusFailed
 			}
@@ -878,7 +890,8 @@ func runPreparedRule(ctx context.Context, rule *ruleRecord, assembled composedFa
 		}()
 	}
 	outcome = ruleOutcome{ruleID: rule.metadata.ID}
-	violations, perr := rule.plan.evaluate(assembled.base, assembled.factCounts, assembled.anchors, assembled.reportable, evalOptions{
+	var violations []violation
+	violations, perr = rule.plan.evaluate(assembled.base, assembled.factCounts, assembled.anchors, assembled.reportable, evalOptions{
 		ctx: ctx, factLimit: options.FactLimit, explain: options.Explain, beforeEvaluation: hooks.beforeEvaluation,
 		timing: jobTiming, disableJoinReorder: hooks.disableJoinReorder, shared: sharedInputs,
 	})

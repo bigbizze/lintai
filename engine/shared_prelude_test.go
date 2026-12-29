@@ -175,6 +175,7 @@ func TestSharedPreludeCallAndImportClosuresInWorkerPool(t *testing.T) {
 	for _, workers := range []int{1, 4} {
 		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
 			session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: workers}, typescript.New())
+			session.hooks.disableVirtualReachability = true
 			var mu sync.Mutex
 			sharedOrder := make([]string, 0)
 			sharedCounts := make(map[string]int)
@@ -221,7 +222,7 @@ func TestSharedPreludeCallAndImportClosuresInWorkerPool(t *testing.T) {
 					t.Fatalf("shared unit %s ran %d times, want 1 (all=%+v)", id, sharedCounts[id], sharedCounts)
 				}
 			}
-			if report == nil || !report.Complete || report.Version != 2 || report.DispatchUS == nil {
+			if report == nil || !report.Complete || report.Version != 3 || report.DispatchUS == nil {
 				t.Fatalf("invalid timing report: %+v", report)
 			}
 			if len(report.Shared) != len(wantUnitIDs) {
@@ -241,10 +242,13 @@ func TestSharedPreludeCallAndImportClosuresInWorkerPool(t *testing.T) {
 				}
 				sum := 0
 				for _, p := range entry.Predicates {
-					sum += p.Rows
+					if p.Rows == nil {
+						t.Fatalf("shared entry %s predicate %+v has nil rows", entry.ID, p)
+					}
+					sum += *p.Rows
 				}
-				if entry.Rows != sum {
-					t.Fatalf("shared entry %s rows=%d, predicate sum=%d (%+v)", entry.ID, entry.Rows, sum, entry.Predicates)
+				if entry.Rows == nil || *entry.Rows != sum {
+					t.Fatalf("shared entry %s rows=%v, predicate sum=%d (%+v)", entry.ID, entry.Rows, sum, entry.Predicates)
 				}
 				sharedByID[entry.ID] = entry
 			}
@@ -254,7 +258,7 @@ func TestSharedPreludeCallAndImportClosuresInWorkerPool(t *testing.T) {
 				if !reflect.DeepEqual(sharedByID[id].Consumers, wantCallConsumers) {
 					t.Fatalf("%s consumers = %v, want %v", id, sharedByID[id].Consumers, wantCallConsumers)
 				}
-				if sharedByID[id].Rows == 0 {
+				if sharedByID[id].Rows == nil || *sharedByID[id].Rows == 0 {
 					t.Fatalf("%s expected non-zero rows", id)
 				}
 			}
@@ -421,10 +425,11 @@ export default rule("budget.independent")
 	// First confirm the exact catalog SCC sizes: ts.calls/2 = 3, ts.calls_reach/2 = 6 => K = 9.
 	var probe *TimingReport
 	probeSession := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 2}, typescript.New())
+	probeSession.hooks.disableVirtualReachability = true
 	if _, err := probeSession.Check(WithTimingSink(context.Background(), func(r TimingReport) { probe = &r })); err != nil {
 		t.Fatal(err)
 	}
-	if probe == nil || len(probe.Shared) != 2 || probe.Shared[0].Rows != 3 || probe.Shared[1].Rows != 6 {
+	if probe == nil || len(probe.Shared) != 2 || probe.Shared[0].Rows == nil || *probe.Shared[0].Rows != 3 || probe.Shared[1].Rows == nil || *probe.Shared[1].Rows != 6 {
 		t.Fatalf("expected 2 catalog SCC units (3 + 6 rows), got %+v", probe)
 	}
 
@@ -437,6 +442,7 @@ export default rule("budget.independent")
 	// budget.independent derives 1 <= 9 => PASSES.
 	t.Run("limit_equals_shared_rows", func(t *testing.T) {
 		session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 2, FactLimit: K}, typescript.New())
+		session.hooks.disableVirtualReachability = true
 		var rep *TimingReport
 		res, err := session.Check(WithTimingSink(context.Background(), func(r TimingReport) { rep = &r }))
 		if err != nil {
@@ -478,6 +484,7 @@ export default rule("budget.independent")
 	// budget.two-extra derives 9 + 2 = 11 > 10 => FAILS cumulative post-check.
 	t.Run("limit_allows_one_extra_row", func(t *testing.T) {
 		session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 2, FactLimit: K + 1}, typescript.New())
+		session.hooks.disableVirtualReachability = true
 		var rep *TimingReport
 		res, err := session.Check(WithTimingSink(context.Background(), func(r TimingReport) { rep = &r }))
 		if err != nil {
@@ -515,6 +522,7 @@ export default rule("budget.independent")
 	// and consumers fail immediately in pre-private short-circuit (catalogRows 9 > 8).
 	t.Run("limit_below_cumulative_catalog_rows", func(t *testing.T) {
 		session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 2, FactLimit: K - 1}, typescript.New())
+		session.hooks.disableVirtualReachability = true
 		var evalRuns atomic.Int64
 		session.hooks.beforeEvaluation = func() {
 			evalRuns.Add(1)
@@ -544,6 +552,7 @@ export default rule("budget.independent")
 	// partial store discarded, consumers fail without running private clauses.
 	t.Run("limit_below_single_unit_rows", func(t *testing.T) {
 		session := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 2, FactLimit: 5}, typescript.New())
+		session.hooks.disableVirtualReachability = true
 		var rep *TimingReport
 		res, err := session.Check(WithTimingSink(context.Background(), func(r TimingReport) { rep = &r }))
 		if err != nil {
@@ -559,10 +568,10 @@ export default rule("budget.independent")
 		if rep == nil || len(rep.Shared) != 2 {
 			t.Fatalf("expected 2 shared entries, got %+v", rep)
 		}
-		if rep.Shared[0].ID != "ts.calls/2" || rep.Shared[0].Status != TimingStatusCompleted || rep.Shared[0].Rows != 3 {
+		if rep.Shared[0].ID != "ts.calls/2" || rep.Shared[0].Status != TimingStatusCompleted || rep.Shared[0].Rows == nil || *rep.Shared[0].Rows != 3 {
 			t.Fatalf("unexpected ts.calls/2 entry: %+v", rep.Shared[0])
 		}
-		if rep.Shared[1].ID != "ts.calls_reach/2" || rep.Shared[1].Status != TimingStatusFailed || rep.Shared[1].Rows != 0 {
+		if rep.Shared[1].ID != "ts.calls_reach/2" || rep.Shared[1].Status != TimingStatusFailed || rep.Shared[1].Rows == nil || *rep.Shared[1].Rows != 0 {
 			t.Fatalf("failed ts.calls_reach/2 must discard partial rows: %+v", rep.Shared[1])
 		}
 	})
@@ -577,11 +586,13 @@ export default rule("budget.independent")
 		}
 		for _, limit := range []int{5, 8, 9, 10, 11} {
 			s1 := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 1, FactLimit: limit, Rule: onlyOneConsumer}, typescript.New())
+			s1.hooks.disableVirtualReachability = true
 			r1, err := s1.Check(context.Background())
 			if err != nil {
 				t.Fatal(err)
 			}
 			s3 := openTestSession(t, Config{WorkspaceRoot: root, RuleWorkers: 4, FactLimit: limit}, typescript.New())
+			s3.hooks.disableVirtualReachability = true
 			r3, err := s3.Check(context.Background())
 			if err != nil {
 				t.Fatal(err)
@@ -677,7 +688,7 @@ export default rule("iso.local-b")
 		plan, perr := prepareProgram(
 			twoProducers.sources, twoProducers.schemaDecls, twoProducers.graph, twoProducers.namespaces,
 			runtime.ProgramOutput{Text: fmt.Sprintf(`Decl v(A). v(A) :- %s.calls_reach(A, _).`, ns)},
-			[]string{"v"}, nil, nil, nil,
+			[]string{"v"}, nil, nil, nil, false,
 		)
 		if perr != nil {
 			t.Fatal(perr)
@@ -848,7 +859,9 @@ func TestSharedPreludeOutputParityWithReferencePath(t *testing.T) {
 	for _, workers := range []int{1, 4} {
 		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
 			gotRes, gotInfo, gotEvidence := run(workers, false)
-			if !reflect.DeepEqual(gotRes, refRes) {
+			gotCmp, refCmp := gotRes, refRes
+			gotCmp.Warnings, refCmp.Warnings = nil, nil
+			if !reflect.DeepEqual(gotCmp, refCmp) {
 				t.Fatalf("Result differs from reference (workers=%d):\ngot:  %+v\nwant: %+v", workers, gotRes, refRes)
 			}
 			if !reflect.DeepEqual(gotInfo.coverage, refInfo.coverage) {
@@ -902,7 +915,7 @@ func TestSharedPreludeJoinOrderUsesSharedCounts(t *testing.T) {
 		plan, perr := prepareProgram(cat.sources, cat.schemaDecls, cat.graph, cat.namespaces, runtime.ProgramOutput{Text: `
 			Decl out(A, B).
 			out(A, B) :- demo.reach(A, B), demo.tiny(B).
-		`}, nil, nil, nil, nil)
+		`}, nil, nil, nil, nil, false)
 		if perr != nil {
 			t.Fatalf("prepareProgram failed (%s): %v", perr.phase, perr)
 		}
@@ -924,7 +937,7 @@ func TestSharedPreludeJoinOrderUsesSharedCounts(t *testing.T) {
 			t.Fatal(err)
 		}
 		privateCounts := collectKnownEDBCounts(plan.info, privateReads)
-		privatePlan := planJoinOrder(plan.info, plan.predToStratum, privateCounts)
+		privatePlan := planJoinOrder(plan.info, plan.predToStratum, privateCounts, nil)
 		if privatePlan.changed {
 			t.Fatalf("expected private plan without shared input to keep original order, got %v",
 				clausePremiseStrings(findRuleClause(t, privatePlan.info, "out")))
@@ -978,7 +991,7 @@ func TestSharedPreludeJoinOrderUsesSharedCounts(t *testing.T) {
 		plan, perr := prepareProgram(cat.sources, cat.schemaDecls, cat.graph, cat.namespaces, runtime.ProgramOutput{Text: `
 			Decl out(A, B).
 			out(A, B) :- demo.scope(A, B), demo.reach(A, B).
-		`}, nil, nil, nil, nil)
+		`}, nil, nil, nil, nil, false)
 		if perr != nil {
 			t.Fatalf("prepareProgram failed (%s): %v", perr.phase, perr)
 		}

@@ -160,7 +160,7 @@ func TestJoinOrderCycleWorkAvoidsCartesianAndPreservesTwoCycle(t *testing.T) {
 		evalInfo := info
 		strategy = TimingStrategyOriginal
 		if !disableReorder {
-			planned := planJoinOrder(info, predToStratum, counts)
+			planned := planJoinOrder(info, predToStratum, counts, nil)
 			if !planned.changed {
 				t.Fatalf("expected cycle clause to be reordered (n=%d reachIsEDB=%v)", n, reachIsEDB)
 			}
@@ -329,7 +329,7 @@ func TestJoinOrderAmbientUseUnrelatedSitesDoNotMultiplyWork(t *testing.T) {
 				}
 				evalInfo := info
 				if !disableReorder {
-					planned := planJoinOrder(info, predToStratum, counts)
+					planned := planJoinOrder(info, predToStratum, counts, nil)
 					if !planned.changed {
 						t.Fatalf("expected ambient clause %s to be reordered", tc.name)
 					}
@@ -402,7 +402,7 @@ func TestJoinOrderNegAtomAndIneqReplacement(t *testing.T) {
 			{Symbol: "skip_c", Arity: 1}:    2,
 			{Symbol: "skip_pair", Arity: 2}: 2,
 		}
-		planned := planJoinOrder(info, predToStratum, counts)
+		planned := planJoinOrder(info, predToStratum, counts, nil)
 		if !planned.changed {
 			t.Fatal("expected clause to be reordered")
 		}
@@ -434,7 +434,7 @@ func TestJoinOrderNegAtomAndIneqReplacement(t *testing.T) {
 			{Symbol: "link", Arity: 2}: 100,
 			{Symbol: "diag", Arity: 2}: 100,
 		}
-		planned := planJoinOrder(info, predToStratum, counts)
+		planned := planJoinOrder(info, predToStratum, counts, nil)
 		if !planned.changed {
 			t.Fatal("expected clause to be reordered")
 		}
@@ -488,7 +488,7 @@ func TestJoinOrderNegAtomAndIneqReplacement(t *testing.T) {
 		`)
 		// Only base has a known count; p and q are IDBs with unknown counts.
 		counts := map[ast.PredicateSym]int{{Symbol: "base", Arity: 2}: 100}
-		planned := planJoinOrder(info, predToStratum, counts)
+		planned := planJoinOrder(info, predToStratum, counts, nil)
 		if planned.changed {
 			t.Fatalf("expected unknown-cost connected clause to keep original order, got %v",
 				clausePremiseStrings(findRuleClause(t, planned.info, "out")))
@@ -505,7 +505,7 @@ func TestJoinOrderNegAtomAndIneqReplacement(t *testing.T) {
 			Decl out(X, File, Layer).
 			out(X, File, Layer) :- wide(X, File, Layer), narrow(X).
 		`)
-		plannedDiffArity := planJoinOrder(infoDiffArity, predToStratumDiffArity, map[ast.PredicateSym]int{})
+		plannedDiffArity := planJoinOrder(infoDiffArity, predToStratumDiffArity, map[ast.PredicateSym]int{}, nil)
 		if plannedDiffArity.changed {
 			t.Fatalf("expected unsized atoms of different arity to keep original order, got %v",
 				clausePremiseStrings(findRuleClause(t, plannedDiffArity.info, "out")))
@@ -521,7 +521,7 @@ func TestJoinOrderNegAtomAndIneqReplacement(t *testing.T) {
 		plannedTie := planJoinOrder(infoTie, predToStratumTie, map[ast.PredicateSym]int{
 			{Symbol: "a", Arity: 2}: 50,
 			{Symbol: "b", Arity: 2}: 50,
-		})
+		}, nil)
 		if plannedTie.changed {
 			t.Fatalf("expected equal-cost tie to keep original order, got %v",
 				clausePremiseStrings(findRuleClause(t, plannedTie.info, "out")))
@@ -541,7 +541,7 @@ func TestJoinOrderNegAtomAndIneqReplacement(t *testing.T) {
 			{Symbol: "const_first", Arity: 3}: 100,
 			{Symbol: "var_first", Arity: 3}:   100,
 		}
-		planned := planJoinOrder(info, predToStratum, counts)
+		planned := planJoinOrder(info, predToStratum, counts, nil)
 		if !planned.changed {
 			t.Fatal("expected var_first to be preferred over const_first on equal counts")
 		}
@@ -568,7 +568,7 @@ func TestJoinOrderNegAtomAndIneqReplacement(t *testing.T) {
 			{Symbol: "big_edge", Arity: 2}:  1000,
 			{Symbol: "small_tag", Arity: 1}: 2,
 		}
-		planned := planJoinOrder(info, predToStratum, counts)
+		planned := planJoinOrder(info, predToStratum, counts, nil)
 		if planned.changed {
 			t.Fatalf("expected recursive clause not to be reordered")
 		}
@@ -586,7 +586,7 @@ func TestJoinOrderNegAtomAndIneqReplacement(t *testing.T) {
 		p1 := planJoinOrder(info, predToStratum, map[ast.PredicateSym]int{
 			{Symbol: "a", Arity: 2}: 1000,
 			{Symbol: "b", Arity: 2}: 5,
-		})
+		}, nil)
 		if !p1.changed {
 			t.Fatal("expected reorder when b << a")
 		}
@@ -597,7 +597,7 @@ func TestJoinOrderNegAtomAndIneqReplacement(t *testing.T) {
 		p2 := planJoinOrder(info, predToStratum, map[ast.PredicateSym]int{
 			{Symbol: "a", Arity: 2}: 5,
 			{Symbol: "b", Arity: 2}: 1000,
-		})
+		}, nil)
 		if p2.changed {
 			t.Fatalf("expected original order when a << b, got %v", clausePremiseStrings(findRuleClause(t, p2.info, "out")))
 		}
@@ -841,7 +841,7 @@ func TestJoinOrderRequiredOrders(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			info, _, predToStratum := analyzeSnippet(t, tc.prog)
-			planned := planJoinOrder(info, predToStratum, tc.counts)
+			planned := planJoinOrder(info, predToStratum, tc.counts, nil)
 			if planned.changed != tc.wantChanged {
 				t.Fatalf("changed = %v, want %v (premises = %v)",
 					planned.changed, tc.wantChanged, clausePremiseStrings(findRuleClause(t, planned.info, "out")))
@@ -873,7 +873,7 @@ func TestJoinOrderBarrierPreservation(t *testing.T) {
 			{Symbol: "big2", Arity: 2}:   500,
 			{Symbol: "small2", Arity: 2}: 3,
 		}
-		planned := planJoinOrder(info, predToStratum, counts)
+		planned := planJoinOrder(info, predToStratum, counts, nil)
 		if !planned.changed {
 			t.Fatal("expected segments around barriers to reorder")
 		}
@@ -903,7 +903,7 @@ func TestJoinOrderBarrierPreservation(t *testing.T) {
 			{Symbol: "big", Arity: 2}:   500,
 			{Symbol: "small", Arity: 1}: 2,
 		}
-		planned := planJoinOrder(info, predToStratum, counts)
+		planned := planJoinOrder(info, predToStratum, counts, nil)
 		if planned.changed {
 			t.Fatalf("expected transform clause not to be reordered, got %v",
 				clausePremiseStrings(findRuleClause(t, planned.info, "agg")))
@@ -1293,4 +1293,187 @@ export default rule("limit.cycle").version(1)
 			t.Fatalf("expected failed rule with fallback_us and empty strata, got %+v", rt)
 		}
 	})
+}
+
+func TestJoinOrderVirtualTieBreaks(t *testing.T) {
+	virtualReach := map[ast.PredicateSym]struct{}{
+		{Symbol: "reach", Arity: 2}: {},
+	}
+	cases := []struct {
+		name      string
+		prog      string
+		counts    map[ast.PredicateSym]int
+		wantOrder []string
+	}{
+		{
+			name: "membership_before_one_bound_traversal",
+			prog: `
+				Decl edge(A, B) descr [extensional()].
+				Decl pair(A, B) descr [extensional()].
+				Decl reach(A, B).
+				reach(A, B) :- edge(A, B).
+				reach(A, C) :- edge(A, B), reach(B, C).
+				Decl out(A, B, C).
+				out(A, B, C) :- pair(A, B), reach(A, C), reach(B, A).
+			`,
+			counts:    map[ast.PredicateSym]int{{Symbol: "pair", Arity: 2}: 5},
+			wantOrder: []string{"pair(A,B)", "reach(B,A)", "reach(A,C)"},
+		},
+		{
+			name: "ordinary_filter_before_virtual_membership",
+			prog: `
+				Decl edge(A, B) descr [extensional()].
+				Decl pair(A, B) descr [extensional()].
+				Decl exported(A) descr [extensional()].
+				Decl reach(A, B).
+				reach(A, B) :- edge(A, B).
+				reach(A, C) :- edge(A, B), reach(B, C).
+				Decl out(A, B).
+				out(A, B) :- pair(A, B), reach(A, B), exported(A).
+			`,
+			counts: map[ast.PredicateSym]int{
+				{Symbol: "pair", Arity: 2}:     5,
+				{Symbol: "exported", Arity: 1}: 500,
+			},
+			wantOrder: []string{"pair(A,B)", "exported(A)", "reach(A,B)"},
+		},
+		{
+			name: "ordinary_indexed_lookup_before_virtual_traversal_at_equal_connectivity",
+			prog: `
+				Decl edge(A, B) descr [extensional()].
+				Decl root(A) descr [extensional()].
+				Decl tag(A, K) descr [extensional()].
+				Decl reach(A, B).
+				reach(A, B) :- edge(A, B).
+				reach(A, C) :- edge(A, B), reach(B, C).
+				Decl out(A, B, K).
+				out(A, B, K) :- root(A), reach(A, B), tag(A, K).
+			`,
+			counts: map[ast.PredicateSym]int{
+				{Symbol: "root", Arity: 1}: 2,
+				{Symbol: "tag", Arity: 2}:  500,
+			},
+			wantOrder: []string{"root(A)", "tag(A,K)", "reach(A,B)"},
+		},
+		{
+			name: "stable_written_order_tie_for_equal_virtual_traversals",
+			prog: `
+				Decl edge(A, B) descr [extensional()].
+				Decl root(A) descr [extensional()].
+				Decl reach(A, B).
+				reach(A, B) :- edge(A, B).
+				reach(A, C) :- edge(A, B), reach(B, C).
+				Decl out(A, B, C).
+				out(A, B, C) :- root(A), reach(B, A), reach(A, C).
+			`,
+			counts:    map[ast.PredicateSym]int{{Symbol: "root", Arity: 1}: 1},
+			wantOrder: []string{"root(A)", "reach(B,A)", "reach(A,C)"},
+		},
+		{
+			name: "unconnected_ground_virtual_membership_after_ordinary_ground_filter",
+			prog: `
+				Decl edge(A, B) descr [extensional()].
+				Decl root(A) descr [extensional()].
+				Decl exported(A) descr [extensional()].
+				Decl reach(A, B).
+				reach(A, B) :- edge(A, B).
+				reach(A, C) :- edge(A, B), reach(B, C).
+				Decl out(A).
+				out(A) :- root(A), reach("a", "b"), exported("a").
+			`,
+			counts: map[ast.PredicateSym]int{
+				{Symbol: "root", Arity: 1}:     2,
+				{Symbol: "exported", Arity: 1}: 500,
+			},
+			wantOrder: []string{`exported("a")`, `reach("a","b")`, "root(A)"},
+		},
+		{
+			name: "ground_filters_before_unconnected_scan_written_last",
+			prog: `
+				Decl edge(A, B) descr [extensional()].
+				Decl root(A) descr [extensional()].
+				Decl exported(A) descr [extensional()].
+				Decl reach(A, B).
+				reach(A, B) :- edge(A, B).
+				reach(A, C) :- edge(A, B), reach(B, C).
+				Decl out(A).
+				out(A) :- reach("a", "b"), exported("a"), root(A).
+			`,
+			counts: map[ast.PredicateSym]int{
+				{Symbol: "root", Arity: 1}:     2,
+				{Symbol: "exported", Arity: 1}: 500,
+			},
+			wantOrder: []string{`exported("a")`, `reach("a","b")`, "root(A)"},
+		},
+		{
+			name: "ordinary_ground_filter_before_constant_virtual_traversal",
+			prog: `
+				Decl edge(A, B) descr [extensional()].
+				Decl root(A) descr [extensional()].
+				Decl exported(A) descr [extensional()].
+				Decl reach(A, B).
+				reach(A, B) :- edge(A, B).
+				reach(A, C) :- edge(A, B), reach(B, C).
+				Decl out(A, B).
+				out(A, B) :- root(A), reach("a", B), exported("a").
+			`,
+			counts: map[ast.PredicateSym]int{
+				{Symbol: "root", Arity: 1}:     2,
+				{Symbol: "exported", Arity: 1}: 500,
+			},
+			wantOrder: []string{`exported("a")`, "root(A)", `reach("a",B)`},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			info, _, predToStratum := analyzeSnippet(t, tc.prog)
+			planned := planJoinOrder(info, predToStratum, tc.counts, virtualReach)
+			got := clausePremiseStrings(findRuleClause(t, planned.info, "out"))
+			if !reflect.DeepEqual(got, tc.wantOrder) {
+				t.Fatalf("premises = %v, want %v", got, tc.wantOrder)
+			}
+		})
+	}
+}
+
+func TestCollectKnownEDBCountsOmitsVirtual(t *testing.T) {
+	knownSym := ast.PredicateSym{Symbol: "known_edb", Arity: 1}
+	absentSym := ast.PredicateSym{Symbol: "absent_edb", Arity: 1}
+	absentEmptySym := ast.PredicateSym{Symbol: "absent_empty", Arity: 1}
+	virtualSym := ast.PredicateSym{Symbol: "virt_reach", Arity: 2}
+
+	backing := factstore.NewMultiIndexedArrayInMemoryStore()
+	var reads routedReadSet
+	if _, err := reads.addOne(knownSym, backing, map[ast.PredicateSym]int{knownSym: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reads.reserveVirtual(virtualSym); err != nil {
+		t.Fatal(err)
+	}
+
+	info := &mangleanalysis.ProgramInfo{
+		EdbPredicates: map[ast.PredicateSym]struct{}{
+			knownSym:       {},
+			absentSym:      {},
+			absentEmptySym: {},
+			virtualSym:     {},
+		},
+		Decls: map[ast.PredicateSym]*ast.Decl{},
+		InitialFacts: []ast.Atom{
+			ast.NewAtom("known_edb", ast.String("k_init")),
+			ast.NewAtom("absent_edb", ast.String("a_init")),
+			ast.NewAtom("virt_reach", ast.String("x"), ast.String("y")),
+		},
+	}
+
+	got := collectKnownEDBCounts(info, reads)
+	want := map[ast.PredicateSym]int{
+		knownSym:       4,
+		absentSym:      1,
+		absentEmptySym: 0,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("collectKnownEDBCounts = %v, want %v", got, want)
+	}
 }
