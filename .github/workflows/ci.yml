@@ -63,9 +63,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-go@v5
+      - uses: ./.github/actions/setup-go
         with:
-          go-version: "1.27.3"
+          profile: ${{ matrix.node && 'node-compat' || 'verify' }}
 
       - uses: actions/setup-node@v4
         with:
@@ -113,11 +113,7 @@ jobs:
 
       - name: Go tests
         if: ${{ !matrix.node }}
-        run: go test ./...
-
-      - name: Go race tests
-        if: matrix.os == 'ubuntu-24.04' && !matrix.node
-        run: go test -race -count=1 ./engine/... ./backend/... ./server/...
+        run: go test -count=1 ./...
 
       - name: TypeScript compiler copy matches sync script
         if: matrix.os == 'ubuntu-24.04' && !matrix.node
@@ -145,10 +141,36 @@ jobs:
       - name: oxlint smoke
         run: pnpm smoke:oxlint
 
+  race:
+    name: race
+    needs: [changes]
+    if: ${{ needs.changes.outputs.run_verify == 'true' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/setup-go
+        with:
+          profile: race
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+
+      - name: Install pnpm
+        run: npm install --global pnpm@10.9.0
+
+      # Engine tests compile rule fixtures that import zod from node_modules.
+      - name: Install deps
+        run: pnpm install --frozen-lockfile
+
+      - name: Go race tests
+        run: go test -race -count=1 ./engine/... ./backend/... ./server/...
+
   lintai-required:
     name: lintai-required
     if: always()
-    needs: [changes, verify]
+    needs: [changes, verify, race]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -157,13 +179,16 @@ jobs:
           CHANGES_RESULT: ${{ needs.changes.result }}
           RUN_VERIFY: ${{ needs.changes.outputs.run_verify }}
           VERIFY_RESULT: ${{ needs.verify.result }}
+          RACE_RESULT: ${{ needs.race.result }}
         run: |
-          echo "changes=$CHANGES_RESULT run_verify=$RUN_VERIFY verify=$VERIFY_RESULT"
+          echo "changes=$CHANGES_RESULT run_verify=$RUN_VERIFY verify=$VERIFY_RESULT race=$RACE_RESULT"
           [ "$CHANGES_RESULT" = success ] || exit 1
           if [ "$RUN_VERIFY" = "true" ]; then
             [ "$VERIFY_RESULT" = success ] || exit 1
+            [ "$RACE_RESULT" = success ] || exit 1
           elif [ "$RUN_VERIFY" = "false" ]; then
             [ "$VERIFY_RESULT" = skipped ] || exit 1
+            [ "$RACE_RESULT" = skipped ] || exit 1
           else
             exit 1
           fi
