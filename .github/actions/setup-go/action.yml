@@ -1,0 +1,29 @@
+name: Set up Go for CI
+description: Refresh each job's Go build and module caches every three days.
+inputs:
+  profile:
+    description: Build profile for this job
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@v5
+      with:
+        go-version: "1.27.3"
+        cache: false
+
+    - id: cache
+      shell: bash
+      run: |
+        echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+        echo "modules=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+        echo "prefix=go-${{ runner.os }}-${{ runner.arch }}-$(go env GOVERSION)-${{ inputs.profile }}-${{ hashFiles('go.mod', 'go.sum', 'internal/tsgo/VERSION') }}-" >> "$GITHUB_OUTPUT"
+        echo "period=$(( $(date -u +%s) / 259200 ))" >> "$GITHUB_OUTPUT"
+
+    - uses: actions/cache@v4
+      with:
+        path: |
+          ${{ steps.cache.outputs.build }}
+          ${{ steps.cache.outputs.modules }}
+        key: ${{ steps.cache.outputs.prefix }}${{ steps.cache.outputs.period }}
+        restore-keys: ${{ steps.cache.outputs.prefix }}
